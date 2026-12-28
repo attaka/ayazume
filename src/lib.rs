@@ -1,0 +1,349 @@
+//! Executable definition of the versioned tail-v1 composition profile.
+pub mod strict;
+use rust_tsume::{
+    board::{Board, DefenderHandMode, Move},
+    movegen::{checking_moves, evasion_moves, in_check, legal_moves},
+    piece::{Color, PieceKind},
+};
+use std::collections::{BTreeSet, HashSet};
+
+pub fn parse(sfen: &str, explicit: bool) -> Result<Board, String> {
+    let fields: Vec<_> = sfen.split_whitespace().collect();
+    if fields.len() != 4
+        || !sfen.is_ascii()
+        || !fields[3].bytes().all(|c| c.is_ascii_digit())
+        || fields[3].parse::<u32>().unwrap_or(0) == 0
+    {
+        return Err("expected four SFEN fields and a positive move number".into());
+    }
+    for row in fields[0].split('/') {
+        let mut promoted = false;
+        for c in row.chars() {
+            if c == '0' || (promoted && !"PLNSBRplnsbr".contains(c)) {
+                return Err("invalid SFEN rank".into());
+            }
+            promoted = c == '+';
+        }
+        if promoted {
+            return Err("incomplete promotion".into());
+        }
+    }
+    if fields[2] != "-" {
+        let mut count = false;
+        let mut seen = HashSet::new();
+        for c in fields[2].chars() {
+            if c.is_ascii_digit() {
+                if !count && c == '0' {
+                    return Err("invalid count".into());
+                }
+                count = true;
+            } else {
+                if !seen.insert(c) {
+                    return Err("duplicate hand piece".into());
+                }
+                count = false;
+            }
+        }
+        if count {
+            return Err("dangling hand count".into());
+        }
+    }
+    let side = match fields[1] {
+        "b" => Color::Black,
+        "w" => Color::White,
+        _ => return Err("invalid turn".into()),
+    };
+    Board::from_sfen_init(
+        sfen,
+        side,
+        if explicit {
+            DefenderHandMode::Explicit
+        } else {
+            DefenderHandMode::ComplementIfOmitted
+        },
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    Strict,
+    TailV1,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Generator {
+    Staged,
+    Eager,
+    Replay,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Line {
+    pub moves: Vec<String>,
+    pub surplus: u16,
+    pub hidden_tail: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Solution {
+    pub length: u16,
+    pub lines: Vec<Line>,
+    pub attack_forks: u64,
+    pub defense_forks: u64,
+    pub shorter_replies: u64,
+}
+impl Solution {
+    /// Terminal promotion/nonpromotion on the same squares is a single
+    /// presentation class. The two original lines remain available.
+    pub fn class_keys(&self) -> BTreeSet<Vec<String>> {
+        self.lines
+            .iter()
+            .filter(|l| l.surplus == 0)
+            .map(|l| {
+                let mut seq = l.moves.clone();
+                if let Some(last) = seq.last_mut() {
+                    *last = last.trim_end_matches('+').into();
+                }
+                seq
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Found(Solution),
+    Beyond(u16),
+    Interrupted { exact_length: Option<u16> },
+}
+
+struct Stop;
+type Step<T> = Result<T, Stop>;
+
+pub struct Search {
+    attacker: Color,
+    policy: Profile,
+    generator: Generator,
+    budget: u64,
+    pub visits: u64,
+    pub deferred: u64,
+    path: Vec<Board>,
+}
+impl Search {
+    pub fn new(root: &Board, policy: Profile, generator: Generator, budget: u64) -> Self {
+        Self {
+            attacker: root.turn,
+            policy,
+            generator,
+            budget,
+            visits: 0,
+            deferred: 0,
+            path: Vec::new(),
+        }
+    }
+    fn tick(&mut self) -> Step<()> {
+        if self.visits == self.budget {
+            return Err(Stop);
+        }
+        self.visits += 1;
+        Ok(())
+    }
+    fn checks(&self, b: &Board) -> Vec<Move> {
+        if self.generator == Generator::Replay {
+            legal_moves(b)
+                .into_iter()
+                .filter(|&m| in_check(&b.apply(m), b.turn.opp()))
+                .collect()
+        } else {
+            checking_moves(b)
+        }
+    }
+    fn defenses(&mut self, b: &Board) -> (Vec<Move>, Vec<Move>) {
+        debug_assert!(in_check(b, b.turn));
+        if self.generator == Generator::Replay {
+            return legal_moves(b).into_iter().partition(|m| {
+                b.squares[m.to as usize].is_some()
+                    || m.from
+                        .is_some_and(|s| b.squares[s as usize].unwrap().kind == PieceKind::King)
+            });
+        }
+        let (real, mut blocks) = evasion_moves(b);
+        if self.generator == Generator::Staged && blocks.len() > 1 {
+            // Group by drop destination or by (from,to). Promotion first.
+            blocks.sort_by_key(|m| {
+                (
+                    m.from.is_none(),
+                    m.to,
+                    m.drop_kind.map(|k| k as u8),
+                    !m.promote,
+                )
+            });
+            let mut seen = HashSet::new();
+            let (mut first, rest): (Vec<_>, Vec<_>) = blocks
+                .into_iter()
+                .partition(|m| seen.insert((m.from, m.to)));
+            self.deferred += rest.len() as u64;
+            first.extend(rest);
+            blocks = first;
+        }
+        (real, blocks)
+    }
+    // Called on a defender node already pushed onto the current path.
+    // T(q): there are no real replies and every block has a checking
+    // capture leading to T. Each pair removes one defending piece.
+    fn tail(&mut self, b: &Board, blocks: &[Move]) -> Step<bool> {
+        if self.policy == Profile::Strict {
+            return Ok(blocks.is_empty());
+        }
+        for &a in blocks {
+            self.tick()?;
+            let after = b.apply(a);
+            if self.path.contains(&after) {
+                return Ok(false);
+            }
+            self.path.push(after.clone());
+            let mut found = false;
+            for c in self
+                .checks(&after)
+                .into_iter()
+                .filter(|m| m.to == a.to && m.from.is_some())
+            {
+                if self.win(&after.apply(c), 0)? {
+                    found = true;
+                    break;
+                }
+            }
+            self.path.pop();
+            if !found {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    fn win(&mut self, b: &Board, h: u16) -> Step<bool> {
+        self.tick()?;
+        if self.path.contains(b) {
+            return Ok(false);
+        }
+        self.path.push(b.clone());
+        let result = self.win_here(b, h);
+        self.path.pop();
+        result
+    }
+    fn win_here(&mut self, b: &Board, h: u16) -> Step<bool> {
+        if b.turn == self.attacker {
+            if h == 0 {
+                return Ok(false);
+            }
+            for m in self.checks(b) {
+                if self.win(&b.apply(m), h - 1)? {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        let (real, blocks) = self.defenses(b);
+        if real.is_empty() && self.tail(b, &blocks)? {
+            return Ok(true);
+        }
+        if h == 0 {
+            return Ok(false);
+        }
+        for m in real.into_iter().chain(blocks) {
+            if !self.win(&b.apply(m), h - 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    // Precondition: h is the exact optimal value with this prefix.
+    fn collect(
+        &mut self,
+        b: &Board,
+        h: u16,
+        prefix: &mut Vec<String>,
+        s: &mut Solution,
+    ) -> Step<()> {
+        self.tick()?;
+        if h == 0 {
+            s.lines.push(Line {
+                moves: prefix.clone(),
+                surplus: b.hand(self.attacker).iter().map(|&n| n as u16).sum(),
+                hidden_tail: !legal_moves(b).is_empty(),
+            });
+            return Ok(());
+        }
+        self.path.push(b.clone());
+        let attack = b.turn == self.attacker;
+        let moves = if attack {
+            self.checks(b)
+        } else {
+            let (mut real, blocks) = self.defenses(b);
+            real.extend(blocks);
+            real
+        };
+        let mut kept = 0;
+        for m in moves {
+            let child = b.apply(m);
+            // All defender children win within h-1. Only shorter ones
+            // can also win within h-3 (fixed side-to-move parity).
+            if attack && !self.win(&child, h - 1)? {
+                continue;
+            }
+            if !attack && h >= 3 && self.win(&child, h - 3)? {
+                s.shorter_replies += 1;
+                continue;
+            }
+            kept += 1;
+            prefix.push(m.to_usi());
+            self.collect(&child, h - 1, prefix, s)?;
+            prefix.pop();
+        }
+        assert!(kept > 0);
+        if kept > 1 {
+            if attack {
+                s.attack_forks += 1;
+            } else {
+                s.defense_forks += 1;
+            }
+        }
+        self.path.pop();
+        Ok(())
+    }
+    pub fn solve(mut self, root: &Board, horizon: u16) -> (Outcome, u64, u64) {
+        assert_eq!(root.turn, self.attacker);
+        assert!(horizon <= 127);
+        let mut result = Outcome::Beyond(horizon);
+        for h in (1..=horizon).step_by(2) {
+            match self.win(root, h) {
+                Ok(false) => continue,
+                Err(_) => {
+                    result = Outcome::Interrupted { exact_length: None };
+                    break;
+                }
+                Ok(true) => {}
+            }
+            let mut s = Solution {
+                length: h,
+                lines: vec![],
+                attack_forks: 0,
+                defense_forks: 0,
+                shorter_replies: 0,
+            };
+            result = match self.collect(root, h, &mut vec![], &mut s) {
+                Ok(()) => {
+                    s.lines.sort();
+                    Outcome::Found(s)
+                }
+                Err(_) => Outcome::Interrupted {
+                    exact_length: Some(h),
+                },
+            };
+            break;
+        }
+        (result, self.visits, self.deferred)
+    }
+}
+
+pub mod compose;
+pub mod evidence;
+pub mod price;
