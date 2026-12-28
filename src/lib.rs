@@ -1,4 +1,4 @@
-//! Executable definition of the versioned tail-v1 composition profile.
+//! Exact bounded search under versioned tsume composition profiles.
 pub mod strict;
 use rust_tsume::{
     board::{Board, DefenderHandMode, Move},
@@ -68,6 +68,7 @@ pub fn parse(sfen: &str, explicit: bool) -> Result<Board, String> {
 pub enum Profile {
     Strict,
     TailV1,
+    MidV1,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
@@ -127,6 +128,7 @@ struct Entry {
 type Cache = std::collections::HashMap<(u64, u16), Entry>;
 
 pub struct Search {
+    tails: HashSet<[Option<rust_tsume::piece::Piece>; 81]>,
     cache: Option<Cache>,
     attacker: Color,
     policy: Profile,
@@ -139,6 +141,7 @@ pub struct Search {
 impl Search {
     pub fn new(root: &Board, policy: Profile, generator: Generator, budget: u64) -> Self {
         Self {
+            tails: HashSet::new(),
             cache: None,
             attacker: root.turn,
             policy,
@@ -255,10 +258,30 @@ impl Search {
             return Ok(false);
         }
         self.path.push(b.clone());
-        let cacheable = self.cache.is_some() && self.path.len() <= 8;
+        // A free block/capture pair only increases the attacker's total
+        // inventory. Each paid defender move can decrease it by at most
+        // one. Earlier boards below this floor cannot recur, even during
+        // a zero-cost chain. Compare every remaining board exactly.
+        let mid = self.policy == Profile::MidV1;
+        let attacker = self.attacker;
+        let inventory = |pos: &Board| {
+            pos.occ(attacker).count_ones()
+                + pos
+                    .hand(attacker)
+                    .iter()
+                    .map(|&x| u32::from(x))
+                    .sum::<u32>()
+        };
+        let floor = if mid {
+            inventory(b).saturating_sub(u32::from(h / 2))
+        } else {
+            0
+        };
+        let relevant = |p: &&Board| !mid || inventory(p) >= floor;
+        let cacheable = self.cache.is_some() && (self.path.len() <= 8 || (mid && h <= 2));
         if cacheable {
             if let Some(entry) = self.cache.as_ref().and_then(|c| c.get(&(b.hash, h))) {
-                if entry.path == self.path {
+                if self.path.iter().filter(relevant).eq(&entry.path) {
                     self.path.pop();
                     return Ok(entry.won);
                 }
@@ -267,11 +290,12 @@ impl Search {
         let result = self.win_here(b, h);
         if cacheable {
             if let (Some(cache), Ok(won)) = (&mut self.cache, &result) {
-                if cache.len() < 4096 {
+                let capacity = if mid { 32768 } else { 4096 };
+                if cache.len() < capacity && (!mid || *won || h >= 2) {
                     cache.insert(
                         (b.hash, h),
                         Entry {
-                            path: self.path.clone(),
+                            path: self.path.iter().filter(relevant).cloned().collect(),
                             won: *won,
                         },
                     );
@@ -294,11 +318,23 @@ impl Search {
             return Ok(false);
         }
         let (real, blocks) = self.defenses(b);
+        if self.policy == Profile::MidV1
+            && real.is_empty()
+            && !blocks.is_empty()
+            && self.cache.is_some()
+            && self.can_share_tail(b)
+            && self.universal_tail(b)?
+        {
+            return Ok(true);
+        }
         if real.is_empty() && self.tail(b, &blocks, None)? {
             return Ok(true);
         }
         if h == 0 {
             return Ok(false);
+        }
+        if self.policy == Profile::MidV1 && !real.is_empty() && !blocks.is_empty() {
+            return self.mid_win(b, &real, &blocks, h);
         }
         for m in real.into_iter().chain(blocks) {
             if !self.win(&b.apply(m), h - 1)? {
@@ -336,9 +372,9 @@ impl Search {
         let mut kept = 0;
         for m in moves {
             let child = b.apply(m);
-            // All defender children win within h-1. Only shorter ones
-            // can also win within h-3 (fixed side-to-move parity).
-            if attack && !self.win(&child, h - 1)? {
+            // Under MidV1 a defender reply may be covered only by a
+            // zero-cost pair. Do not splice that pair into a displayed PV.
+            if (attack || self.policy == Profile::MidV1) && !self.win(&child, h - 1)? {
                 continue;
             }
             if !attack && h >= 3 && self.win(&child, h - 3)? {
@@ -414,3 +450,5 @@ pub mod price;
 pub mod pvs;
 pub mod variations;
 pub mod why;
+
+pub mod mid;

@@ -28,7 +28,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
-        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules] [--audit] [--cache]";
+        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules | --mid] [--audit] [--cache]";
+    let mut mid = false;
+    let mut blocks = false;
     let mut compare = false;
     let mut after = None;
     let mut price = false;
@@ -47,7 +49,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
         )?;
         return Ok(());
     }
@@ -67,6 +69,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--cache" => cache = true,
             "--audit" => audit = true,
             "--compare-rules" => compare = true,
+            "--explain-blocks" => {
+                mid = true;
+                blocks = true;
+            }
+            "--mid" => mid = true,
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
@@ -108,7 +115,61 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("incompatible option for --proposal-only".into());
     }
+    if mid
+        && (strict_only
+            || compare
+            || explain_tail
+            || why.is_some()
+            || verify.is_some()
+            || price
+            || (proposal_only && !pvs && seed.is_none()))
+    {
+        return Err("incompatible option for --mid".into());
+    }
+    let policy = if mid {
+        Profile::MidV1
+    } else if strict_only {
+        Profile::Strict
+    } else {
+        Profile::TailV1
+    };
     let b = parse(&sfen, explicit)?;
+    if blocks {
+        use ayazume::mid::{classify, Verdict};
+        if save.is_some() || ms.is_some() || audit || eager || check > 0 || proposal_only {
+            return Err("incompatible option for --explain-blocks".into());
+        }
+        let prefix = after
+            .as_deref()
+            .ok_or("--explain-blocks requires --after USI")?;
+        let report = classify(&b, prefix, max, budget, Generator::Staged)?;
+        writeln!(
+            out,
+            "profile=MidV1 allowance={} blocks={} visits={} non_blocks={}",
+            report.allowance.map_or("Unknown".into(), |d| d.to_string()),
+            report.blocks.len(),
+            report.visits,
+            report
+                .non_blocks
+                .iter()
+                .map(|m| m.to_usi())
+                .collect::<Vec<_>>()
+                .join(",")
+        )?;
+        for (m, v) in report.blocks {
+            let note = match v {
+                Verdict::Within => "Within　合駒を数えても基準手数以内".into(),
+                Verdict::Collapsed(c) => format!(
+                    "Collapsed capture={}　この王手で取れば残りの手数は基準以内",
+                    c.to_usi()
+                ),
+                Verdict::Extends => "Extends　基準手数では処理できない".into(),
+                Verdict::Unknown => "Unknown　未確定".into(),
+            };
+            writeln!(out, "block={} verdict={note}", m.to_usi())?;
+        }
+        return Ok(());
+    }
     if let Some(defense) = why {
         if compare
             || strict_only
@@ -133,7 +194,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(seq) = seed {
-        print_pvs(&mut out, ayazume::pvs::enumerate(&b, &seq, budget)?)?;
+        print_pvs(
+            &mut out,
+            ayazume::pvs::enumerate_profile(&b, &seq, budget, policy)?,
+        )?;
         return Ok(());
     }
     if explain_tail {
@@ -161,11 +225,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         write!(out, "{}", ayazume::explain::render(&outcome))?;
         return Ok(());
     }
-    let policy = if strict_only {
-        Profile::Strict
-    } else {
-        Profile::TailV1
-    };
     let g = if eager {
         Generator::Eager
     } else {
@@ -313,7 +372,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if p.line.len() > 127 {
                     writeln!(out, "pvs=Unknown reason=Length")?;
                 } else {
-                    print_pvs(&mut out, ayazume::pvs::enumerate(&b, &seq, budget)?)?;
+                    print_pvs(
+                        &mut out,
+                        ayazume::pvs::enumerate_profile(&b, &seq, budget, policy)?,
+                    )?;
                 }
             }
             if let Some(r) = p.check {

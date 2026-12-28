@@ -15,12 +15,21 @@ pub struct Pvs {
 /// require the exact TailV1 distance to equal the remaining length. Never
 /// publish a partial subtree or infer completeness from a budget cutoff.
 pub fn enumerate(root: &Board, seed: &str, budget: u64) -> Result<Pvs, String> {
+    enumerate_profile(root, seed, budget, Profile::TailV1)
+}
+
+pub fn enumerate_profile(
+    root: &Board,
+    seed: &str,
+    budget: u64,
+    policy: Profile,
+) -> Result<Pvs, String> {
     let moves: Vec<_> = seed.split_whitespace().collect();
     if moves.len() > 127 || moves.len() % 2 == 0 {
         return Err("expected an odd PV length in 1..=127".into());
     }
     let plies = moves.len() as u16;
-    let search = |n| Search::new(root, Profile::TailV1, Generator::Staged, n);
+    let search = |n| Search::new(root, policy, Generator::Staged, n);
     let mut replay = search(0);
     let (end, mut prefix) = replay.play_prefix(root, seed, plies)?;
     let parsed = moves
