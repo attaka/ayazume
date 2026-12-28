@@ -76,7 +76,7 @@ pub enum Generator {
     Replay,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Line {
     pub moves: Vec<String>,
     pub surplus: u16,
@@ -309,11 +309,21 @@ impl Search {
         self.path.pop();
         Ok(())
     }
-    pub fn solve(mut self, root: &Board, horizon: u16) -> (Outcome, u64, u64) {
+    pub fn solve(self, root: &Board, horizon: u16) -> (Outcome, u64, u64) {
         assert_eq!(root.turn, self.attacker);
+        self.solve_from(root, horizon, Vec::new())
+    }
+    fn solve_from(
+        mut self,
+        root: &Board,
+        horizon: u16,
+        mut prefix: Vec<String>,
+    ) -> (Outcome, u64, u64) {
         assert!(horizon <= 127);
+        let offset = prefix.len() as u16;
         let mut result = Outcome::Beyond(horizon);
-        for h in (1..=horizon).step_by(2) {
+        for total in (1..=horizon).step_by(2).filter(|&n| n >= offset) {
+            let h = total - offset;
             match self.win(root, h) {
                 Ok(false) => continue,
                 Err(_) => {
@@ -323,19 +333,19 @@ impl Search {
                 Ok(true) => {}
             }
             let mut s = Solution {
-                length: h,
+                length: total,
                 lines: vec![],
                 attack_forks: 0,
                 defense_forks: 0,
                 shorter_replies: 0,
             };
-            result = match self.collect(root, h, &mut vec![], &mut s) {
+            result = match self.collect(root, h, &mut prefix, &mut s) {
                 Ok(()) => {
                     s.lines.sort();
                     Outcome::Found(s)
                 }
                 Err(_) => Outcome::Interrupted {
-                    exact_length: Some(h),
+                    exact_length: Some(total),
                 },
             };
             break;
@@ -347,3 +357,5 @@ impl Search {
 pub mod compose;
 pub mod evidence;
 pub mod price;
+
+pub mod variations;

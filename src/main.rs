@@ -10,6 +10,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let usage =
         "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict] [--audit]";
+    let mut after = None;
     let mut price = false;
     let mut check = 0u64;
     let mut ms = 12000u32;
@@ -19,7 +20,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--price] [--proof FILE | --verify FILE]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--price] [--proof FILE | --verify FILE]"
         )?;
         return Ok(());
     }
@@ -28,6 +29,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut budget = 1_000_000u64;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--after" => after = Some(args.next().ok_or(usage)?),
             "--price" => price = true,
             "--ms" => ms = args.next().ok_or(usage)?.parse()?,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
@@ -57,6 +59,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Generator::Staged
     };
     writeln!(out, "sfen={} profile={policy:?}", b.to_sfen())?;
+    if let Some(seq) = after.as_ref() {
+        if verify.is_some() || save.is_some() || price || check > 0 {
+            return Err("--after is for enumeration only".into());
+        }
+        writeln!(out, "scope=Subtree after={seq}")?;
+    }
     if let Some(file) = verify {
         if save.is_some() {
             return Err("choose proof or verify".into());
@@ -71,13 +79,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "verified=Mate strict_upper={n}")?;
         return Ok(());
     }
-    let full = if !strict_only || save.is_some() {
+    let full = if after.is_none() && (!strict_only || save.is_some()) {
         compose::derive(&b, budget, !eager, ms, check)
     } else {
         None
     };
     let fact = match full.as_ref() {
         Some(mate) => Strict::Upper(mate.upper),
+        None if after.is_some() => Strict::Unknown,
         None => strict::search(&b, budget, !eager),
     };
     if let Some(file) = save {
@@ -88,7 +97,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::File::create_new(file)?.write_all(encoded.as_bytes())?;
         writeln!(out, "proof=Verified strict_upper={bound}")?;
     }
-    if !strict_only {
+    if !strict_only && after.is_none() {
         if let Some(p) = full.and_then(|m| m.proposal) {
             writeln!(
                 out,
@@ -127,7 +136,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out, "proposal=Unknown")?;
         }
     }
-    writeln!(out, "strict_dfpn={fact:?}")?;
+    if after.is_none() {
+        writeln!(out, "strict_dfpn={fact:?}")?;
+    }
     if fact == Strict::NoMate {
         writeln!(out, "result=NoMate")?;
         return Ok(());
@@ -146,13 +157,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cost.visits
         )?;
     }
-    let (res, n, deferred) = Search::new(&b, policy, g, budget).solve(&b, max);
+    let (res, n, deferred) =
+        Search::new(&b, policy, g, budget).after(&b, after.as_deref().unwrap_or(""), max)?;
     writeln!(out, "visits={n} deferred={deferred}")?;
     if matches!(res, Outcome::Beyond(_)) && matches!(fact,Strict::Upper(u) if u<=max as usize) {
         return Err("contradiction with verified strict proof".into());
     }
     if audit && !matches!(res, Outcome::Interrupted { .. }) {
-        let (replay, _, _) = Search::new(&b, policy, Generator::Replay, budget).solve(&b, max);
+        let (replay, _, _) = Search::new(&b, policy, Generator::Replay, budget).after(
+            &b,
+            after.as_deref().unwrap_or(""),
+            max,
+        )?;
         if matches!(replay, Outcome::Interrupted { .. }) {
             writeln!(out, "audit=Unknown")?;
         } else if replay != res {
@@ -175,6 +191,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 _ => "MultipleClasses",
             };
             writeln!(out, "enumeration={status} length={} classes={classes} lines={} attack_forks={} defense_forks={} shorter_replies={}",s.length,s.lines.len(),s.attack_forks,s.defense_forks,s.shorter_replies)?;
+            for (prefix, replies) in s.forks() {
+                let clean = replies.values().filter(|r| r.clean > 0).count();
+                writeln!(
+                    out,
+                    "equal_replies={} clean_replies={clean} ply={} prefix={}",
+                    replies.len(),
+                    prefix.len() + 1,
+                    prefix.join(" ")
+                )?;
+                for (m, r) in replies {
+                    writeln!(
+                        out,
+                        "reply={m} clean_lines={} surplus_lines={} hidden_lines={}",
+                        r.clean, r.surplus, r.hidden
+                    )?;
+                }
+            }
             for l in s.lines {
                 writeln!(
                     out,

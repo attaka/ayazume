@@ -123,3 +123,52 @@ fn final_promotion_preserves_both_legal_lines() {
         Outcome::Beyond(1)
     );
 }
+
+#[test]
+fn partitions_by_defense_and_preserves_paths() {
+    let sol = solve(MANY, Profile::TailV1, 5);
+    let forks = sol.forks();
+    assert_eq!(forks.len() as u64, sol.defense_forks);
+    assert!(forks.keys().all(|p| p.len() % 2 == 1));
+    assert!(forks.values().all(|g| g.len() >= 2));
+    let b = parse(MANY, false).unwrap();
+    for (prefix, replies) in forks {
+        let (Outcome::Found(local), ..) =
+            Search::new(&b, Profile::TailV1, Generator::Replay, 200000)
+                .after(&b, &prefix.join(" "), 5)
+                .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(local.length, sol.length);
+        assert_eq!(
+            local.lines,
+            sol.lines
+                .iter()
+                .filter(|l| l.moves.starts_with(&prefix))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            local.lines.len(),
+            replies.values().map(|r| r.clean + r.surplus).sum()
+        );
+    }
+}
+#[test]
+fn prefixes_and_cutoffs() {
+    let b = parse(FIVE, false).unwrap();
+    let run =
+        |seq: &str, n| Search::new(&b, Profile::TailV1, Generator::Staged, n).after(&b, seq, 5);
+    assert!(run("G*9i", 500).is_err());
+    assert!(run("G*2c 2b2b", 500).is_err());
+    assert!(matches!(
+        run("G*2c", 0).unwrap().0,
+        Outcome::Interrupted { .. }
+    ));
+    let Outcome::Found(s) = run("G*2c 2b1a", 10000).unwrap().0 else {
+        panic!()
+    };
+    assert_eq!(s.length, 5);
+    assert!(s.forks().is_empty());
+}
