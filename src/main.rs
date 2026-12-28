@@ -37,6 +37,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut save = None;
     let mut verify = None;
     let mut explain_tail = false;
+    let mut why = None;
     let mut proposal_only = false;
     let mut pvs = false;
     let mut seed = None;
@@ -46,7 +47,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
         )?;
         return Ok(());
     }
@@ -69,6 +70,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
+            "--why-defense" => why = Some(args.next().ok_or(usage)?),
             "--explain-tail" => explain_tail = true,
             "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--pvs" => pvs = true,
@@ -107,6 +109,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("incompatible option for --proposal-only".into());
     }
     let b = parse(&sfen, explicit)?;
+    if let Some(defense) = why {
+        if compare
+            || strict_only
+            || proposal_only
+            || explain_tail
+            || price
+            || audit
+            || eager
+            || save.is_some()
+            || verify.is_some()
+            || check > 0
+            || ms.is_some()
+        {
+            return Err("incompatible option for --why-defense".into());
+        }
+        let prefix = after.as_deref().ok_or("--why-defense requires --after")?;
+        write!(
+            out,
+            "{}",
+            ayazume::why::explain(&b, prefix, &defense, max, budget)?
+        )?;
+        return Ok(());
+    }
     if let Some(seq) = seed {
         print_pvs(&mut out, ayazume::pvs::enumerate(&b, &seq, budget)?)?;
         return Ok(());

@@ -209,3 +209,42 @@ fn pvs_modes_report_the_set_not_a_ranked_choice() {
     }
     assert!(run(&["--pvs", "--nodes", "0"]).contains("pvs=Unknown"));
 }
+
+#[test]
+fn why_defense_compares_drops_without_claiming_unknown_is_unique() {
+    // Reduced diagram with an extra remote pawn, for a pawn-drop-mate trap.
+    let sfen = "9/4n3s/2r4pg/6P1n/4B+RN1k/6p2/8S/9/P8 b Pb3g2sn4l13p 1";
+    let run = |defense, n| {
+        Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([
+                sfen,
+                "--after",
+                "3e4c",
+                "--why-defense",
+                defense,
+                "--max",
+                "5",
+                "--nodes",
+                n,
+            ])
+            .output()
+            .unwrap()
+    };
+    let report = run("B*3e", "10000");
+    assert!(report.status.success(), "{report:?}");
+    let text = String::from_utf8(report.stdout).unwrap();
+    for expected in [
+        "11通り",
+        "5手以内の詰みを防ぐ唯一",
+        "打歩詰",
+        "2四",
+        "角を打つ一手詰はありません",
+        "▲2七桂打",
+    ] {
+        assert!(text.contains(expected), "{text}");
+    }
+    let limited = String::from_utf8(run("B*3e", "0").stdout).unwrap();
+    assert!(limited.contains("未確定"));
+    assert!(!limited.contains("唯一"));
+    assert!(!run("P*3e", "10000").status.success());
+}
