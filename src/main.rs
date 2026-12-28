@@ -9,11 +9,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
-        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict] [--audit]";
+        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules] [--audit]";
+    let mut compare = false;
     let mut after = None;
     let mut price = false;
     let mut check = 0u64;
-    let mut ms = 12000u32;
+    let mut ms = None;
     let mut save = None;
     let mut verify = None;
     let sfen = args.next().ok_or(usage)?;
@@ -31,13 +32,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match flag.as_str() {
             "--after" => after = Some(args.next().ok_or(usage)?),
             "--price" => price = true,
-            "--ms" => ms = args.next().ok_or(usage)?.parse()?,
+            "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--check" => check = args.next().ok_or(usage)?.parse()?,
             "--proof" => save = Some(args.next().ok_or(usage)?),
             "--verify" => verify = Some(args.next().ok_or(usage)?),
             "--explicit" => explicit = true,
             "--eager" => eager = true,
             "--audit" => audit = true,
+            "--compare-rules" => compare = true,
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
@@ -58,6 +60,68 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Generator::Staged
     };
+    if compare {
+        if strict_only || save.is_some() || verify.is_some() || price || check > 0 || ms.is_some() {
+            return Err("--compare-rules only supports enumeration options".into());
+        }
+        let prefix = after.as_deref().unwrap_or("");
+        writeln!(
+            out,
+            "sfen={} max={max} nodes={budget} generator={g:?} after={prefix}",
+            b.to_sfen()
+        )?;
+        let mut lengths = [None; 2];
+        for (index, profile) in [Profile::Strict, Profile::TailV1].into_iter().enumerate() {
+            let search =
+                |generator| Search::new(&b, profile, generator, budget).after(&b, prefix, max);
+            let (result, visits, _) = search(g)?;
+            let audit_status = if !audit {
+                "Off"
+            } else if matches!(result, Outcome::Interrupted { .. }) {
+                "Unknown"
+            } else {
+                match search(Generator::Replay)?.0 {
+                    Outcome::Interrupted { .. } => "Unknown",
+                    replay if replay == result => "Matched",
+                    _ => return Err("generator disagreement".into()),
+                }
+            };
+            write!(
+                out,
+                "profile={profile:?} visits={visits} audit={audit_status} "
+            )?;
+            match result {
+                Outcome::Found(solution) => {
+                    lengths[index] = Some(solution.length);
+                    let hidden = solution
+                        .lines
+                        .iter()
+                        .filter(|line| line.hidden_tail)
+                        .count();
+                    writeln!(
+                        out,
+                        "enumeration=Complete length={} lines={} hidden_tail_lines={hidden}",
+                        solution.length,
+                        solution.lines.len()
+                    )?;
+                }
+                Outcome::Beyond(d) => writeln!(out, "enumeration=Unknown lower_exclusive={d}")?,
+                Outcome::Interrupted { exact_length } => writeln!(
+                    out,
+                    "enumeration=Unknown reason=Budget exact_length={exact_length:?}"
+                )?,
+            }
+        }
+        if let [Some(strict), Some(tail)] = lengths {
+            let delta = strict
+                .checked_sub(tail)
+                .ok_or("TailV1 longer than Strict")?;
+            writeln!(out, "strict_minus_tail={delta}")?;
+        } else {
+            writeln!(out, "strict_minus_tail=Unknown")?;
+        }
+        return Ok(());
+    }
     writeln!(out, "sfen={} profile={policy:?}", b.to_sfen())?;
     if let Some(seq) = after.as_ref() {
         if verify.is_some() || save.is_some() || price || check > 0 {
@@ -80,7 +144,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     let full = if after.is_none() && (!strict_only || save.is_some()) {
-        compose::derive(&b, budget, !eager, ms, check)
+        compose::derive(&b, budget, !eager, ms.unwrap_or(12000), check)
     } else {
         None
     };

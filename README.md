@@ -60,3 +60,30 @@ rust-tsume 17ade61bc1b1dff13c93f2fedb0d809b4a9820ef のライブラリ部分と�
 ~~~sh
 target/release/ayazume '7g1/6Sk1/8n/9/9/9/9/9/9 b G 1' --after 'G*2c 2b1a' --max 5 --audit
 ~~~
+
+## v0.2 開発中の規則比較と再現検査
+
+同じ初形で、合駒をすべて数える Strict と末尾だけを省略できる TailV1 を比較する。
+
+~~~sh
+target/release/ayazume '7lk/9/7G1/6R2/9/9/9/9/9 b - 1' --compare-rules --max 5 --audit
+~~~
+
+この例は Strict が5手、TailV1 が1手。各規則で独立に同じノード予算を使い、どちらかの列挙が中断・上限超過なら差は Unknown とする。--after で指定した手順は手数に含むが、それ以前の選択の最適性は判定しない。--audit は別の手生成経路での再計算であり、独立検証器による証明ではない。
+
+### 7作の固定条件での観測
+
+隣の rust-tsume の入力を [入力一覧](bench/inputs.json) の SHA-256 と照合してから実行する。各段階200万ノード、上限55手、主探索12秒、遅延合駒あり。初回の100万ノードの記録とは別に管理する。
+
+~~~sh
+python3 bench/works.py --nodes 2000000 > target/observations.jsonl
+python3 bench/check.py < target/observations.jsonl
+~~~
+
+[基準値](bench/tail-v1.jsonl) との比較で、作品の欠落・重複、時間切れ、探索結果や手順の差を検出する。手順の列挙順、経過時間、外部ソルバーの結果は比較対象外。未完の探索も未完として記録し、再現一致を作品の合格に数えない。
+
+|作品|観測したこと|
+|---|---|
+|z076|別途 --compare-rules --max 9 --nodes 2000000 --audit で Strict 9手100手順、TailV1 3手12手順。両規則で再計算が一致。手順数には駒余りも含むため、変同数とは区別する。|
+|z177|代表候補は参照の7手と一致。TailV1 では最短9手、136手順すべて駒余り。中途の合駒を検討するための差分として残す。|
+|z123、z147、z027、z010、z206|この予算では TailV1 の列挙が未完。|

@@ -1,0 +1,33 @@
+{
+  "source": "rust-tsume@17ade61bc1b1dff13c93f2fedb0d809b4a9820ef",
+  "works": {
+    "z076": {
+      "sfen": "cf48850c8ac31b0f6db9c002c18da1826b458a239b1d832b84f0c8be9315efb3",
+      "reference": "586559dd0e8729210209f519881ca47df0c5d7d0561c2c3969aab5cc9351ba61"
+    },
+    "z177": {
+      "sfen": "7b6506472837ec7529969292ebb8e3d1289c8dea9d16b79f4e1d07ad3b8e6c74",
+      "reference": "867866794deb6721219cdf80b812a28d4811d3edb98265476f8b1cf6536f9bf7"
+    },
+    "z123": {
+      "sfen": "98499ad847982e1fb4e8484795fbbe0a1fd6e695baaa0b5088756623b54a1a91",
+      "reference": "7ba256f1c11482a092be422a2021dc8d78d1804e0be1efd8f698642cff9b38c7"
+    },
+    "z147": {
+      "sfen": "06c254a1288f41c571cd2db297f0566efe27a2a84c7dd57c4596d8eec6d3a8d7",
+      "reference": null
+    },
+    "z027": {
+      "sfen": "b8f85af7e56038bbc8666028e6ab09514742d0de250e98922c5c7f58a47733f2",
+      "reference": "a1992656f356a71464058bfda80fb6878e6536ed1d7c17aa1de853312cd37341"
+    },
+    "z010": {
+      "sfen": "8b967b62912e0d8670baad24b9cc6a328237fbbfe25cf353817058e9bd39da60",
+      "reference": "675fd987c6e28a841a6d7855948d792f234a3d813da92d6ae587d859824df0bb"
+    },
+    "z206": {
+      "sfen": "656eb839fed26729fe07db33dca708de8af80526ca1892ff5c9c200f3d207b7a",
+      "reference": null
+    }
+  }
+}

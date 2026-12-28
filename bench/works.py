@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 import csv
 from pathlib import Path
+import hashlib
 import json
 import re
 import subprocess
@@ -51,17 +52,40 @@ def divergence(pv, ref):
                 min(len(pv),len(ref.split()))+1 if len(pv)!=len(ref.split()) else None)
 
 
-def evaluate(k, sfen, args):
-    output,elapsed=run([APP / "target/release/ayazume",sfen,"--max","55","--nodes",str(args.nodes),"--audit"]+ (["--eager"] if args.eager else []))
+def fingerprint(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text is not None else None
+
+
+def check_inputs(boards, refs, manifest):
+    if set(manifest["works"]) != set(ORDER):
+        raise ValueError("expected exactly the seven benchmark IDs")
+    for k in ORDER:
+        for field, value in [("sfen", boards[k]), ("reference", refs[k])]:
+            if fingerprint(value) != manifest["works"][k][field]:
+                raise ValueError(f"{k}: {field} differs from {manifest['source']}")
+
+
+def evaluate(k, sfen, args, ref):
+    output,elapsed=run([APP / "target/release/ayazume",sfen,"--max","55","--nodes",str(args.nodes),"--ms","12000","--audit"]+ (["--eager"] if args.eager else []))
     data=dict(re.findall(r'\b(\w+)=([^\s]+)', output))
-    ref=reference(k)
+    if data.get("profile") != "TailV1":
+        raise ValueError(f"{k}: unexpected rule profile")
+    # Preserve multiplicities and surplus/hidden-tail labels, ignore traversal order.
+    records = sorted(row for row in output.splitlines()
+                     if row.startswith(("candidate ", "surplus-line ")))
+    if len(records) != int(data.get("lines", 0)):
+        raise ValueError(f"{k}: incomplete line output")
     lines=[row.split(" ",3)[3] for row in output.splitlines() if row.startswith("candidate ")]
     result=dict(id=k,verified=data["strict_dfpn"],status=data.get("enumeration",data.get("result")),length=data.get("length"),
                 classes=data.get("classes"),lines=data.get("lines"),clean=len(lines) if "classes" in data else None,
                 audit=data.get("audit"),has_ref=ref is not None,match=ref in lines if ref and "classes" in data else None,
                 visits=data.get("visits"),elapsed_ms=elapsed)
-    proposal=next((row.split(" pv=")[1] for row in output.splitlines() if row.startswith("proposal=Replayed")), None)
+    proposal=next((row.split(" pv=")[1] for row in output.splitlines() if row.startswith("proposal=") and " pv=" in row), None)
     result.update(proposal=data.get("proposal"), displayed=int(data["plies"]) if "plies" in data else None, exact=proposal==ref if ref and proposal else None)
+    result.update(reason=data.get("reason"), exact_length=data.get("exact_length"),
+                  lower_exclusive=data.get("lower_exclusive"),
+                  lines_sha256=fingerprint("\n".join(records)) if records else None,
+                  proposal_sha256=fingerprint(proposal))
     if args.bench_one:
         cfg = {k:v for k,v in os.environ.items() if not k.startswith("RT_")}
         cfg.update(RT_TT_ENGINE="1", RT_BENCH_DEADLINE_MS="12000",
@@ -96,9 +120,12 @@ if __name__=="__main__":
     parser.add_argument("--only",nargs="+",choices=ORDER)
     args=parser.parse_args()
     boards=positions()
+    refs={k:reference(k) for k in ORDER}
+    manifest=json.loads((APP / "bench/inputs.json").read_text())
+    check_inputs(boards, refs, manifest)
     for k in args.only or ORDER:
         try:
-            row=evaluate(k,boards[k],args)
+            row=evaluate(k,boards[k],args,refs[k])
         except subprocess.TimeoutExpired:
             row=dict(id=k,status="Timeout")
-        print(json.dumps(dict(nodes=args.nodes,eager=args.eager,**row)),flush=True)
+        print(json.dumps(dict(nodes=args.nodes,eager=args.eager,profile="TailV1",max_plies=55,ms=12000,audit_requested=True,**row)),flush=True)

@@ -50,3 +50,34 @@ fn strategy_round_trip() {
     }
     std::fs::remove_file(file).unwrap();
 }
+
+#[test]
+fn rule_comparison_requires_two_completed_enumerations() {
+    let run = |depth: &str, nodes: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([
+                "7lk/9/7G1/6R2/9/9/9/9/9 b - 1",
+                "--compare-rules",
+                "--audit",
+                "--max",
+                depth,
+                "--nodes",
+                nodes,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let full = run("5", "200000");
+    assert_eq!(full.matches("audit=Matched").count(), 2);
+    assert!(full.contains("length=5 "));
+    assert!(full.contains("length=1 lines=1 hidden_tail_lines=1"));
+    assert!(full.contains("strict_minus_tail=4"));
+    let shallow = run("1", "200000");
+    assert!(shallow.contains("lower_exclusive=1"));
+    assert!(shallow.contains("strict_minus_tail=Unknown"));
+    let stopped = run("5", "0");
+    assert_eq!(stopped.matches("reason=Budget").count(), 2);
+    assert!(stopped.contains("strict_minus_tail=Unknown"));
+}
