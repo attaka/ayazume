@@ -17,11 +17,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut ms = None;
     let mut save = None;
     let mut verify = None;
+    let mut explain_tail = false;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--price] [--proof FILE | --verify FILE]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE]"
         )?;
         return Ok(());
     }
@@ -43,6 +44,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
+            "--explain-tail" => explain_tail = true,
             _ => return Err(usage.into()),
         }
     }
@@ -50,6 +52,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("max must be in 1..=127".into());
     }
     let b = parse(&sfen, explicit)?;
+    if explain_tail {
+        if compare
+            || strict_only
+            || save.is_some()
+            || verify.is_some()
+            || price
+            || check > 0
+            || ms.is_some()
+            || audit
+            || eager
+        {
+            return Err("incompatible option for --explain-tail".into());
+        }
+        let prefix = after
+            .as_deref()
+            .ok_or("--explain-tail requires --after USI")?;
+        if prefix.split_whitespace().count() > usize::from(max) {
+            return Err("prefix exceeds --max".into());
+        }
+        let outcome = ayazume::explain::explain_tail(&b, prefix, budget)?;
+        writeln!(out, "sfen={} profile=TailV1", b.to_sfen())?;
+        writeln!(out, "scope=Subtree after={prefix}")?;
+        write!(out, "{}", ayazume::explain::render(&outcome))?;
+        return Ok(());
+    }
     let policy = if strict_only {
         Profile::Strict
     } else {

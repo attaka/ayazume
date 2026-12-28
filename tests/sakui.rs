@@ -156,6 +156,95 @@ fn partitions_by_defense_and_preserves_paths() {
     }
 }
 #[test]
+fn explains_tail_hidden_terminal_on_fixed_prefix() {
+    use ayazume::explain::{explain_tail, TailExplanation, TailNode};
+    use rust_tsume::movegen::{in_check, legal_moves};
+
+    let b = parse(TAIL, false).unwrap();
+    let TailExplanation::Terminal { root, visits } = explain_tail(&b, "3d1d", 200000).unwrap()
+    else {
+        panic!("expected a TailV1 terminal certificate")
+    };
+    assert_eq!(root.defenses.len(), 14);
+    assert!(root
+        .defenses
+        .iter()
+        .any(|d| !d.terminal.defenses.is_empty()));
+
+    let first = legal_moves(&b)
+        .into_iter()
+        .find(|m| m.to_usi() == "3d1d")
+        .unwrap();
+    let after = b.apply(first);
+    fn check_node(
+        board: &rust_tsume::board::Board,
+        node: &TailNode,
+        path: &mut Vec<rust_tsume::board::Board>,
+    ) {
+        let mut legal = legal_moves(board)
+            .into_iter()
+            .map(|m| m.to_usi())
+            .collect::<Vec<_>>();
+        legal.sort();
+        let shown = node
+            .defenses
+            .iter()
+            .map(|d| d.usi.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(shown, legal);
+        for d in &node.defenses {
+            assert!(d.usi.contains('*'));
+            let mv = legal_moves(board)
+                .into_iter()
+                .find(|m| m.to_usi() == d.usi)
+                .unwrap();
+            let after = board.apply(mv);
+            assert!(!path.contains(&after));
+            path.push(after.clone());
+            let cap = legal_moves(&after)
+                .into_iter()
+                .find(|m| m.to_usi() == d.witness)
+                .expect("legal checking capture");
+            assert!(cap.from.is_some());
+            assert_eq!(cap.to, mv.to);
+            let child = after.apply(cap);
+            assert!(in_check(&child, child.turn));
+            assert!(!path.contains(&child));
+            path.push(child.clone());
+            check_node(&child, &d.terminal, path);
+            path.pop();
+            path.pop();
+        }
+    }
+    let mut path = vec![b.clone(), after.clone()];
+    check_node(&after, &root, &mut path);
+
+    assert_eq!(
+        explain_tail(&b, "3d1d", 0).unwrap(),
+        TailExplanation::Unknown
+    );
+    assert_eq!(
+        explain_tail(&b, "3d1d", visits - 1).unwrap(),
+        TailExplanation::Unknown
+    );
+    assert!(explain_tail(&b, "3d3c", 500).is_err());
+    assert_eq!(
+        explain_tail(&parse(FIVE, false).unwrap(), "G*2c", 500).unwrap(),
+        TailExplanation::NotTerminal
+    );
+}
+
+#[test]
+fn tail_explanation_rejects_a_repeated_prefix() {
+    let b = parse("8k/9/9/7R1/9/9/9/9/9 b - 1", true).unwrap();
+    let cycle = "2d1d 1a2a 1d2d 2a1a 2d1d";
+    assert_eq!(
+        ayazume::explain::explain_tail(&b, cycle, 500).unwrap_err(),
+        "repeated position"
+    );
+}
+
+#[test]
 fn prefixes_and_cutoffs() {
     let b = parse(FIVE, false).unwrap();
     let run =

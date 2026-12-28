@@ -190,7 +190,12 @@ impl Search {
     // Called on a defender node already pushed onto the current path.
     // T(q): there are no real replies and every block has a checking
     // capture leading to T. Each pair removes one defending piece.
-    fn tail(&mut self, b: &Board, blocks: &[Move]) -> Step<bool> {
+    fn tail(
+        &mut self,
+        b: &Board,
+        blocks: &[Move],
+        mut record: Option<&mut explain::TailNode>,
+    ) -> Step<bool> {
         if self.policy == Profile::Strict {
             return Ok(blocks.is_empty());
         }
@@ -207,10 +212,21 @@ impl Search {
                 .into_iter()
                 .filter(|m| m.to == a.to && m.from.is_some())
             {
-                if self.win(&after.apply(c), 0)? {
-                    found = true;
-                    break;
+                let child = after.apply(c);
+                if let Some(node) = record.as_deref_mut() {
+                    let Some(terminal) = self.tail_node(&child)? else {
+                        continue;
+                    };
+                    node.defenses.push(explain::TailDefense {
+                        usi: a.to_usi(),
+                        witness: c.to_usi(),
+                        terminal,
+                    });
+                } else if !self.win(&child, 0)? {
+                    continue;
                 }
+                found = true;
+                break;
             }
             self.path.pop();
             if !found {
@@ -242,7 +258,7 @@ impl Search {
             return Ok(false);
         }
         let (real, blocks) = self.defenses(b);
-        if real.is_empty() && self.tail(b, &blocks)? {
+        if real.is_empty() && self.tail(b, &blocks, None)? {
             return Ok(true);
         }
         if h == 0 {
@@ -356,6 +372,7 @@ impl Search {
 
 pub mod compose;
 pub mod evidence;
+pub mod explain;
 pub mod price;
 
 pub mod variations;

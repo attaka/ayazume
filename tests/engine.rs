@@ -52,6 +52,33 @@ fn strategy_round_trip() {
 }
 
 #[test]
+fn tail_explanation_cli_is_opt_in_and_unknown_on_budget() {
+    let run = |nodes: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([
+                "7lk/9/7G1/6R2/9/9/9/9/9 b - 1",
+                "--explain-tail",
+                "--after",
+                "3d1d",
+                "--nodes",
+                nodes,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let full = run("200000");
+    assert!(full.contains("explanation=Terminal"));
+    assert!(full.contains("defense=P*1b"));
+    assert!(full.contains("defense=P*1c witness=1d1c"));
+    let stopped = run("0");
+    assert!(stopped.contains("explanation=Unknown"));
+    assert!(!stopped.contains("defense="));
+    assert!(!stopped.contains("witness="));
+}
+
+#[test]
 fn rule_comparison_requires_two_completed_enumerations() {
     let run = |depth: &str, nodes: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))

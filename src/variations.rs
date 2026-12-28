@@ -38,6 +38,16 @@ impl Search {
         usi: &str,
         horizon: u16,
     ) -> Result<(Outcome, u64, u64), String> {
+        let (b, prefix) = self.play_prefix(root, usi, horizon)?;
+        Ok(self.solve_from(&b, horizon, prefix))
+    }
+
+    pub(super) fn play_prefix(
+        &mut self,
+        root: &Board,
+        usi: &str,
+        horizon: u16,
+    ) -> Result<(Board, Vec<String>), String> {
         let mut b = root.clone();
         let mut prefix = Vec::new();
         for token in usi.split_whitespace() {
@@ -59,6 +69,6 @@ impl Search {
             prefix.push(token.to_owned());
             b = child;
         }
-        Ok(self.solve_from(&b, horizon, prefix))
+        Ok((b, prefix))
     }
 }
