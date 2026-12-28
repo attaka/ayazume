@@ -188,3 +188,24 @@ fn refinement_preserves_a_clean_line_and_rejects_missing_mode() {
     assert!(out.contains("refinement=Unneeded"));
     assert!(out.contains("proposal=Replayed plies=5 surplus=0"));
 }
+
+#[test]
+fn pvs_modes_report_the_set_not_a_ranked_choice() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .arg(FIVE)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for out in [
+        run(&["--pvs"]),
+        run(&["--pvs-from", "G*2c 2b1a 3b2a+ 1a2a G*2b"]),
+    ] {
+        assert!(out.contains("pvs=Complete target_plies=5 count=1 "));
+        assert!(out.contains("pvs-line G*2c 2b1a 3b2a+ 1a2a G*2b"));
+    }
+    assert!(run(&["--pvs", "--nodes", "0"]).contains("pvs=Unknown"));
+}

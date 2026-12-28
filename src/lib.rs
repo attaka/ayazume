@@ -411,4 +411,5 @@ pub mod evidence;
 pub mod explain;
 pub mod price;
 
+pub mod pvs;
 pub mod variations;

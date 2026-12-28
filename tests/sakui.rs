@@ -284,3 +284,44 @@ fn cache_keeps_all_lines_and_cutoffs() {
         }
     }
 }
+
+#[test]
+fn pvs_matches_full_enumeration_at_every_defender_fork() {
+    use std::collections::BTreeSet;
+    let board = parse(MANY, false).unwrap();
+    let all = solve(MANY, Profile::TailV1, 5);
+    // Include seeds with surplus: only the clean alternatives may remain.
+    for seed in &all.lines {
+        let expected: BTreeSet<_> = all
+            .lines
+            .iter()
+            .filter(|line| {
+                let first = line.moves.iter().zip(&seed.moves).position(|(a, b)| a != b);
+                line.surplus == 0 && first.is_none_or(|i| i % 2 == 1)
+            })
+            .map(|line| line.moves.clone())
+            .collect();
+        let set = ayazume::pvs::enumerate(&board, &seed.moves.join(" "), 200000).unwrap();
+        assert!(set.complete);
+        assert_eq!(set.plies, 5);
+        assert_eq!(set.lines, expected);
+    }
+}
+
+#[test]
+fn pvs_budget_and_invalid_seed() {
+    let b = parse(MANY, false).unwrap();
+    let run = |pv, n| ayazume::pvs::enumerate(&b, pv, n);
+    let seed = "S*1b 1a1b 1d2c+ 1b2a S*2b";
+    let full = run(seed, 200000).unwrap();
+    assert_eq!(full.lines.len(), 10);
+    for n in [0, full.visits - 1] {
+        let partial = run(seed, n).unwrap();
+        assert!(!partial.complete);
+        assert_eq!(partial.visits, n);
+        assert!(partial.lines.is_subset(&full.lines));
+    }
+    assert!(run("S*1b", 500).is_err());
+    assert!(run("S*1b 1a1b", 500).is_err());
+    assert!(run("S*9i", 500).is_err());
+}

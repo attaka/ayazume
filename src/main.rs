@@ -4,6 +4,25 @@ use ayazume::{
     Generator, Outcome, Profile, Search,
 };
 
+fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "pvs={} target_plies={} count={} pvs_nodes={}",
+        if set.complete {
+            "Complete"
+        } else {
+            "Incomplete"
+        },
+        set.plies,
+        set.lines.len(),
+        set.visits
+    )?;
+    for line in set.lines {
+        writeln!(out, "pvs-line {}", line.join(" "))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -19,13 +38,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut verify = None;
     let mut explain_tail = false;
     let mut proposal_only = false;
+    let mut pvs = false;
+    let mut seed = None;
     let mut cache = false;
     let mut refine_ms = None;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N]]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
         )?;
         return Ok(());
     }
@@ -50,6 +71,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--explain-tail" => explain_tail = true,
             "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--pvs" => pvs = true,
+            "--pvs-from" => seed = Some(args.next().ok_or(usage)?),
             "--proposal-only" => proposal_only = true,
             _ => return Err(usage.into()),
         }
@@ -57,6 +80,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
     }
+    if pvs && seed.is_some() || proposal_only && (pvs || seed.is_some()) {
+        return Err("choose one PV mode".into());
+    }
+    if seed.is_some()
+        && (save.is_some() || ms.is_some() || check > 0 || refine_ms.is_some() || eager)
+    {
+        return Err("incompatible option for --pvs-from".into());
+    }
+    proposal_only |= pvs || seed.is_some();
     if cache && (proposal_only || explain_tail || verify.is_some()) {
         return Err("--cache requires enumeration".into());
     }
@@ -75,6 +107,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err("incompatible option for --proposal-only".into());
     }
     let b = parse(&sfen, explicit)?;
+    if let Some(seq) = seed {
+        print_pvs(&mut out, ayazume::pvs::enumerate(&b, &seq, budget)?)?;
+        return Ok(());
+    }
     if explain_tail {
         if compare
             || strict_only
@@ -242,6 +278,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .collect::<Vec<_>>()
                     .join(" ")
             )?;
+            if pvs || !proposal_only {
+                let seq = p
+                    .line
+                    .iter()
+                    .map(|m| m.to_usi())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if p.line.len() > 127 {
+                    writeln!(out, "pvs=Unknown reason=Length")?;
+                } else {
+                    print_pvs(&mut out, ayazume::pvs::enumerate(&b, &seq, budget)?)?;
+                }
+            }
             if let Some(r) = p.check {
                 writeln!(
                     out,
@@ -261,6 +310,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else {
             writeln!(out, "proposal=Unknown")?;
+            if pvs || !proposal_only {
+                writeln!(out, "pvs=Unknown reason=NoProposal")?;
+            }
         }
     }
     if after.is_none() {
