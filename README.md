@@ -96,3 +96,19 @@ python3 bench/check.py < target/observations.jsonl
 |z076|別途 --compare-rules --max 9 --nodes 2000000 --audit で Strict 9手100手順、TailV1 3手12手順。両規則で再計算が一致。手順数には駒余りも含むため、変同数とは区別する。|
 |z177|代表候補は参照の7手と一致。TailV1 では最短9手、136手順すべて駒余り。中途の合駒を検討するための差分として残す。|
 |z123、z147、z027、z010、z206|この予算では TailV1 の列挙が未完。|
+
+## 代表候補と実作の一括測定
+
+`--proposal-only` は全応手の詰み上界と代表候補を求め、最適手順の全列挙を行わず `enumeration=Skipped` と表示する。候補が得られなければ `proposal=Unknown`。詰み上界の有無は `strict_dfpn` で確認する。主探索の `--ms` はプロセス全体の制限ではない。上界の別探索や検証に追加時間がかかる。
+
+任意の `--refine-ms 4000` は駒余りの候補に限り、無駄合を除外した探索を追加する。元の証明は変更せず、再生と反復検査を通った駒余りゼロの候補のみ採用する。結果は Replaced（差替え）、Kept（元の候補を維持）、Unneeded（もともと駒余りなし）。作品の作意や最短性を保証しない。
+
+全列挙時の `--cache` は同じ探索内で上位8局面までの経路と残り手数が一致するときだけ、判定済みの結果を再利用する。最大4096件。予算切れの結果は保存しない。`--audit` の再計算では使わない。既定では無効。
+
+~~~sh
+cargo build --offline --locked --release --bin ayazume --example replay
+python3 bench/survey.py > target/survey.jsonl
+python3 bench/survey.py --only z147 --refine-ms 4000 --moves
+~~~
+
+同階層の rust-tsume 17ade61 の bench/corpus/corpus.csv と既存テストから、盤面がある看寿賞26作と岡村作品1作を読む。参照手順は探索後の全手照合専用。exact が null の場合は照合できていない。台帳の手数 nominal との一致だけでは手順の一致を示さない。既定は各段階200万ノード、主探索12秒、プロセスごとに75秒で打ち切る。時間制限や負荷によって代表手順は変わり得る。既定の出力には盤面と手順を含めない。`--moves` を加えた場合は sfen と moves を出力する。`target/release/examples/replay 'SFEN' USI ...` は代表候補を検査し、初形から各着手後までの盤面をSFENで出力する。

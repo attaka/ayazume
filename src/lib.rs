@@ -119,7 +119,15 @@ pub enum Outcome {
 struct Stop;
 type Step<T> = Result<T, Stop>;
 
+// Hashes only select buckets. Repetition depends on the complete path.
+struct Entry {
+    path: Vec<Board>,
+    won: bool,
+}
+type Cache = std::collections::HashMap<(u64, u16), Entry>;
+
 pub struct Search {
+    cache: Option<Cache>,
     attacker: Color,
     policy: Profile,
     generator: Generator,
@@ -131,6 +139,7 @@ pub struct Search {
 impl Search {
     pub fn new(root: &Board, policy: Profile, generator: Generator, budget: u64) -> Self {
         Self {
+            cache: None,
             attacker: root.turn,
             policy,
             generator,
@@ -139,6 +148,11 @@ impl Search {
             deferred: 0,
             path: Vec::new(),
         }
+    }
+    /// Reuse completed decisions near the root within this search only.
+    pub fn with_cache(mut self, enabled: bool) -> Self {
+        self.cache = enabled.then(Cache::new);
+        self
     }
     fn tick(&mut self) -> Step<()> {
         if self.visits == self.budget {
@@ -241,7 +255,29 @@ impl Search {
             return Ok(false);
         }
         self.path.push(b.clone());
+        let cacheable = self.cache.is_some() && self.path.len() <= 8;
+        if cacheable {
+            if let Some(entry) = self.cache.as_ref().and_then(|c| c.get(&(b.hash, h))) {
+                if entry.path == self.path {
+                    self.path.pop();
+                    return Ok(entry.won);
+                }
+            }
+        }
         let result = self.win_here(b, h);
+        if cacheable {
+            if let (Some(cache), Ok(won)) = (&mut self.cache, &result) {
+                if cache.len() < 4096 {
+                    cache.insert(
+                        (b.hash, h),
+                        Entry {
+                            path: self.path.clone(),
+                            won: *won,
+                        },
+                    );
+                }
+            }
+        }
         self.path.pop();
         result
     }

@@ -261,3 +261,26 @@ fn prefixes_and_cutoffs() {
     assert_eq!(s.length, 5);
     assert!(s.forks().is_empty());
 }
+
+#[test]
+fn cache_keeps_all_lines_and_cutoffs() {
+    for (sfen, prefix) in [(TAIL, ""), (FIVE, ""), (FIVE, "G*2c"), (MANY, "")] {
+        let board = parse(sfen, false).unwrap();
+        for policy in [Profile::TailV1, Profile::Strict] {
+            let run = |cache, budget| {
+                Search::new(&board, policy, Generator::Staged, budget)
+                    .with_cache(cache)
+                    .after(&board, prefix, 5)
+                    .unwrap()
+            };
+            let (base, before, _) = run(false, 200000);
+            let (cached, after, _) = run(true, 200000);
+            assert_eq!(base, cached);
+            assert!(after <= before);
+            if sfen == FIVE && prefix.is_empty() {
+                assert!(after < before);
+            }
+            assert!(matches!(run(true, 0).0, Outcome::Interrupted { .. }));
+        }
+    }
+}

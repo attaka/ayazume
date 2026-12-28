@@ -52,6 +52,69 @@ fn strategy_round_trip() {
 }
 
 #[test]
+fn proposal_only_skips_enumeration_and_reports_proposal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([FIVE, "--proposal-only", "--check", "3000"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "proposal=Replayed plies=5 surplus=0 pv=G*2c 2b1a 3b2a+ 1a2a G*2b",
+        "nominal_check=Complete",
+        "strict_dfpn=Upper(5)",
+        "enumeration=Skipped",
+    ] {
+        assert!(log.contains(expected), "{log}");
+    }
+    for absent in [
+        "visits=",
+        "enumeration=OneClass",
+        "candidate ",
+        "equal_replies=",
+    ] {
+        assert!(!log.contains(absent), "{log}");
+    }
+}
+
+#[test]
+fn proposal_only_preserves_unknown_without_proof() {
+    let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([FIVE, "--proposal-only", "--nodes", "0"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let log = String::from_utf8(output.stdout).unwrap();
+    assert!(log.contains("proposal=Unknown"), "{log}");
+    assert!(log.contains("strict_dfpn=Unknown"), "{log}");
+    assert!(log.contains("enumeration=Skipped"), "{log}");
+    assert!(!log.contains("proposal=Replayed"), "{log}");
+    assert!(!log.contains("visits="), "{log}");
+}
+
+#[test]
+fn proposal_only_rejects_incompatible_options() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        vec![FIVE, "--proposal-only", "--after", "G*2c"],
+        vec![FIVE, "--proposal-only", "--audit"],
+        vec![FIVE, "--proposal-only", "--strict"],
+        vec![FIVE, "--proposal-only", "--compare-rules"],
+        vec![FIVE, "--proposal-only", "--price"],
+        vec![FIVE, "--proposal-only", "--verify", "missing.aya"],
+        vec![FIVE, "--proposal-only", "--explain-tail"],
+    ] {
+        let output = run(&args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+    }
+}
+
+#[test]
 fn tail_explanation_cli_is_opt_in_and_unknown_on_budget() {
     let run = |nodes: &str| {
         let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
@@ -107,4 +170,21 @@ fn rule_comparison_requires_two_completed_enumerations() {
     let stopped = run("5", "0");
     assert_eq!(stopped.matches("reason=Budget").count(), 2);
     assert!(stopped.contains("strict_minus_tail=Unknown"));
+}
+
+#[test]
+fn refinement_preserves_a_clean_line_and_rejects_missing_mode() {
+    let run = |flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .arg(FIVE)
+            .args(flags)
+            .output()
+            .unwrap()
+    };
+    assert!(!run(&["--refine-ms", "1"]).status.success());
+    let output = run(&["--proposal-only", "--refine-ms", "10"]);
+    assert!(output.status.success());
+    let out = String::from_utf8(output.stdout).unwrap();
+    assert!(out.contains("refinement=Unneeded"));
+    assert!(out.contains("proposal=Replayed plies=5 surplus=0"));
 }

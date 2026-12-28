@@ -9,7 +9,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
-        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules] [--audit]";
+        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules] [--audit] [--cache]";
     let mut compare = false;
     let mut after = None;
     let mut price = false;
@@ -18,11 +18,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut save = None;
     let mut verify = None;
     let mut explain_tail = false;
+    let mut proposal_only = false;
+    let mut cache = false;
+    let mut refine_ms = None;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE]"
+            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N]]"
         )?;
         return Ok(());
     }
@@ -39,17 +42,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--verify" => verify = Some(args.next().ok_or(usage)?),
             "--explicit" => explicit = true,
             "--eager" => eager = true,
+            "--cache" => cache = true,
             "--audit" => audit = true,
             "--compare-rules" => compare = true,
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--explain-tail" => explain_tail = true,
+            "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--proposal-only" => proposal_only = true,
             _ => return Err(usage.into()),
         }
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
+    }
+    if cache && (proposal_only || explain_tail || verify.is_some()) {
+        return Err("--cache requires enumeration".into());
+    }
+    if refine_ms.is_some() && !proposal_only {
+        return Err("--refine-ms requires --proposal-only".into());
+    }
+    if proposal_only
+        && (after.is_some()
+            || audit
+            || strict_only
+            || compare
+            || price
+            || verify.is_some()
+            || explain_tail)
+    {
+        return Err("incompatible option for --proposal-only".into());
     }
     let b = parse(&sfen, explicit)?;
     if explain_tail {
@@ -99,8 +122,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         let mut lengths = [None; 2];
         for (index, profile) in [Profile::Strict, Profile::TailV1].into_iter().enumerate() {
-            let search =
-                |generator| Search::new(&b, profile, generator, budget).after(&b, prefix, max);
+            let search = |generator| {
+                Search::new(&b, profile, generator, budget)
+                    .with_cache(cache && generator != Generator::Replay)
+                    .after(&b, prefix, max)
+            };
             let (result, visits, _) = search(g)?;
             let audit_status = if !audit {
                 "Off"
@@ -189,7 +215,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "proof=Verified strict_upper={bound}")?;
     }
     if !strict_only && after.is_none() {
-        if let Some(p) = full.and_then(|m| m.proposal) {
+        if let Some(mut p) = full.and_then(|m| m.proposal) {
+            if let Some(limit) = refine_ms {
+                let state = if p.surplus == 0 {
+                    "Unneeded"
+                } else if compose::refine_surplus(&b, &mut p, limit, check) {
+                    "Replaced"
+                } else {
+                    "Kept"
+                };
+                writeln!(out, "refinement={state}")?;
+            }
             writeln!(
                 out,
                 "proposal={} plies={} surplus={} pv={}",
@@ -232,6 +268,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if fact == Strict::NoMate {
         writeln!(out, "result=NoMate")?;
+        if proposal_only {
+            writeln!(out, "enumeration=Skipped")?;
+        }
+        return Ok(());
+    }
+    if proposal_only {
+        writeln!(out, "enumeration=Skipped")?;
         return Ok(());
     }
     if let Strict::Upper(n) = fact {
@@ -248,8 +291,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             cost.visits
         )?;
     }
-    let (res, n, deferred) =
-        Search::new(&b, policy, g, budget).after(&b, after.as_deref().unwrap_or(""), max)?;
+    let (res, n, deferred) = Search::new(&b, policy, g, budget).with_cache(cache).after(
+        &b,
+        after.as_deref().unwrap_or(""),
+        max,
+    )?;
     writeln!(out, "visits={n} deferred={deferred}")?;
     if matches!(res, Outcome::Beyond(_)) && matches!(fact,Strict::Upper(u) if u<=max as usize) {
         return Err("contradiction with verified strict proof".into());

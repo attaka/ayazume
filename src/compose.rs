@@ -72,3 +72,26 @@ pub fn derive(root: &Board, nodes: u64, staged: bool, ms: u32, alternatives: u64
         proposal,
     })
 }
+
+/// Try a second search excluding futile interpositions. Keep the original
+/// strategy and accept a replacement only after replay with no surplus.
+pub fn refine_surplus(root: &Board, proposal: &mut Proposal, ms: u32, alternatives: u64) -> bool {
+    if proposal.surplus == 0 || ms == 0 {
+        return false;
+    }
+    let deadline = Instant::now() + Duration::from_millis(ms.into());
+    let Some(line) =
+        rust_tsume::mudaai::select_nominal_pv(root, &proposal.line, None, Some(deadline))
+    else {
+        return false;
+    };
+    let mut ctl = Control::new(None, Some(deadline), None);
+    let Some(new) = propose(root, &line, &mut ctl, alternatives) else {
+        return false;
+    };
+    if new.surplus != 0 {
+        return false;
+    }
+    *proposal = new;
+    true
+}
