@@ -100,11 +100,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut seed = None;
     let mut cache = false;
     let mut refine_ms = None;
+    let mut auto_nodes = false;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "{usage} [--ms 12000] [--auto-nodes] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -122,6 +123,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--auto-nodes" => auto_nodes = true,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
             "--proof" => save = Some(args.next().ok_or(usage)?),
             "--verify" => verify = Some(args.next().ok_or(usage)?),
@@ -444,7 +446,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut diag = None;
     let mut full = if after.is_none() && (!strict_only || save.is_some()) {
-        let (mate, d) = compose::derive_diagnosed(&b, budget, !eager, ms.unwrap_or(12000), check);
+        let limit = ms.unwrap_or(12000);
+        let (mate, d) = if auto_nodes {
+            compose::derive_diagnosed_auto(&b, budget, !eager, limit, check)
+        } else {
+            compose::derive_diagnosed(&b, budget, !eager, limit, check)
+        };
         diag = Some(d);
         mate
     } else {

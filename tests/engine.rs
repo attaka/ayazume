@@ -144,6 +144,46 @@ fn proposal_diagnosis_reports_stage_and_observed_stop_reason() {
 }
 
 #[test]
+fn auto_nodes_spends_time_budget_instead_of_tiny_node_cap() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .arg(FIVE)
+            .arg("--proposal-only")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let capped = run(&["--nodes", "1", "--ms", "10000"]);
+    assert!(capped.contains("proposal=Unknown"), "{capped}");
+    assert!(
+        capped.contains("proposal_stage=Search proposal_reason=NodeBudget"),
+        "{capped}"
+    );
+    let auto = run(&["--nodes", "1", "--ms", "10000", "--auto-nodes"]);
+    assert!(auto.contains("proposal=Unknown"), "{auto}");
+    assert!(
+        auto.contains("proposal_stage=ProofVerify proposal_reason=NodeBudget"),
+        "{auto}"
+    );
+    assert!(auto.contains("proposal_search=Mate"), "{auto}");
+    assert!(!auto.contains("visits="), "{auto}");
+    let enough = run(&["--nodes", "20", "--ms", "10000", "--auto-nodes"]);
+    assert!(enough.contains("proposal=Replayed plies=5"), "{enough}");
+    assert!(
+        enough.contains("proposal_stage=Complete proposal_reason=Complete proposal_search=Mate"),
+        "{enough}"
+    );
+    let zero = run(&["--nodes", "0", "--ms", "10000", "--auto-nodes"]);
+    assert!(zero.contains("proposal=Unknown"), "{zero}");
+    assert!(
+        zero.contains("proposal_stage=Setup proposal_reason=ZeroNodes"),
+        "{zero}"
+    );
+}
+
+#[test]
 fn proposal_only_rejects_incompatible_options() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_ayazume"))
