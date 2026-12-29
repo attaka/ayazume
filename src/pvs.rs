@@ -1,4 +1,6 @@
 //! Coequal variations of a replayed PV, partitioned by first differing defence.
+mod promotion;
+pub use promotion::promotion_seeds;
 mod rebuild;
 pub use rebuild::{Comparison, StrategyLines};
 
@@ -46,6 +48,7 @@ impl Seed {
         if end.hand(root.turn).iter().all(|&n| n == 0) {
             set.lines.insert(prefix.clone());
         }
+        replay.path.push(end);
         Ok(Self {
             boards: replay.path,
             moves,

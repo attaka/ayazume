@@ -67,6 +67,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut why = None;
     let mut proposal_only = false;
     let mut pvs = false;
+    let mut promotions = false;
     let mut level = 0u8;
     let mut seed = None;
     let mut cache = false;
@@ -75,7 +76,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
+            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines]"
         )?;
         return Ok(());
     }
@@ -113,6 +114,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--explain-tail" => explain_tail = true,
             "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--level" => level = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
+            "--promotion-lines" => promotions = true,
             "--pvs" => pvs = true,
             "--pvs-from" => seed = Some(args.next().ok_or(usage)?),
             "--proposal-only" => proposal_only = true,
@@ -121,6 +123,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
+    }
+    if promotions && !pvs && seed.is_none() {
+        return Err("--promotion-lines requires --pvs or --pvs-from".into());
     }
     if pvs && seed.is_some() || proposal_only && (pvs || seed.is_some()) {
         return Err("choose one PV mode".into());
@@ -262,6 +267,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 out,
                 ayazume::pvs::review(&b, seq, strategy, budget, policy, level)?,
             )?;
+        }
+        if promotions {
+            let seeds = ayazume::pvs::promotion_seeds(&b, seq)?;
+            let cap = budget.checked_div(seeds.len() as u64).unwrap_or(0);
+            for line in seeds {
+                let alt = line.join(" ");
+                let set = if level == 0 {
+                    ayazume::pvs::enumerate_profile(&b, &alt, cap, policy)?
+                } else {
+                    ayazume::pvs::review(&b, &alt, None, cap, policy, level)?.pvs
+                };
+                writeln!(
+                    out,
+                    "attack-seed complete={} nodes={} usi={alt}",
+                    set.complete, set.visits
+                )?;
+                for v in set.lines {
+                    writeln!(out, "attack-line {}", v.join(" "))?;
+                }
+            }
         }
         Ok(())
     };
