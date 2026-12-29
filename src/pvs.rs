@@ -6,7 +6,7 @@ pub use rebuild::{spectrum, Comparison, Spectrum, StrategyLines};
 
 use super::{legal_moves, Board, Generator, Move, Outcome, Profile, Search, Solution, Step};
 use rust_tsume::mudaai::verify_line_modulo;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 /// Longest line accepted by PV replay and enumeration. Award-winning works
 /// include mates well beyond 127 plies; keep the bound large enough for them.
@@ -259,6 +259,7 @@ pub fn review(
     todo.sort_by_key(|(f, _)| !guided.contains(f));
     let mut reductions = vec![];
     let mut rounds = 0;
+    let mut histories: HashMap<Fork, HashMap<u64, Move>> = HashMap::new();
     for round in 1..=level {
         if todo.is_empty() || seed.set.visits == budget {
             break;
@@ -277,7 +278,14 @@ pub fn review(
                 continue;
             }
             let (mut branch, b, prefix) = seed.branch(f, policy, cap);
-            match branch.at_target(&b, prefix, seed.set.plies, &mut stage) {
+            if let Some(history) = histories.remove(&f) {
+                branch.restore_history(history);
+            }
+            let outcome = branch.at_target(&b, prefix, seed.set.plies, &mut stage);
+            if outcome.is_err() {
+                histories.insert(f, branch.take_history());
+            }
+            match outcome {
                 Ok(None) => {
                     let Stage::Shorten(depth) = stage else {
                         unreachable!()

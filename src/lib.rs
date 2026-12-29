@@ -5,7 +5,7 @@ use rust_tsume::{
     movegen::{checking_moves, evasion_moves, in_check, legal_moves},
     piece::{Color, PieceKind},
 };
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub fn parse(sfen: &str, explicit: bool) -> Result<Board, String> {
     let fields: Vec<_> = sfen.split_whitespace().collect();
@@ -136,6 +136,7 @@ pub struct Search {
     budget: u64,
     pub visits: u64,
     pub deferred: u64,
+    history: HashMap<u64, Move>,
     path: Vec<Board>,
 }
 impl Search {
@@ -149,6 +150,7 @@ impl Search {
             budget,
             visits: 0,
             deferred: 0,
+            history: HashMap::new(),
             path: Vec::new(),
         }
     }
@@ -164,6 +166,27 @@ impl Search {
         self.visits += 1;
         Ok(())
     }
+    fn remember(&mut self, b: &Board, m: Move) {
+        if self.generator == Generator::Staged && self.history.len() < 131_072 {
+            self.history.insert(b.hash, m);
+        }
+    }
+    fn prefer_in(&self, b: &Board, moves: &mut Vec<Move>) {
+        if self.generator == Generator::Staged {
+            if let Some(&m) = self.history.get(&b.hash) {
+                if let Some(i) = moves.iter().position(|&x| x == m) {
+                    moves.remove(i);
+                    moves.insert(0, m);
+                }
+            }
+        }
+    }
+    pub(crate) fn take_history(&mut self) -> HashMap<u64, Move> {
+        std::mem::take(&mut self.history)
+    }
+    pub(crate) fn restore_history(&mut self, history: HashMap<u64, Move>) {
+        self.history = history;
+    }
     fn checks(&self, b: &Board) -> Vec<Move> {
         if self.generator == Generator::Replay {
             legal_moves(b)
@@ -171,7 +194,30 @@ impl Search {
                 .filter(|&m| in_check(&b.apply(m), b.turn.opp()))
                 .collect()
         } else {
-            checking_moves(b)
+            let mut moves = checking_moves(b);
+            if self.generator == Generator::Staged {
+                // Near-king checks, captures and promotions first; this is
+                // only move ordering, never a filter on legal checks.
+                if let Some(ksq) = b.king_sq(b.turn.opp()) {
+                    let kf = (ksq % 9) as i32;
+                    let kr = (ksq / 9) as i32;
+                    moves.sort_by_cached_key(|&m| {
+                        let dist = ((m.to % 9) as i32 - kf)
+                            .abs()
+                            .max(((m.to / 9) as i32 - kr).abs());
+                        let not_capture = i32::from(b.squares[m.to as usize].is_none());
+                        let drop_pen = match m.drop_kind {
+                            None => 0,
+                            Some(PieceKind::Gold | PieceKind::Silver) => 1,
+                            Some(PieceKind::Rook | PieceKind::Bishop) => 2,
+                            Some(_) => 3,
+                        };
+                        (dist > 1, not_capture, dist, !m.promote, drop_pen)
+                    });
+                }
+                self.prefer_in(b, &mut moves);
+            }
+            moves
         }
     }
     fn defenses(&mut self, b: &Board) -> (Vec<Move>, Vec<Move>) {
@@ -183,24 +229,31 @@ impl Search {
                         .is_some_and(|s| b.squares[s as usize].unwrap().kind == PieceKind::King)
             });
         }
-        let (real, mut blocks) = evasion_moves(b);
-        if self.generator == Generator::Staged && blocks.len() > 1 {
-            // Group by drop destination or by (from,to). Promotion first.
-            blocks.sort_by_key(|m| {
-                (
-                    m.from.is_none(),
-                    m.to,
-                    m.drop_kind.map(|k| k as u8),
-                    !m.promote,
-                )
-            });
-            let mut seen = HashSet::new();
-            let (mut first, rest): (Vec<_>, Vec<_>) = blocks
-                .into_iter()
-                .partition(|m| seen.insert((m.from, m.to)));
-            self.deferred += rest.len() as u64;
-            first.extend(rest);
-            blocks = first;
+        let (mut real, mut blocks) = evasion_moves(b);
+        if self.generator == Generator::Staged {
+            if blocks.len() > 1 {
+                // Group by drop destination or by (from,to). Promotion first.
+                blocks.sort_by_key(|m| {
+                    (
+                        m.from.is_none(),
+                        m.to,
+                        m.drop_kind.map(|k| k as u8),
+                        !m.promote,
+                    )
+                });
+                let mut seen = HashSet::new();
+                let (mut first, rest): (Vec<_>, Vec<_>) = blocks
+                    .into_iter()
+                    .partition(|m| seen.insert((m.from, m.to)));
+                self.deferred += rest.len() as u64;
+                first.extend(rest);
+                blocks = first;
+            }
+            // Capturing the checker before king flights tends to refute a
+            // false check sooner; history moves take priority in either set.
+            real.sort_by_key(|m| i32::from(b.squares[m.to as usize].is_none()));
+            self.prefer_in(b, &mut real);
+            self.prefer_in(b, &mut blocks);
         }
         (real, blocks)
     }
@@ -312,6 +365,7 @@ impl Search {
             }
             for m in self.checks(b) {
                 if self.win(&b.apply(m), h - 1)? {
+                    self.remember(b, m);
                     return Ok(true);
                 }
             }
@@ -338,6 +392,7 @@ impl Search {
         }
         for m in real.into_iter().chain(blocks) {
             if !self.win(&b.apply(m), h - 1)? {
+                self.remember(b, m);
                 return Ok(false);
             }
         }

@@ -69,6 +69,26 @@ fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
 }
 
 #[test]
+fn mid_review_retries_keep_ordered_search_results_sound() {
+    // MidV1 uses ordered checking/evasion generation and carries proven move
+    // choices across retry rounds. Every budget must still yield a subset of
+    // exhaustive lines and the exact set once complete.
+    let root = parse(MANY, false).unwrap();
+    let policy = Profile::MidV1;
+    let exact = enumerate_profile(&root, SEED, 200000, policy).unwrap();
+    assert!(exact.complete);
+    for n in [0, 1, 5, 20, 50, 100, 500, 200000] {
+        let r = review(&root, SEED, None, n, policy, 3).unwrap();
+        assert!(r.pvs.visits <= n);
+        assert_eq!(r.pvs.complete, r.unresolved == 0);
+        assert!(r.pvs.lines.is_subset(&exact.lines));
+        if r.pvs.complete {
+            assert_eq!(r.pvs.lines, exact.lines);
+        }
+    }
+}
+
+#[test]
 fn cli_level_zero_preserves_output() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_ayazume"))
