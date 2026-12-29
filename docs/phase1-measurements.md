@@ -69,6 +69,29 @@ python3 ayazume/bench/staged.py refs.json results \
 公式手順より2手短い例が7作など。エンジンの提案は `strict_dfpn` の上界と再生検査を通過した詰み手順で、
 公式KIFの厳密な合駒列・分岐表現との差、または公式手順より短い詰みの発見による。
 
+### z003 の追加改善（TailV1 候補の証明木走査）
+
+z003 の公式17手手順は Strict の最短ではなく、TailV1（無駄合省略）の候補だった。
+`BoundedStrictProver` は15手・17手を `DisprovenWithin`、19手を `Proven` と判定し、
+`minimize_strict_mate_controlled` も `ExactMinimal 19` を返す。一方、検証済み Strict 証明木を
+`--spectrum` で走査すると、駒余りなし・TailV1 検証済みの17手経路（公式手順を含む）が存在した。
+従来の代表抽出は solver の Strict PV だけを無駄合省略していたため19手のままだった。
+
+`compose::derive_diagnosed_inner` の代表抽出後に、検証済み証明木の clean path を
+ノード予算付きで走査し、現在より短い最長の clean 長だけを候補にする処理を追加した。
+候補は同じ長さの `--mid --pvs-from --level 3` 相当の review が予算内で完了し、
+`propose` の再生・駒余りなし検査を通った場合だけ採用する。走査・review が未完なら従来候補を保つ。
+
+同一予算（`--proposal-only --auto-nodes --proof-first --nodes 2000000 --ms 12000`）の z003:
+
+| | 提案手数 | 提案 | 2M監査 |
+|---|---:|---|---|
+| 変更前 | 19 | Surplus/Replayed 19手、Strict上界19 | LengthMismatch（未確定フォークあり） |
+| 変更後 | 17 | Replayed 17手・駒余り0、公式手順と完全一致 | Included（Complete、1手順） |
+
+`strict_dfpn=Upper(19)` は変更しない。z086 は25手（Surplus 4）から17手（Surplus 1）になった。
+回帰テスト `proof_dag_clean_path_shortens_tailv1_proposal` を追加した。
+
 ## 再現用ファイル（測定作業ディレクトリ）
 
 `/Users/ataka/Documents/Codex/2026-12-27/deepseek1214` 配下:
