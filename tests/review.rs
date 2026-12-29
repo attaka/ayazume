@@ -1,0 +1,165 @@
+use ayazume::{
+    parse,
+    pvs::{enumerate_profile, review},
+    Generator, Outcome, Profile, Search,
+};
+use std::process::Command;
+const MANY: &str = "8k/9/9/7SB/9/9/9/9/9 b 2S 1";
+const SEED: &str = "S*1b 1a1b 1d2c+ 1b2a S*2b";
+
+#[test]
+fn completed_review_matches_every_fork_in_legacy_enumeration() {
+    let root = parse(MANY, false).unwrap();
+    for policy in [Profile::TailV1, Profile::MidV1] {
+        let Outcome::Found(s) = Search::new(&root, policy, Generator::Replay, 500000)
+            .solve(&root, 5)
+            .0
+        else {
+            panic!()
+        };
+        for line in s.lines {
+            let seq = line.moves.join(" ");
+            let original = enumerate_profile(&root, &seq, 200000, policy).unwrap();
+            assert!(original.complete);
+            for level in [1, 3, 50] {
+                let r = review(&root, &seq, None, 200000, policy, level).unwrap();
+                assert!(r.pvs.complete);
+                assert_eq!(r.unresolved, 0);
+                assert!(r.pending.is_empty());
+                assert_eq!(r.pvs.lines, original.lines);
+            }
+        }
+    }
+}
+
+#[test]
+fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
+    let b = parse(MANY, false).unwrap();
+    let p = Profile::TailV1;
+    let complete = enumerate_profile(&b, SEED, 200000, p).unwrap();
+    for n in [0, 1, 5, 20, 50, 100, 500] {
+        let r = review(&b, SEED, None, n, p, 3).unwrap();
+        assert!(r.pvs.visits <= n);
+        assert!(r.rounds <= 3);
+        assert!(r.pvs.lines.is_subset(&complete.lines));
+        assert_eq!(r.pvs.complete, r.unresolved == 0);
+        if r.pvs.complete {
+            assert_eq!(r.pvs.lines, complete.lines)
+        }
+        if n == 0 {
+            assert!(!r.pvs.complete);
+            assert_eq!(r.rounds, 0);
+        }
+    }
+    for level in [0, 51] {
+        assert!(review(&b, SEED, None, 200000, p, level).is_err());
+    }
+    assert!(review(&b, "S*1b", None, 200000, p, 3).is_err());
+}
+
+#[test]
+fn cli_level_zero_preserves_output() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([MANY, "--pvs-from", SEED])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let base = run(&[]);
+    assert!(base.status.success());
+    assert_eq!(base.stdout, run(&["--level", "0"]).stdout);
+    let r = run(&["--level", "3", "--nodes", "200000"]);
+    assert!(r.status.success());
+    let s = String::from_utf8(r.stdout).unwrap();
+    assert!(s.contains("pvs=Complete target_plies=5 count=10"), "{s}");
+    assert!(s.contains("unresolved_forks=0"));
+    assert!(!run(&["--level", "51"]).status.success());
+}
+
+#[test]
+fn strategy_witnesses_cannot_add_uncertified_lines_to_the_set() {
+    let root = parse(MANY, false).unwrap();
+    let mate = ayazume::compose::derive(&root, 200000, true, 10000, 0).unwrap();
+    let seed = mate
+        .proposal
+        .unwrap()
+        .line
+        .iter()
+        .map(|m| m.to_usi())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let exact = enumerate_profile(&root, &seed, 200000, Profile::TailV1).unwrap();
+    let run = |n| {
+        review(
+            &root,
+            &seed,
+            Some(&ayazume::pvs::StrategyLines::scan(
+                &root,
+                &mate.strategy,
+                5,
+                n,
+            )),
+            n,
+            Profile::TailV1,
+            3,
+        )
+        .unwrap()
+    };
+    let limited = run(0);
+    assert_eq!(limited.scan_complete, Some(false));
+    assert!(!limited.pvs.complete);
+    assert!(limited.pending.is_empty());
+    let done = run(200000);
+    assert_eq!(done.scan_complete, Some(true));
+    assert!(done.pvs.complete);
+    assert_eq!(done.pvs.lines, exact.lines);
+    assert!(done.pending.is_empty());
+}
+
+#[test]
+fn rebuild_uses_the_proof_but_preserves_other_defences() {
+    use ayazume::{compose, pvs::StrategyLines};
+    use rust_tsume::{
+        board::Move,
+        control::Control,
+        proof::{check_proof_dag, ProofDag},
+    };
+    let b = parse(MANY, false).unwrap();
+    let mv = |s: &str| Move::from_usi(s).unwrap();
+    let mut d = ProofDag::new();
+    let a = d.add_attack(mv("S*1b"), ProofDag::MATED_ID);
+    let c = d.add_attack(mv("S*2b"), ProofDag::MATED_ID);
+    let left = d.add_defend(vec![(mv("1b1a"), a), (mv("1b2a"), c)]);
+    let left = d.add_attack(mv("1d2c+"), left);
+    let right = d.add_attack(mv("2c3b+"), ProofDag::MATED_ID);
+    let right = d.add_defend(vec![(mv("2b3a"), right)]);
+    let right = d.add_attack(mv("S*2c"), right);
+    let children = d.add_defend(vec![(mv("1a1b"), left), (mv("1a2b"), right)]);
+    let root = d.add_attack(mv("S*1b"), children);
+    d.set_root(root);
+    assert!(check_proof_dag(&b, &d));
+    let seq = "S*1b 1a2b S*2c 2b3a 2c3b+";
+    let moves = seq.split_whitespace().map(mv).collect::<Vec<_>>();
+    let mut p = compose::propose(&b, &moves, &mut Control::unlimited(), 0).unwrap();
+    let mut scan = StrategyLines::scan(&b, &d, 5, 200000);
+    assert!(!scan.rebuild(&mut p, 3, 0, 0));
+    assert_eq!(p.line, moves);
+    assert!(scan.rebuild(&mut p, 3, 200000, 0));
+    assert_eq!(p.line[1], mv("1a1b"));
+    assert!(scan.probes >= 2);
+    assert_eq!(scan.comparisons.len(), 2);
+    assert!(scan.comparisons.iter().all(|c| c.ply == 2
+        && c.limit == 1
+        && c.verdict == rust_tsume::shortest::StrictBoundedVerdict::DisprovenWithin));
+    let new = p
+        .line
+        .iter()
+        .map(Move::to_usi)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let r = review(&b, &new, Some(&scan), 200000, Profile::TailV1, 3).unwrap();
+    assert!(r.pvs.complete);
+    assert!(r.pvs.lines.iter().any(|l| l.join(" ") == seq));
+    assert!(r.pvs.visits <= 200000);
+}

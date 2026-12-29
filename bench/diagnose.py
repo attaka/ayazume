@@ -36,10 +36,12 @@ def diagnose(seed, ref, lines, complete, frames=(), ref_frames=()):
     return dict(result, reason=reason)
 
 
-def measure(binary, sfen, seed, nodes, mid):
+def measure(binary, sfen, seed, nodes, mid, level=0):
     cmd = [binary, sfen, '--nodes', str(nodes), '--pvs-from', ' '.join(seed)]
     if mid:
         cmd.append('--mid')
+    if level:
+        cmd.extend(['--level', str(level)])
     header, *rows = subprocess.check_output(cmd, text=True).splitlines()
     meta = dict(re.findall(r'(\w+)=(\w+)', header))
     lines = [s.split()[1:] for s in rows if s.startswith('pvs-line ')]
@@ -53,6 +55,7 @@ def main():
     parser.add_argument('references', type=Path, help='JSON mapping id to [SFEN, USI array]')
     parser.add_argument('--tail', action='store_true')
     parser.add_argument('--nodes', type=int, default=2_000_000)
+    parser.add_argument('--level', type=int, default=0, choices=range(51), metavar='0..50')
     args = parser.parse_args()
     refs = json.loads(args.references.read_text(encoding='utf-8'))
     for row in map(json.loads, sys.stdin):
@@ -61,7 +64,7 @@ def main():
             print(json.dumps(dict(id=key, reason='missing')))
             continue
         sfen = row['sfen']
-        lines, complete, nodes = measure(RELEASE / 'ayazume', sfen, seed, args.nodes, not args.tail)
+        lines, complete, nodes = measure(RELEASE / 'ayazume', sfen, seed, args.nodes, not args.tail, args.level)
         start, ref = refs[key]
 
         def replay(board, moves):
@@ -75,6 +78,8 @@ def main():
         result.update(id=key, plies=len(seed), reference_plies=len(ref),
                       count=len(lines), complete=complete, nodes=nodes,
                       profile='TailV1' if args.tail else 'MidV1')
+        if args.level:
+            result['level'] = args.level
         print(json.dumps(result), flush=True)
 
 

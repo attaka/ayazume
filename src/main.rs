@@ -23,6 +23,30 @@ fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::
     Ok(())
 }
 
+fn print_review(
+    out: &mut impl std::io::Write,
+    review: ayazume::pvs::Review,
+) -> std::io::Result<()> {
+    print_pvs(out, review.pvs)?;
+    writeln!(
+        out,
+        "review_rounds={} unresolved_forks={} shorter_forks={} strategy_scan={} pending_lines={}",
+        review.rounds,
+        review.unresolved,
+        review.shorter,
+        match review.scan_complete {
+            Some(true) => "Complete",
+            Some(false) => "Incomplete",
+            None => "Unavailable",
+        },
+        review.pending.len()
+    )?;
+    for line in review.pending {
+        writeln!(out, "pending-line {}", line.join(" "))?;
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -42,6 +66,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut why = None;
     let mut proposal_only = false;
     let mut pvs = false;
+    let mut level = 0u8;
     let mut seed = None;
     let mut cache = false;
     let mut refine_ms = None;
@@ -49,7 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
+            "{usage} [--ms 12000] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
         )?;
         return Ok(());
     }
@@ -80,6 +105,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--why-defense" => why = Some(args.next().ok_or(usage)?),
             "--explain-tail" => explain_tail = true,
             "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--level" => level = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--pvs" => pvs = true,
             "--pvs-from" => seed = Some(args.next().ok_or(usage)?),
             "--proposal-only" => proposal_only = true,
@@ -96,6 +122,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && (save.is_some() || ms.is_some() || check > 0 || refine_ms.is_some() || eager)
     {
         return Err("incompatible option for --pvs-from".into());
+    }
+    if level > 50 {
+        return Err("--level must be in 0..=50".into());
+    }
+    if level > 0
+        && (strict_only
+            || compare
+            || why.is_some()
+            || explain_tail
+            || after.is_some()
+            || blocks
+            || verify.is_some())
+    {
+        return Err("--level requires PV enumeration".into());
     }
     proposal_only |= pvs || seed.is_some();
     if cache && (proposal_only || explain_tail || verify.is_some()) {
@@ -193,11 +233,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
+    let report_pvs = |out: &mut std::io::StdoutLock<'_>,
+                      seq: &str,
+                      strategy: Option<&ayazume::pvs::StrategyLines>|
+     -> Result<(), Box<dyn std::error::Error>> {
+        if level == 0 {
+            print_pvs(
+                out,
+                ayazume::pvs::enumerate_profile(&b, seq, budget, policy)?,
+            )?;
+        } else {
+            print_review(
+                out,
+                ayazume::pvs::review(&b, seq, strategy, budget, policy, level)?,
+            )?;
+        }
+        Ok(())
+    };
     if let Some(seq) = seed {
-        print_pvs(
-            &mut out,
-            ayazume::pvs::enumerate_profile(&b, &seq, budget, policy)?,
-        )?;
+        report_pvs(&mut out, &seq, None)?;
         return Ok(());
     }
     if explain_tail {
@@ -316,7 +370,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "verified=Mate strict_upper={n}")?;
         return Ok(());
     }
-    let full = if after.is_none() && (!strict_only || save.is_some()) {
+    let mut full = if after.is_none() && (!strict_only || save.is_some()) {
         compose::derive(&b, budget, !eager, ms.unwrap_or(12000), check)
     } else {
         None
@@ -335,7 +389,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "proof=Verified strict_upper={bound}")?;
     }
     if !strict_only && after.is_none() {
-        if let Some(mut p) = full.and_then(|m| m.proposal) {
+        if let Some(mut p) = full.as_mut().and_then(|m| m.proposal.take()) {
             if let Some(limit) = refine_ms {
                 let state = if p.surplus == 0 {
                     "Unneeded"
@@ -345,6 +399,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "Kept"
                 };
                 writeln!(out, "refinement={state}")?;
+            }
+            let mut strategy = None;
+            if let Some(mate) = full.as_ref().filter(|_| level > 0 && p.line.len() <= 127) {
+                let mut scan =
+                    ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget);
+                let changed =
+                    mate.upper == p.line.len() && scan.rebuild(&mut p, level, budget, check);
+                writeln!(
+                    out,
+                    "level={level} rebuild={} strict_probes={} shorter_probes={} rebuild_nodes={}",
+                    if changed { "Replaced" } else { "Kept" },
+                    scan.probes,
+                    scan.comparisons
+                        .iter()
+                        .filter(|c| matches!(
+                            c.verdict,
+                            rust_tsume::shortest::StrictBoundedVerdict::Proven { .. }
+                        ))
+                        .count(),
+                    scan.visits
+                )?;
+                for c in &scan.comparisons {
+                    use rust_tsume::shortest::StrictBoundedVerdict::*;
+                    let reason = match c.verdict {
+                        Proven { strict_plies } => {
+                            format!("Shorter strict_suffix_upper={strict_plies}")
+                        }
+                        DisprovenWithin => "NoShorterStrict".into(),
+                        Unknown => "Unknown".into(),
+                    };
+                    writeln!(
+                        out,
+                        "comparison ply={} reply={} strict_suffix_limit={} result={reason}",
+                        c.ply,
+                        c.reply.to_usi(),
+                        c.limit
+                    )?;
+                }
+                strategy = Some(scan);
             }
             writeln!(
                 out,
@@ -372,10 +465,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if p.line.len() > 127 {
                     writeln!(out, "pvs=Unknown reason=Length")?;
                 } else {
-                    print_pvs(
-                        &mut out,
-                        ayazume::pvs::enumerate_profile(&b, &seq, budget, policy)?,
-                    )?;
+                    report_pvs(&mut out, &seq, strategy.as_ref())?;
                 }
             }
             if let Some(r) = p.check {

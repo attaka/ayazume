@@ -25,6 +25,9 @@ def evaluate(key, sfen, row, args):
                   nodes=args.nodes, ms=args.ms, refine_ms=args.refine_ms)
     cmd = [APP / "target/release/ayazume", sfen, "--proposal-only",
            "--nodes", str(args.nodes), "--ms", str(args.ms)]
+    if args.level:
+        cmd.extend(["--level", str(args.level)])
+        result["level"] = args.level
     if args.refine_ms:
         cmd.extend(["--refine-ms", str(args.refine_ms)])
     start = time.monotonic()
@@ -38,6 +41,9 @@ def evaluate(key, sfen, row, args):
             raise ValueError("unexpected enumeration")
         result.update(strict=data["strict_dfpn"], proposal=data["proposal"],
                       refinement=data.get("refinement"))
+        if "rebuild" in data:
+            result.update(rebuild=data["rebuild"], strict_probes=int(data["strict_probes"]),
+                          shorter_probes=int(data["shorter_probes"]), rebuild_nodes=int(data["rebuild_nodes"]))
         if data["proposal"] != "Unknown":
             pv = re.search(r" pv=(.+)", out)[1]
             assert len(pv.split()) == int(data["plies"])
@@ -54,6 +60,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--nodes", type=int, default=2_000_000)
     parser.add_argument("--ms", type=int, default=12000)
+    parser.add_argument("--level", type=int, default=0, choices=range(51), metavar="0..50")
     parser.add_argument("--refine-ms", type=int, default=0)
     parser.add_argument("--timeout", type=int, default=75)
     parser.add_argument("--moves", action="store_true")
