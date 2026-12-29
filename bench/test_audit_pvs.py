@@ -18,3 +18,15 @@ class AuditTest(TestCase):
         self.assertEqual(score(complete, pv, alt)['status'], 'Absent')
         with self.assertRaises(ValueError):
             score(partial.replace('unresolved_forks=1', 'unresolved_forks=0'), pv, alt)
+
+    def test_attacker_promotion_is_rejected_even_if_it_matches_reference(self):
+        pv = ['8a7a', '3e7a', '2e6e']
+        reference = ['8a7a+', '3e7a', '2e6e']
+        output = ('pvs=Complete target_plies=3 count=2 pvs_nodes=20\n'
+                  'pvs-line 8a7a 3e7a 2e6e\npvs-line 8a7a+ 3e7a 2e6e\n'
+                  'unresolved_forks=0\n')
+        with self.assertRaisesRegex(ValueError, 'attacker ply 1'):
+            score(output, pv, reference)
+        defender_alt = ['8a7a', '3e7a+', '2e6e']
+        output = output.replace('8a7a+ 3e7a', '8a7a 3e7a+')
+        self.assertEqual(score(output, pv, defender_alt)['status'], 'Included')

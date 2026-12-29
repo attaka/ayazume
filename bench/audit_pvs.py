@@ -24,12 +24,20 @@ def candidates(paths, refs):
     return chosen
 
 
+def first_difference(left, right):
+    return next((i for i, (a, b) in enumerate(zip(left, right)) if a != b), None)
+
+
 def score(output, pv, ref):
     header = re.search(r'^pvs=(Complete|Incomplete) target_plies=(\d+) count=(\d+) ', output, re.M)
     lines = set(re.findall(r'^pvs-line (.+)$', output, re.M))
     if (not header or int(header[2]) != len(pv) or len(lines) != int(header[3])
             or any(len(line.split()) != len(pv) for line in lines)):
         raise ValueError('inconsistent PV enumeration')
+    for line in sorted(lines):
+        divergence = first_difference(pv, line.split())
+        if divergence is not None and divergence % 2 == 0:
+            raise ValueError(f'PV first differs on attacker ply {divergence + 1}: {line}')
     forks = re.findall(r'^unresolved-fork ply=(\d+) reply=(\S+) stage=(\w+) total_limit=(\d+)$',
                        output, re.M)
     unresolved = int(re.search(r'\bunresolved_forks=(\d+)', output)[1])
@@ -43,7 +51,7 @@ def score(output, pv, ref):
         status = 'Absent'
     else:
         status = 'Undecided'
-    first = next((i for i, (x, y) in enumerate(zip(pv, ref)) if x != y), None)
+    first = first_difference(pv, ref)
     stage, limit = next(((s, n) for i, m, s, n in forks
                          if first is not None and int(i) == first + 1 and ref[first] == m), ('', ''))
     return dict(status=status, enumeration=header[1], count=len(lines), unresolved=unresolved,

@@ -35,3 +35,15 @@ python3 -m unittest discover -s bench
 同手数の未確定7作と z007 の攻方分岐を確認する。手数差65作と候補なし128作は手数差の原因調査と60秒・300秒枠の再探索を行う。最後に234作を統一条件で測定し、代表150作以上を目標とする。
 
 全件の測定では、手元の棋譜からIDと `[SFEN, 作意のUSI指し手配列]` の対応を記述したJSONを用意する。`bench/staged.py` と `bench/audit_pvs.py` の使い方はREADMEを参照する。
+
+## z130 の桂合だけを再検査する
+
+初手から6手目の桂合までを固定し、33手の候補より短い総31手以内の詰みを調べる。400万ノードで総19手に絞った試行と、1600万ノードで総31手までを調べた試行は、いずれも予算切れだった。結果は未確定として扱う。
+
+```sh
+prefix='6h5g 5f6e 6g6f 6e6d 9f9g N*8f'
+target/release/ayazume "$sfen" --mid --cache --after "$prefix" --max 19 --nodes 4000000
+target/release/ayazume "$sfen" --mid --cache --after "$prefix" --max 31 --nodes 16000000
+```
+
+旧 `deepseek` の `9da9281` は、成・不成で初手が異なる手順を探索予算ゼロでもPVsに追加できた。現在はRustの回帰テストとPythonの照合ツールでこの混入を検出する。
