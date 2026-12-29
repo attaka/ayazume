@@ -84,16 +84,25 @@ impl Seed {
     }
 }
 
-/// Choose a promotion variant of a clean representative when it is preferred
-/// by the same capture/promotion tie-break used for presentation: scanning
-/// attacker plies from the start, a promotion beats a non-promotion. Seeds
-/// that alter anything other than promotion flags are ignored.
-pub fn preferred_promotion_seed(root: &Board, seq: &str) -> Result<Option<Vec<String>>, String> {
+fn preferred_promotion_variant(
+    root: &Board,
+    seq: &str,
+    defense: bool,
+) -> Result<Option<Vec<String>>, String> {
     let mut best: Vec<String> = seq.split_whitespace().map(str::to_owned).collect();
     if best.is_empty() || best.len().is_multiple_of(2) {
         return Ok(None);
     }
-    for seed in promotion_seeds(root, seq)? {
+    let attack = promotion_seeds(root, seq)?;
+    let seeds: Vec<Vec<String>> = if defense {
+        attack
+            .into_iter()
+            .chain(promotion::defender_promotion_seeds(root, seq)?)
+            .collect()
+    } else {
+        attack.into_iter().collect()
+    };
+    for seed in seeds {
         if seed.len() != best.len()
             || !seed
                 .iter()
@@ -113,6 +122,27 @@ pub fn preferred_promotion_seed(root: &Board, seq: &str) -> Result<Option<Vec<St
     }
     let current: Vec<String> = seq.split_whitespace().map(str::to_owned).collect();
     Ok((best != current).then_some(best))
+}
+
+/// Choose a promotion variant of a clean representative when it is preferred
+/// by the same capture/promotion tie-break used for presentation: scanning
+/// attacker plies from the start, a promotion beats a non-promotion. Seeds
+/// that alter anything other than promotion flags are ignored.
+pub fn preferred_promotion_seed(root: &Board, seq: &str) -> Result<Option<Vec<String>>, String> {
+    preferred_promotion_variant(root, seq, false)
+}
+
+/// Add the promotion-first form of each enumerated line when a promotion
+/// variant rejoins the same proof. The original form is kept because some
+/// official solutions use non-promotion and both forms are valid mates.
+fn prefer_promotion_lines(root: &Board, lines: &mut BTreeSet<Vec<String>>) {
+    let current: Vec<Vec<String>> = lines.iter().cloned().collect();
+    for line in current {
+        let seq = line.join(" ");
+        if let Ok(Some(better)) = preferred_promotion_variant(root, &seq, true) {
+            lines.insert(better);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -153,6 +183,7 @@ pub fn enumerate_profile(
             _ => {}
         }
     }
+    prefer_promotion_lines(root, &mut seed.set.lines);
     Ok(seed.set)
 }
 
@@ -342,6 +373,7 @@ pub fn review(
         .filter(|(f, _)| todo.contains(f))
         .map(|(_, l)| l)
         .collect();
+    prefer_promotion_lines(root, &mut seed.set.lines);
     Ok(Review {
         pvs: seed.set,
         pending,

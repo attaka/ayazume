@@ -563,7 +563,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     if let Some(next) = compose::propose(&b, &moves, &mut ctl, check) {
                         if next.surplus == 0 && next.line.len() == p.line.len() {
                             p = next;
-                            seq = better.join(" ");
                         }
                     }
                 }
@@ -635,6 +634,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 strategy = Some(scan);
             }
+            seq = p
+                .line
+                .iter()
+                .map(|m| m.to_usi())
+                .collect::<Vec<_>>()
+                .join(" ");
             writeln!(
                 out,
                 "proposal={} plies={} surplus={} pv={}",
