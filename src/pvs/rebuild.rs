@@ -223,6 +223,12 @@ impl StrategyLines {
                 .iter()
                 .max_by_key(|(m, _)| {
                     (
+                        level >= 3
+                            && replies
+                                .iter()
+                                .all(|(r, _)| r.from == board.king_sq(board.turn))
+                            && remaining >= 3
+                            && active.iter().filter(|l| l[i] == *m).take(2).count() > 1,
                         board.squares[m.to as usize].is_some(),
                         m.promote,
                         *m == original.line[i],
@@ -238,5 +244,262 @@ impl StrategyLines {
         }
         let line = active.first()?;
         (*line != &original.line).then(|| (*line).clone())
+    }
+}
+
+impl StrategyLines {
+    // The strict proof can outlive the displayed mate (futile blocks).
+    // Reopen the target before partitioning PVs by first differing defence.
+    pub fn reconsider(
+        &mut self,
+        dag: &ProofDag,
+        upper: usize,
+        proposal: &mut compose::Proposal,
+        budget: u64,
+        check: u64,
+    ) -> Option<&'static str> {
+        use crate::{Generator, Outcome, Profile, Search};
+        let n = proposal.line.len();
+        if !self.complete || !(3..=125).contains(&n) || proposal.surplus != 0 {
+            return None;
+        }
+        let room = (budget / 2).saturating_sub(self.visits);
+        if room < 64 {
+            return None;
+        }
+        let mut ctl = Control::new(None, None, Some(room));
+        let mut replacement = None;
+        // A promotion followed by capture can rejoin immediately. Only
+        // adopt an actual proof path with identical remaining moves.
+        for l in &self.lines {
+            if l.len() != n {
+                continue;
+            }
+            if let Some(i) = l.iter().zip(&proposal.line).position(|(a, b)| a != b) {
+                let mut promoted = proposal.line[i];
+                promoted.promote = true;
+                if i % 2 == 0
+                    && i + 1 < n
+                    && l[i] == promoted
+                    && l[i + 1].to == promoted.to
+                    && l[i + 1..] == proposal.line[i + 1..]
+                {
+                    replacement = Some((l.clone(), "PromotionRejoin"));
+                    break;
+                }
+            }
+        }
+        let shorter = self.comparisons.last().is_some_and(|last| {
+            self.comparisons
+                .iter()
+                .filter(|c| c.ply == last.ply)
+                .all(|c| matches!(c.verdict, StrictBoundedVerdict::Proven { .. }))
+        });
+        // A late tie says nothing about earlier single-reply choices in
+        // the strict strategy. Recheck the first move in that case too.
+        let late = self.comparisons.first().is_some_and(|c| c.ply > 2);
+        if replacement.is_none() && (shorter || late) {
+            // Prefer a completed nominal minimax result after the actual
+            // first check. A subtotal from an interrupted collect is unusable.
+            let cap = room / 2;
+            let search =
+                Search::new(&self.root, Profile::MidV1, Generator::Staged, cap).with_cache(true);
+            if let Ok((result, visits, _)) =
+                search.after(&self.root, &proposal.line[0].to_usi(), n as u16)
+            {
+                ctl.charge_nodes(visits);
+                if let Outcome::Found(s) = result {
+                    if let Some(l) = s
+                        .lines
+                        .iter()
+                        .find(|l| l.surplus == 0 && s.length as usize != n)
+                    {
+                        replacement = Some((
+                            l.moves.iter().map(|m| Move::from_usi(m).unwrap()).collect(),
+                            "AfterCheck",
+                        ));
+                    }
+                } else if shorter && matches!(result, Outcome::Interrupted { .. }) {
+                    // A separate clean branch outside the group just
+                    // shortened is a presentation candidate, not a proof
+                    // of the optimal length under MidV1.
+                    let pivot = self.comparisons.last().unwrap().ply - 1;
+                    let mut sweep = Sweep {
+                        target: n - 2,
+                        dag,
+                        ctl: ctl.sub_budget(room / 4),
+                        lines: vec![],
+                    };
+                    let done = sweep
+                        .visit(dag.root, &mut vec![self.root.clone()], &mut vec![])
+                        .is_ok();
+                    ctl.charge_nodes(sweep.ctl.nodes_used().min(room / 4));
+                    if done {
+                        replacement = sweep
+                            .lines
+                            .into_iter()
+                            .find(|line| {
+                                line.iter()
+                                    .zip(&proposal.line)
+                                    .position(|(a, b)| a != b)
+                                    .is_some_and(|i| {
+                                        i % 2 == 1
+                                            && i <= pivot
+                                            && !self.lines.iter().any(|l| l[..=i] == line[..=i])
+                                    })
+                            })
+                            .map(|l| (l, "AlternateBranch"));
+                    }
+                }
+            }
+        }
+        if replacement.is_none() && !shorter && n < upper {
+            let mut sweep = Sweep {
+                target: n + 2,
+                dag,
+                ctl: ctl.sub_budget(room / 4),
+                lines: vec![],
+            };
+            let done = sweep
+                .visit(dag.root, &mut vec![self.root.clone()], &mut vec![])
+                .is_ok();
+            ctl.charge_nodes(sweep.ctl.nodes_used().min(room / 4));
+            if done {
+                // A longer witness alone is insufficient. Require the
+                // previous horizon to fail on this very history.
+                sweep.lines.sort_by_key(|l| {
+                    std::cmp::Reverse(
+                        l.iter()
+                            .zip(&proposal.line)
+                            .take_while(|(a, b)| a == b)
+                            .count(),
+                    )
+                });
+                let mut tried = std::collections::HashSet::new();
+                for l in sweep.lines {
+                    let Some(i) = l.iter().zip(&proposal.line).position(|(a, b)| a != b) else {
+                        continue;
+                    };
+                    if i % 2 == 0 || !tried.insert((i, l[i])) {
+                        continue;
+                    }
+                    let cap = ctl.remaining_budget().unwrap_or(0).saturating_sub(1024);
+                    if cap == 0 {
+                        break;
+                    }
+                    let mut search =
+                        Search::new(&self.root, Profile::MidV1, Generator::Staged, cap)
+                            .with_cache(true);
+                    let seq = l[..=i]
+                        .iter()
+                        .map(Move::to_usi)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let Ok((b, _)) = search.play_prefix(&self.root, &seq, n as u16) else {
+                        continue;
+                    };
+                    let h = (n - i - 1) as u16;
+                    // The next clean line is only a candidate. Its old
+                    // bound must be disproved, even if the new upper
+                    // bound has not been proved by nominal minimax.
+                    let holds = matches!(search.win(&b, h), Ok(false));
+                    let parent = search.path.last().unwrap();
+                    let block = parent.squares[l[i].to as usize].is_none()
+                        && l[i].from != parent.king_sq(parent.turn);
+                    // Test the parent with all siblings, including the
+                    // zero-cost recapture rule. Testing the reply alone
+                    // would count a futile interposition as two plies.
+                    let extends = if holds && block {
+                        let parent = search.path.pop().unwrap();
+                        matches!(search.win(&parent, h + 1), Ok(false))
+                    } else {
+                        holds
+                    };
+                    ctl.charge_nodes(search.visits);
+                    if extends {
+                        replacement = Some((l, "OldBoundExceeded"));
+                        break;
+                    }
+                }
+            }
+        }
+        // Different destinations of the same moving defence may both
+        // be optimal but only one may leave the attacking hand empty.
+        // A strict witness may also spend two extra plies on that piece.
+        if replacement.is_none()
+            && n == upper
+            && n >= 5
+            && self.comparisons.is_empty()
+            && proposal.line[1].from.is_some()
+            && proposal.line[1].to == proposal.line[2].to
+        {
+            let mut sweep = Sweep {
+                target: n - 2,
+                dag,
+                ctl: ctl.sub_budget(room / 8),
+                lines: vec![],
+            };
+            let done = sweep
+                .visit(dag.root, &mut vec![self.root.clone()], &mut vec![])
+                .is_ok();
+            ctl.charge_nodes(sweep.ctl.nodes_used().min(room / 8));
+            if done {
+                let original = proposal.line[1];
+                let mut alternatives = Vec::new();
+                for line in sweep.lines {
+                    if line[0] == proposal.line[0]
+                        && line[1].from == original.from
+                        && line[1].to != original.to
+                        && !alternatives.contains(&line[1])
+                    {
+                        alternatives.push(line[1]);
+                    }
+                }
+                if !alternatives.is_empty() {
+                    let mut solve = |reply: Move| {
+                        let cap = ctl.remaining_budget()?.saturating_sub(1024).min(room / 2);
+                        let prefix = format!("{} {}", proposal.line[0].to_usi(), reply.to_usi());
+                        let (result, used, _) =
+                            Search::new(&self.root, Profile::MidV1, Generator::Staged, cap)
+                                .with_cache(true)
+                                .after(&self.root, &prefix, (n - 2) as u16)
+                                .ok()?;
+                        ctl.charge_nodes(used);
+                        match result {
+                            Outcome::Found(s) => Some(s),
+                            _ => None,
+                        }
+                    };
+                    if let Some(first) =
+                        solve(original).filter(|s| s.lines.iter().all(|l| l.surplus != 0))
+                    {
+                        for reply in alternatives {
+                            if let Some(other) = solve(reply).filter(|s| s.length == first.length) {
+                                if let Some(l) = other.lines.iter().find(|l| l.surplus == 0) {
+                                    replacement = Some((
+                                        l.moves
+                                            .iter()
+                                            .map(|m| Move::from_usi(m).unwrap())
+                                            .collect(),
+                                        "CleanDefence",
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let result = replacement.and_then(|(l, reason)| {
+            let p = compose::propose(&self.root, &l, &mut ctl, check)?;
+            if p.line != l || p.surplus != 0 || p.line == proposal.line {
+                return None;
+            }
+            *proposal = p;
+            Some(reason)
+        });
+        self.visits += ctl.nodes_used().min(room);
+        result
     }
 }

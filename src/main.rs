@@ -60,6 +60,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut price = false;
     let mut check = 0u64;
     let mut ms = None;
+    let mut retry = None;
     let mut save = None;
     let mut verify = None;
     let mut explain_tail = false;
@@ -74,7 +75,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
+            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI]"
         )?;
         return Ok(());
     }
@@ -85,6 +86,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match flag.as_str() {
             "--after" => after = Some(args.next().ok_or(usage)?),
             "--price" => price = true,
+            "--retry" => {
+                retry = Some((
+                    args.next().ok_or(usage)?.parse::<u64>()?,
+                    args.next().ok_or(usage)?.parse::<u32>()?,
+                ))
+            }
             "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--check" => check = args.next().ok_or(usage)?.parse()?,
             "--proof" => save = Some(args.next().ok_or(usage)?),
@@ -122,6 +129,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && (save.is_some() || ms.is_some() || check > 0 || refine_ms.is_some() || eager)
     {
         return Err("incompatible option for --pvs-from".into());
+    }
+    if retry.is_some()
+        && (!pvs
+            || seed.is_some()
+            || save.is_some()
+            || retry.is_some_and(|(n, t)| n == 0 || t == 0))
+    {
+        return Err("--retry requires --pvs and positive NODES MS, without --proof".into());
     }
     if level > 50 {
         return Err("--level must be in 0..=50".into());
@@ -375,6 +390,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    if let Some((nodes, limit)) = retry {
+        if full.as_ref().and_then(|m| m.proposal.as_ref()).is_none() {
+            let extra = compose::derive(&b, nodes, !eager, limit, check);
+            let recovered = extra.as_ref().is_some_and(|m| m.proposal.is_some());
+            if recovered || full.is_none() {
+                full = extra;
+            }
+            writeln!(
+                out,
+                "retry_nodes={nodes} retry_ms={limit} retry_recovered={recovered}"
+            )?;
+        }
+    }
     let fact = match full.as_ref() {
         Some(mate) => Strict::Upper(mate.upper),
         None if after.is_some() => Strict::Unknown,
@@ -404,8 +432,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(mate) = full.as_ref().filter(|_| level > 0 && p.line.len() <= 127) {
                 let mut scan =
                     ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget);
-                let changed =
+                let mut changed =
                     mate.upper == p.line.len() && scan.rebuild(&mut p, level, budget, check);
+                if level >= 3 && mid {
+                    let before = p.line.len();
+                    if let Some(reason) =
+                        scan.reconsider(&mate.strategy, mate.upper, &mut p, budget, check)
+                    {
+                        changed = true;
+                        writeln!(
+                            out,
+                            "revision={reason} previous_plies={before} revised_plies={}",
+                            p.line.len()
+                        )?;
+                    }
+                }
                 writeln!(
                     out,
                     "level={level} rebuild={} strict_probes={} shorter_probes={} rebuild_nodes={}",

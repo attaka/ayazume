@@ -163,3 +163,54 @@ fn rebuild_uses_the_proof_but_preserves_other_defences() {
     assert!(r.pvs.lines.iter().any(|l| l.join(" ") == seq));
     assert!(r.pvs.visits <= 200000);
 }
+
+#[test]
+fn retry_is_opt_in_and_does_not_expand_review_budget() {
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([MANY, "--pvs", "--mid", "--level", "3", "--nodes", "1"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let first = run(&[]);
+    assert!(String::from_utf8(first.stdout)
+        .unwrap()
+        .contains("proposal=Unknown"));
+    let next = run(&["--retry", "200000", "10000"]);
+    assert!(next.status.success());
+    let s = String::from_utf8(next.stdout).unwrap();
+    assert!(s.contains("retry_recovered=true"), "{s}");
+    assert!(s.contains("pvs_nodes=1\n"), "{s}");
+    assert!(!run(&["--retry", "0", "1"]).status.success());
+}
+
+#[test]
+fn immediate_recapture_can_rejoin_a_promoted_proof_line() {
+    use ayazume::{compose, pvs::StrategyLines};
+    use rust_tsume::{board::Move, control::Control, proof::ProofDag};
+    // Three-ply suffix from the z204 comparison.
+    let b = parse(
+        "1R7/4+b4/3+L1l3/+p1k1S4/6+b+R1/1L6K/3S5/9/9 b 17pl4n2s4g 1",
+        false,
+    )
+    .unwrap();
+    let mv = |s: &str| Move::from_usi(s).unwrap();
+    let mut d = ProofDag::new();
+    let finish = d.add_attack(mv("2e6e"), ProofDag::MATED_ID);
+    let reply = d.add_defend(vec![(mv("3e7a"), finish)]);
+    let root = d.add_attack(mv("8a7a+"), reply);
+    d.set_root(root);
+    let raw = [mv("8a7a"), mv("3e7a"), mv("2e6e")];
+    let mut p = compose::propose(&b, &raw, &mut Control::unlimited(), 0).unwrap();
+    let mut scan = StrategyLines::scan(&b, &d, 3, 200000);
+    assert_eq!(scan.reconsider(&d, 3, &mut p, 0, 0), None);
+    assert_eq!(p.line, raw);
+    assert_eq!(
+        scan.reconsider(&d, 3, &mut p, 200000, 0),
+        Some("PromotionRejoin")
+    );
+    assert_eq!(p.line[0], mv("8a7a+"));
+    assert_eq!(p.line[1..], raw[1..]);
+    assert!(scan.visits <= 100000);
+}
