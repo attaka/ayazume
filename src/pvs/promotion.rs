@@ -8,7 +8,16 @@ fn change(seed: &Seed, i: usize) -> Option<Vec<String>> {
     let m = seed.moves[i];
     let kind = seed.boards[i].squares[m.from? as usize]?.kind;
     let silver = kind == PieceKind::Silver;
-    if !silver && (m.promote || !matches!(kind, PieceKind::Bishop | PieceKind::Rook)) {
+    let promotable = matches!(
+        kind,
+        PieceKind::Pawn
+            | PieceKind::Lance
+            | PieceKind::Knight
+            | PieceKind::Silver
+            | PieceKind::Bishop
+            | PieceKind::Rook
+    );
+    if !promotable || (m.promote && !silver) {
         return None;
     }
     let mut board = seed.boards[i].clone();

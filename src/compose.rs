@@ -130,6 +130,30 @@ pub fn derive_diagnosed(
     ms: u32,
     alternatives: u64,
 ) -> (Option<Mate>, Diagnosis) {
+    derive_diagnosed_inner(root, budget, staged, ms, alternatives, false)
+}
+
+/// Time-budgeted variant of [`derive_diagnosed`]. The main search is bounded
+/// only by `ms`; verification, representative extraction and the caller's
+/// fallback keep the original `budget`.
+pub fn derive_diagnosed_auto(
+    root: &Board,
+    budget: u64,
+    staged: bool,
+    ms: u32,
+    alternatives: u64,
+) -> (Option<Mate>, Diagnosis) {
+    derive_diagnosed_inner(root, budget, staged, ms, alternatives, true)
+}
+
+fn derive_diagnosed_inner(
+    root: &Board,
+    budget: u64,
+    staged: bool,
+    ms: u32,
+    alternatives: u64,
+    auto_nodes: bool,
+) -> (Option<Mate>, Diagnosis) {
     let started = Instant::now();
     if budget == 0 || ms == 0 {
         let reason = if budget == 0 { "ZeroNodes" } else { "ZeroTime" };
@@ -138,7 +162,8 @@ pub fn derive_diagnosed(
         return (None, d);
     }
     let deadline = started + Duration::from_millis(ms.into());
-    let mut solver = DfpnSolver::new(budget);
+    let stage_budget = if auto_nodes { u64::MAX } else { budget };
+    let mut solver = DfpnSolver::new(stage_budget);
     solver.set_use_tt_engine(true);
     solver.set_delayed_interpositions(staged);
     solver.set_cancellation(None, Some(deadline));
@@ -169,7 +194,7 @@ pub fn derive_diagnosed(
             diag.search = "Unknown";
             // Both limits can be reached by the time the solver returns.
             // Only name a limit when the observed data singles it out.
-            let node_stop = visits > budget;
+            let node_stop = visits > stage_budget;
             let time_stop = Instant::now() >= deadline;
             diag.reason = match (node_stop, time_stop) {
                 (true, false) => "NodeBudget",

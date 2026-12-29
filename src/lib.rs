@@ -407,7 +407,7 @@ impl Search {
         horizon: u16,
         mut prefix: Vec<String>,
     ) -> (Outcome, u64, u64) {
-        assert!(horizon <= 127);
+        assert!(horizon as usize <= pvs::MAX_PLIES);
         let offset = prefix.len() as u16;
         let mut result = Outcome::Beyond(horizon);
         for total in (1..=horizon).step_by(2).filter(|&n| n >= offset) {

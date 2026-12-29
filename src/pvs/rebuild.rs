@@ -142,7 +142,7 @@ impl StrategyLines {
             ctl: Control::new(None, None, Some(cap)),
             lines: vec![],
         };
-        let complete = (1..=127).contains(&target)
+        let complete = (1..=crate::pvs::MAX_PLIES).contains(&target)
             && sweep
                 .visit(dag.root, &mut vec![root.clone()], &mut vec![])
                 .is_ok();
@@ -587,7 +587,7 @@ impl StrategyLines {
         check: u64,
     ) -> Option<usize> {
         let n = proposal.line.len();
-        if !self.complete || proposal.surplus != 0 || !(5..=127).contains(&n) {
+        if !self.complete || proposal.surplus != 0 || !(5..=crate::pvs::MAX_PLIES).contains(&n) {
             return None;
         }
         let cap = (budget / 2).saturating_sub(self.visits);

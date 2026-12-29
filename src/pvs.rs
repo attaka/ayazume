@@ -8,6 +8,10 @@ use super::{legal_moves, Board, Generator, Move, Outcome, Profile, Search, Solut
 use rust_tsume::mudaai::verify_line_modulo;
 use std::collections::{BTreeSet, HashSet};
 
+/// Longest line accepted by PV replay and enumeration. Award-winning works
+/// include mates well beyond 127 plies; keep the bound large enough for them.
+pub const MAX_PLIES: usize = 2048;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pvs {
     pub plies: u16,
@@ -26,8 +30,8 @@ struct Seed {
 impl Seed {
     fn replay(root: &Board, seed: &str) -> Result<Self, String> {
         let n = seed.split_whitespace().count();
-        if n > 127 || n.is_multiple_of(2) {
-            return Err("expected an odd PV length in 1..=127".into());
+        if n > MAX_PLIES || n.is_multiple_of(2) {
+            return Err(format!("expected an odd PV length in 1..={MAX_PLIES}"));
         }
         let plies = n as u16;
         let mut replay = Search::new(root, Profile::TailV1, Generator::Staged, 0);
@@ -226,6 +230,7 @@ pub fn review(
                 );
             }
         }
+        // A proof path is a search hint until this profile rules out a shorter mate.
         for line in &scan.lines {
             if line.len() != seed.moves.len() {
                 continue;
@@ -287,7 +292,7 @@ pub fn review(
     let todo: HashSet<_> = todo.into_iter().map(|(f, _)| f).collect();
     let pending = witnesses
         .into_iter()
-        .filter(|(f, _)| todo.contains(f))
+        .filter(|(f, line)| todo.contains(f) && !seed.set.lines.contains(line))
         .map(|(_, l)| l)
         .collect();
     Ok(Review {

@@ -158,6 +158,11 @@ fn rebuild_uses_the_proof_but_preserves_other_defences() {
         .map(Move::to_usi)
         .collect::<Vec<_>>()
         .join(" ");
+    // A completed proof scan with no remaining review budget gives hints only.
+    let limited = review(&b, &new, Some(&scan), scan.visits, Profile::TailV1, 3).unwrap();
+    assert!(limited.pending.iter().any(|l| l.join(" ") == seq));
+    assert!(limited.pending.is_disjoint(&limited.pvs.lines));
+    assert_eq!(limited.pvs.lines.len(), 1);
     let r = review(&b, &new, Some(&scan), 200000, Profile::TailV1, 3).unwrap();
     assert!(r.pvs.complete);
     assert!(r.pvs.lines.iter().any(|l| l.join(" ") == seq));
