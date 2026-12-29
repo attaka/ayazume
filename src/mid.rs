@@ -1,5 +1,7 @@
 //! MidV1: the longest non-block defence sets the allowance for a
 //! checking recapture. The block and capture are still played on the board.
+//! MidV2 also hands the captured piece back to the defender first, so a
+//! block is futile only if the attacker mates in time without that gain.
 use super::*;
 
 impl Search {
@@ -22,13 +24,19 @@ impl Search {
 
     fn capture(&mut self, after: &Board, block: Move, limit: u16) -> Step<Option<Move>> {
         self.tick()?;
-        if self.path.contains(after) {
+        if self.memo.is_none() && self.path.contains(after) {
             return Ok(None);
         }
         self.path.push(after.clone());
         let result = (|| {
             for mv in self.recaps(after, block) {
-                if self.win(&after.apply(mv), limit)? {
+                let mut child = after.apply(mv);
+                if self.policy == Profile::MidV2 {
+                    self.give_back(after, mv, &mut child);
+                }
+                // A returned position already on the path counts as a
+                // repetition, so the block is conservatively kept.
+                if self.win_after_capture(&child, limit)? {
                     return Ok(Some(mv));
                 }
             }
@@ -36,6 +44,15 @@ impl Search {
         })();
         self.path.pop();
         result
+    }
+
+    fn give_back(&self, after: &Board, capture: Move, child: &mut Board) {
+        let kind = after.squares[capture.to as usize]
+            .and_then(|p| p.kind.as_hand_kind())
+            .expect("a recapture takes the blocking piece") as usize;
+        child.hand_mut(self.attacker)[kind] -= 1;
+        child.hand_mut(self.attacker.opp())[kind] += 1;
+        child.hash = child.compute_hash();
     }
 
     pub(super) fn mid_win(
@@ -104,10 +121,25 @@ pub fn classify(
     budget: u64,
     generator: Generator,
 ) -> Result<Report, String> {
+    classify_profile(root, prefix, max, budget, generator, Profile::MidV1)
+}
+
+/// [`classify`] under either mid-block profile.
+pub fn classify_profile(
+    root: &Board,
+    prefix: &str,
+    max: u16,
+    budget: u64,
+    generator: Generator,
+    policy: Profile,
+) -> Result<Report, String> {
+    if !policy.is_mid() {
+        return Err("expected MidV1 or MidV2".into());
+    }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
     }
-    let mut search = Search::new(root, Profile::MidV1, generator, budget).with_cache(true);
+    let mut search = Search::new(root, policy, generator, budget).with_cache(true);
     let (board, moves) = search.play_prefix(root, prefix, max)?;
     if board.turn == root.turn {
         return Err("expected a prefix ending in check".into());

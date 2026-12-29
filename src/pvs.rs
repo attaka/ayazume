@@ -226,7 +226,7 @@ pub fn review(
         seed.set.visits = scan.visits;
         scan_complete = Some(scan.complete);
         if let Some((representative, lines)) = &scan.solved {
-            if policy == Profile::MidV1 && representative == &seed.moves {
+            if policy == scan.policy && representative == &seed.moves {
                 seed.set.lines.extend(
                     lines
                         .iter()

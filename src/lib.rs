@@ -68,7 +68,16 @@ pub fn parse(sfen: &str, explicit: bool) -> Result<Board, String> {
 pub enum Profile {
     Strict,
     TailV1,
+    /// Skip a block and its checking recapture within the non-block allowance.
     MidV1,
+    /// MidV1, but the recaptured piece goes back to the defender's hand
+    /// before the allowance is tested. A gain the mate depends on is kept.
+    MidV2,
+}
+impl Profile {
+    pub(crate) fn is_mid(self) -> bool {
+        matches!(self, Profile::MidV1 | Profile::MidV2)
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Generator {
@@ -130,6 +139,7 @@ type Cache = std::collections::HashMap<(u64, u16), Entry>;
 pub struct Search {
     tails: HashSet<[Option<rust_tsume::piece::Piece>; 81]>,
     cache: Option<Cache>,
+    memo: Option<memo::Memo>,
     attacker: Color,
     policy: Profile,
     generator: Generator,
@@ -144,6 +154,7 @@ impl Search {
         Self {
             tails: HashSet::new(),
             cache: None,
+            memo: None,
             attacker: root.turn,
             policy,
             generator,
@@ -157,6 +168,13 @@ impl Search {
     /// Reuse completed decisions near the root within this search only.
     pub fn with_cache(mut self, enabled: bool) -> Self {
         self.cache = enabled.then(Cache::new);
+        self
+    }
+    /// Share proven and refuted bounds between all paths to a position.
+    /// Every paid ply lowers the horizon, so the length needs no history.
+    /// Not for forks of a fixed line, where earlier positions matter.
+    pub fn with_memo(mut self, enabled: bool) -> Self {
+        self.memo = enabled.then(memo::Memo::default);
         self
     }
     fn tick(&mut self) -> Step<()> {
@@ -272,7 +290,7 @@ impl Search {
         for &a in blocks {
             self.tick()?;
             let after = b.apply(a);
-            if self.path.contains(&after) {
+            if self.memo.is_none() && self.path.contains(&after) {
                 return Ok(false);
             }
             self.path.push(after.clone());
@@ -307,15 +325,18 @@ impl Search {
     }
     fn win(&mut self, b: &Board, h: u16) -> Step<bool> {
         self.tick()?;
+        if self.memo.is_some() {
+            return self.win_memo(b, h);
+        }
         if self.path.contains(b) {
             return Ok(false);
         }
         self.path.push(b.clone());
-        // A free block/capture pair only increases the attacker's total
-        // inventory. Each paid defender move can decrease it by at most
+        // A free block/capture pair never decreases the attacker's total
+        // inventory (MidV2 returns the capture, leaving it unchanged). Each paid defender move can decrease it by at most
         // one. Earlier boards below this floor cannot recur, even during
         // a zero-cost chain. Compare every remaining board exactly.
-        let mid = self.policy == Profile::MidV1;
+        let mid = self.policy.is_mid();
         let attacker = self.attacker;
         let inventory = |pos: &Board| {
             pos.occ(attacker).count_ones()
@@ -372,7 +393,7 @@ impl Search {
             return Ok(false);
         }
         let (real, blocks) = self.defenses(b);
-        if self.policy == Profile::MidV1
+        if self.policy.is_mid()
             && real.is_empty()
             && !blocks.is_empty()
             && self.cache.is_some()
@@ -387,7 +408,7 @@ impl Search {
         if h == 0 {
             return Ok(false);
         }
-        if self.policy == Profile::MidV1 && !real.is_empty() && !blocks.is_empty() {
+        if self.policy.is_mid() && !real.is_empty() && !blocks.is_empty() {
             return self.mid_win(b, &real, &blocks, h);
         }
         for m in real.into_iter().chain(blocks) {
@@ -427,9 +448,9 @@ impl Search {
         let mut kept = 0;
         for m in moves {
             let child = b.apply(m);
-            // Under MidV1 a defender reply may be covered only by a
+            // Under MidV1/V2 a defender reply may be covered only by a
             // zero-cost pair. Do not splice that pair into a displayed PV.
-            if (attack || self.policy == Profile::MidV1) && !self.win(&child, h - 1)? {
+            if (attack || self.policy.is_mid()) && !self.win(&child, h - 1)? {
                 continue;
             }
             if !attack && h >= 3 && self.win(&child, h - 3)? {
@@ -506,4 +527,5 @@ pub mod pvs;
 pub mod variations;
 pub mod why;
 
+mod memo;
 pub mod mid;

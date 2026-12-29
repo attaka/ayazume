@@ -86,8 +86,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
-        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules | --mid] [--audit] [--cache]";
+        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules | --mid | --mid2] [--audit] [--cache]";
     let mut mid = false;
+    let mut mid2 = false;
     let mut blocks = false;
     let mut compare = false;
     let mut after = None;
@@ -150,6 +151,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 blocks = true;
             }
             "--mid" => mid = true,
+            "--mid2" => {
+                mid = true;
+                mid2 = true;
+            }
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--nodes" => budget = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
@@ -254,7 +259,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("incompatible option for --mid".into());
     }
-    let policy = if mid {
+    let policy = if mid2 {
+        Profile::MidV2
+    } else if mid {
         Profile::MidV1
     } else if strict_only {
         Profile::Strict
@@ -263,17 +270,17 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     let b = parse(&sfen, explicit)?;
     if blocks {
-        use ayazume::mid::{classify, Verdict};
+        use ayazume::mid::{classify_profile, Verdict};
         if save.is_some() || ms.is_some() || audit || eager || check > 0 || proposal_only {
             return Err("incompatible option for --explain-blocks".into());
         }
         let prefix = after
             .as_deref()
             .ok_or("--explain-blocks requires --after USI")?;
-        let report = classify(&b, prefix, max, budget, Generator::Staged)?;
+        let report = classify_profile(&b, prefix, max, budget, Generator::Staged, policy)?;
         writeln!(
             out,
-            "profile=MidV1 allowance={} blocks={} visits={} non_blocks={}",
+            "profile={policy:?} allowance={} blocks={} visits={} non_blocks={}",
             report.allowance.map_or("Unknown".into(), |d| d.to_string()),
             report.blocks.len(),
             report.visits,
@@ -613,7 +620,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .filter(|_| level > 0 && p.line.len() <= ayazume::pvs::MAX_PLIES)
             {
                 let mut scan =
-                    ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget);
+                    ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget)
+                        .with_policy(if mid2 { Profile::MidV2 } else { Profile::MidV1 });
                 let mut changed =
                     mate.upper == p.line.len() && scan.rebuild(&mut p, level, budget, check);
                 if level >= 3 && mid {
