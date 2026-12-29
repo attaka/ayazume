@@ -1,7 +1,7 @@
 //! Operational composition search; a displayed line never replaces the strict proof.
 use rust_tsume::{
     board::{Board, Move},
-    control::Control,
+    control::{Control, StopReason},
     dfpn::{DfpnResult, DfpnSolver},
     mudaai::{filter_and_truncate_pv_controlled, verify_line_modulo_controlled},
     proof::{verify_proof_dag_covering, ProofDag},
@@ -23,54 +23,250 @@ pub struct Mate {
     pub proposal: Option<Proposal>,
 }
 
-pub fn propose(
+/// Machine-readable account of where representative extraction stopped.
+/// Fields only report facts observed at each stage; a condition that cannot
+/// be told apart from the available data is left as `Unknown`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Diagnosis {
+    pub stage: &'static str,
+    pub reason: &'static str,
+    pub search: &'static str,
+    pub work: u64,
+    pub entries: usize,
+    pub search_ms: u128,
+    pub elapsed_ms: u128,
+    pub proof: &'static str,
+    pub verify: &'static str,
+    pub replay: &'static str,
+}
+
+impl Diagnosis {
+    fn new(stage: &'static str, reason: &'static str) -> Self {
+        Diagnosis {
+            stage,
+            reason,
+            search: "Skipped",
+            work: 0,
+            entries: 0,
+            search_ms: 0,
+            elapsed_ms: 0,
+            proof: "Absent",
+            verify: "Skipped",
+            replay: "Skipped",
+        }
+    }
+}
+
+fn stop_name(reason: StopReason) -> &'static str {
+    match reason {
+        StopReason::NodeBudget => "NodeBudget",
+        StopReason::MemoryBudget => "MemoryBudget",
+        StopReason::Deadline => "Deadline",
+        StopReason::Cancelled => "Cancelled",
+    }
+}
+
+enum ProposeFailure {
+    Stop(&'static str, StopReason),
+    Rejected(&'static str),
+    Replay,
+}
+
+fn propose_inner(
     root: &Board,
     raw: &[Move],
     ctl: &mut Control,
     alternatives: u64,
-) -> Option<Proposal> {
-    let (line, _, _) = filter_and_truncate_pv_controlled(root, raw, ctl).ok()?;
-    if !verify_line_modulo_controlled(root, &line, root.turn, ctl).ok()? {
-        return None;
+) -> Result<Proposal, ProposeFailure> {
+    let (line, _, _) = filter_and_truncate_pv_controlled(root, raw, ctl)
+        .map_err(|e| ProposeFailure::Stop("Filter", e))?;
+    match verify_line_modulo_controlled(root, &line, root.turn, ctl) {
+        Ok(true) => {}
+        Ok(false) => return Err(ProposeFailure::Rejected("Verify")),
+        Err(e) => return Err(ProposeFailure::Stop("Verify", e)),
     }
     let mut path = vec![root.clone()];
     for &m in &line {
-        let child = path.last()?.try_apply(m)?;
+        let Some(last) = path.last() else {
+            return Err(ProposeFailure::Replay);
+        };
+        let Some(child) = last.try_apply(m) else {
+            return Err(ProposeFailure::Replay);
+        };
         if path.contains(&child) {
-            return None;
+            return Err(ProposeFailure::Replay);
         }
         path.push(child);
     }
-    let surplus = path.last()?.hand(root.turn).iter().map(|&n| n as u16).sum();
+    let Some(end) = path.last() else {
+        return Err(ProposeFailure::Replay);
+    };
+    let surplus = end.hand(root.turn).iter().map(|&n| n as u16).sum();
     let check = (alternatives > 0).then(|| verify_sakui_with_budget(root, &line, alternatives));
-    Some(Proposal {
+    Ok(Proposal {
         line,
         surplus,
         check,
     })
 }
 
+pub fn propose(
+    root: &Board,
+    raw: &[Move],
+    ctl: &mut Control,
+    alternatives: u64,
+) -> Option<Proposal> {
+    propose_inner(root, raw, ctl, alternatives).ok()
+}
+
 pub fn derive(root: &Board, nodes: u64, staged: bool, ms: u32, alternatives: u64) -> Option<Mate> {
-    if nodes == 0 || ms == 0 {
-        return None;
+    derive_diagnosed(root, nodes, staged, ms, alternatives).0
+}
+
+pub fn derive_diagnosed(
+    root: &Board,
+    budget: u64,
+    staged: bool,
+    ms: u32,
+    alternatives: u64,
+) -> (Option<Mate>, Diagnosis) {
+    let started = Instant::now();
+    if budget == 0 || ms == 0 {
+        let reason = if budget == 0 { "ZeroNodes" } else { "ZeroTime" };
+        let mut d = Diagnosis::new("Setup", reason);
+        d.elapsed_ms = started.elapsed().as_millis();
+        return (None, d);
     }
-    let deadline = Instant::now() + Duration::from_millis(ms.into());
-    let mut solver = DfpnSolver::new(nodes);
+    let deadline = started + Duration::from_millis(ms.into());
+    let mut solver = DfpnSolver::new(budget);
     solver.set_use_tt_engine(true);
     solver.set_delayed_interpositions(staged);
     solver.set_cancellation(None, Some(deadline));
-    let DfpnResult::Mate { pv, .. } = solver.solve(root) else {
-        return None;
+    let search_started = Instant::now();
+    let result = solver.solve(root);
+    let search_ms = search_started.elapsed().as_millis();
+    let mut diag = Diagnosis::new("Search", "Unknown");
+    diag.search_ms = search_ms;
+    diag.elapsed_ms = started.elapsed().as_millis();
+    let pv = match result {
+        DfpnResult::Mate {
+            pv, visits, nodes, ..
+        } => {
+            diag.search = "Mate";
+            diag.reason = "Found";
+            diag.work = visits;
+            diag.entries = nodes;
+            pv
+        }
+        DfpnResult::NoMate { visits, nodes } => {
+            diag.search = "NoMate";
+            diag.reason = "NoMate";
+            diag.work = visits;
+            diag.entries = nodes;
+            return (None, diag);
+        }
+        DfpnResult::Unknown { visits, nodes } => {
+            diag.search = "Unknown";
+            diag.reason = if visits > budget {
+                "NodeBudget"
+            } else if Instant::now() >= deadline {
+                "Deadline"
+            } else {
+                "Unknown"
+            };
+            diag.work = visits;
+            diag.entries = nodes;
+            return (None, diag);
+        }
     };
-    let strategy = solver.last_covering_proof_dag()?.clone();
-    let mut ctl = Control::new(None, Some(deadline), Some(nodes));
-    let proof = verify_proof_dag_covering(root, &strategy, root.turn, &mut ctl).ok()??;
-    let proposal = propose(root, &pv, &mut ctl, alternatives);
-    Some(Mate {
-        upper: proof.upper_bound,
-        strategy,
-        proposal,
-    })
+    let Some(strategy) = solver.last_covering_proof_dag().cloned() else {
+        diag.stage = "ProofDag";
+        diag.reason = "Missing";
+        return (None, diag);
+    };
+    diag.proof = "Present";
+    // Verification and representative extraction are post-processing of a
+    // proven mate. Each gets its own deadline and node allowance instead of
+    // sharing the search deadline that may have just expired.
+    let mut verify_ctl =
+        Control::new(None, Some(Instant::now() + Duration::from_millis(ms.into())), Some(budget));
+    match verify_proof_dag_covering(root, &strategy, root.turn, &mut verify_ctl) {
+        Ok(Some(proof)) => {
+            diag.verify = "Ok";
+            diag.stage = "Proposal";
+            let mut proposal_ctl =
+                Control::new(None, Some(Instant::now() + Duration::from_millis(ms.into())), Some(budget));
+            match propose_inner(root, &pv, &mut proposal_ctl, alternatives) {
+                Ok(proposal) => {
+                    diag.replay = if proposal.surplus == 0 {
+                        "Replayed"
+                    } else {
+                        "Surplus"
+                    };
+                    diag.stage = "Complete";
+                    diag.reason = "Complete";
+                    diag.elapsed_ms = started.elapsed().as_millis();
+                    return (
+                        Some(Mate {
+                            upper: proof.upper_bound,
+                            strategy,
+                            proposal: Some(proposal),
+                        }),
+                        diag,
+                    );
+                }
+                Err(ProposeFailure::Stop(stage, reason)) => {
+                    diag.replay = match (stage, reason) {
+                        ("Filter", StopReason::Deadline) => "FilterDeadline",
+                        ("Filter", StopReason::NodeBudget) => "FilterNodeBudget",
+                        ("Filter", StopReason::Cancelled) => "FilterCancelled",
+                        ("Filter", StopReason::MemoryBudget) => "FilterMemoryBudget",
+                        ("Verify", StopReason::Deadline) => "VerifyDeadline",
+                        ("Verify", StopReason::NodeBudget) => "VerifyNodeBudget",
+                        ("Verify", StopReason::Cancelled) => "VerifyCancelled",
+                        ("Verify", StopReason::MemoryBudget) => "VerifyMemoryBudget",
+                        _ => "FilterRejected",
+                    };
+                    diag.reason = stop_name(reason);
+                }
+                Err(ProposeFailure::Rejected(stage)) => {
+                    diag.replay = if stage == "Verify" {
+                        "VerifyRejected"
+                    } else {
+                        "FilterRejected"
+                    };
+                    diag.reason = "Rejected";
+                }
+                Err(ProposeFailure::Replay) => {
+                    diag.replay = "ReplayRejected";
+                    diag.reason = "Rejected";
+                }
+            }
+            diag.elapsed_ms = started.elapsed().as_millis();
+            (
+                Some(Mate {
+                    upper: proof.upper_bound,
+                    strategy,
+                    proposal: None,
+                }),
+                diag,
+            )
+        }
+        Ok(None) => {
+            diag.stage = "ProofVerify";
+            diag.reason = "Rejected";
+            diag.verify = "Rejected";
+            diag.elapsed_ms = started.elapsed().as_millis();
+            (None, diag)
+        }
+        Err(reason) => {
+            diag.stage = "ProofVerify";
+            diag.reason = stop_name(reason);
+            diag.verify = stop_name(reason);
+            diag.elapsed_ms = started.elapsed().as_millis();
+            (None, diag)
+        }
+    }
 }
 
 /// Try a second search excluding futile interpositions. Keep the original

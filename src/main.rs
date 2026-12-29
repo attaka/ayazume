@@ -53,6 +53,27 @@ fn print_review(
     Ok(())
 }
 
+fn write_diag(
+    out: &mut impl std::io::Write,
+    prefix: &str,
+    d: &compose::Diagnosis,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{prefix}_stage={} {prefix}_reason={} {prefix}_search={} {prefix}_work={} {prefix}_entries={} {prefix}_search_ms={} {prefix}_elapsed_ms={} {prefix}_proof={} {prefix}_verify={} {prefix}_replay={}",
+        d.stage,
+        d.reason,
+        d.search,
+        d.work,
+        d.entries,
+        d.search_ms,
+        d.elapsed_ms,
+        d.proof,
+        d.verify,
+        d.replay
+    )
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let mut out = std::io::stdout().lock();
@@ -421,22 +442,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "verified=Mate strict_upper={n}")?;
         return Ok(());
     }
+    let mut diag = None;
     let mut full = if after.is_none() && (!strict_only || save.is_some()) {
-        compose::derive(&b, budget, !eager, ms.unwrap_or(12000), check)
+        let (mate, d) = compose::derive_diagnosed(&b, budget, !eager, ms.unwrap_or(12000), check);
+        diag = Some(d);
+        mate
     } else {
         None
     };
     if let Some((nodes, limit)) = retry {
         if full.as_ref().and_then(|m| m.proposal.as_ref()).is_none() {
-            let extra = compose::derive(&b, nodes, !eager, limit, check);
+            let first_diag = diag.clone();
+            let (extra, retry_d) = compose::derive_diagnosed(&b, nodes, !eager, limit, check);
             let recovered = extra.as_ref().is_some_and(|m| m.proposal.is_some());
             if recovered || full.is_none() {
                 full = extra;
+                diag = Some(retry_d.clone());
             }
             writeln!(
                 out,
                 "retry_nodes={nodes} retry_ms={limit} retry_recovered={recovered}"
             )?;
+            if let Some(d) = &first_diag {
+                write_diag(&mut out, "first", d)?;
+            }
+            write_diag(&mut out, "retry", &retry_d)?;
         }
     }
     if let Some(cap) = spectrum {
@@ -581,6 +611,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .collect::<Vec<_>>()
                     .join(" ")
             )?;
+            if let Some(d) = &diag {
+                write_diag(&mut out, "proposal", d)?;
+            }
             if pvs || !proposal_only {
                 let seq = p
                     .line
@@ -613,6 +646,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         } else {
             writeln!(out, "proposal=Unknown")?;
+            if let Some(d) = &diag {
+                write_diag(&mut out, "proposal", d)?;
+            }
             if pvs || !proposal_only {
                 writeln!(out, "pvs=Unknown reason=NoProposal")?;
             }
