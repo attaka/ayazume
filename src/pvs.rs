@@ -211,6 +211,21 @@ pub fn review(
         }
         seed.set.visits = scan.visits;
         scan_complete = Some(scan.complete);
+        if let Some((representative, lines)) = &scan.solved {
+            if policy == Profile::MidV1 && representative == &seed.moves {
+                seed.set.lines.extend(
+                    lines
+                        .iter()
+                        .filter(|line| {
+                            line.iter()
+                                .zip(&seed.prefix)
+                                .position(|(x, y)| x != y)
+                                .is_some_and(|i| i % 2 == 1)
+                        })
+                        .cloned(),
+                );
+            }
+        }
         for line in &scan.lines {
             if line.len() != seed.moves.len() {
                 continue;

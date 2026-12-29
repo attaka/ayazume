@@ -129,6 +129,7 @@ pub struct StrategyLines {
     pub visits: u64,
     pub probes: usize,
     pub comparisons: Vec<Comparison>,
+    pub(super) solved: Option<(Vec<Move>, std::collections::BTreeSet<Vec<String>>)>,
 }
 
 impl StrategyLines {
@@ -152,6 +153,7 @@ impl StrategyLines {
             visits: sweep.ctl.nodes_used().min(cap),
             probes: 0,
             comparisons: vec![],
+            solved: None,
         }
     }
 
@@ -555,5 +557,129 @@ impl StrategyLines {
         });
         self.visits += ctl.nodes_used().min(room);
         result
+    }
+}
+
+// At earlier defences the strategy must already cover every sibling
+// within the proposed bound. Count literal plies, including all blocks.
+fn fits(dag: &ProofDag, id: ProofId, left: usize, ctl: &mut Control) -> bool {
+    if ctl.step().is_err() {
+        return false;
+    }
+    match dag.nodes.get(id.0 as usize) {
+        Some(ProofDagNode::Mated) => true,
+        Some(ProofDagNode::Attack { child, .. }) if left > 0 => fits(dag, *child, left - 1, ctl),
+        Some(ProofDagNode::Defend { replies }) if left > 0 => replies
+            .iter()
+            .all(|(_, child)| fits(dag, *child, left - 1, ctl)),
+        _ => false,
+    }
+}
+
+impl StrategyLines {
+    /// Re-solve a late defence with its actual history. A shorter path
+    /// alone does not show that the incumbent defence can be shortened.
+    pub fn shorten_tail(
+        &mut self,
+        dag: &ProofDag,
+        proposal: &mut compose::Proposal,
+        budget: u64,
+        check: u64,
+    ) -> Option<usize> {
+        let n = proposal.line.len();
+        if !self.complete || proposal.surplus != 0 || !(5..=127).contains(&n) {
+            return None;
+        }
+        let cap = (budget / 2).saturating_sub(self.visits);
+        if cap < 4096 {
+            return None;
+        }
+        let mut ctl = Control::new(None, None, Some(cap));
+        let result = self.shorter_fork(dag, proposal, &mut ctl, check);
+        self.visits += ctl.nodes_used().min(cap);
+        result
+    }
+
+    fn shorter_fork(
+        &mut self,
+        dag: &ProofDag,
+        proposal: &mut compose::Proposal,
+        ctl: &mut Control<'static>,
+        check: u64,
+    ) -> Option<usize> {
+        use crate::{Generator, Outcome, Profile, Search};
+        let line = &proposal.line;
+        let target = line.len() - 2;
+        let scan_cap = ctl.remaining_budget()? / 5;
+        let mut sweep = Sweep {
+            target,
+            dead: None,
+            dag,
+            ctl: ctl.sub_budget(scan_cap),
+            lines: vec![],
+        };
+        let done = sweep.visit(dag.root, &mut vec![self.root.clone()], &mut vec![]);
+        ctl.charge_nodes(sweep.ctl.nodes_used().min(scan_cap));
+        done.ok()?;
+        let pivot = sweep
+            .lines
+            .iter()
+            .filter_map(|l| l.iter().zip(line).position(|(a, b)| a != b))
+            .filter(|&i| i % 2 == 1 && line.len() - i <= 12)
+            .min()?;
+        let mut id = dag.root;
+        for (i, m) in line[..pivot].iter().enumerate() {
+            ctl.step().ok()?;
+            id = match dag.nodes.get(id.0 as usize)? {
+                ProofDagNode::Attack { mv, child } if mv == m => *child,
+                ProofDagNode::Defend { replies } => {
+                    for &(reply, child) in replies {
+                        if reply != *m && !fits(dag, child, target - i - 1, ctl) {
+                            return None;
+                        }
+                    }
+                    replies.iter().find(|(reply, _)| reply == m)?.1
+                }
+                _ => return None,
+            };
+        }
+        let prefix = line[..pivot]
+            .iter()
+            .map(Move::to_usi)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let search = Search::new(
+            &self.root,
+            Profile::MidV1,
+            Generator::Staged,
+            ctl.remaining_budget()?.checked_sub(1024)?,
+        )
+        .with_cache(true);
+        let (outcome, visits, _) = search.after(&self.root, &prefix, target as u16).ok()?;
+        ctl.charge_nodes(visits);
+        let Outcome::Found(solution) = outcome else {
+            return None;
+        };
+        if solution.length as usize != target {
+            return None;
+        }
+        let clean: std::collections::BTreeSet<_> = solution
+            .lines
+            .into_iter()
+            .filter(|l| l.surplus == 0)
+            .map(|l| l.moves)
+            .collect();
+        let witness = sweep.lines.iter().find(|l| {
+            l[..pivot] == line[..pivot]
+                && clean.contains(&l.iter().map(Move::to_usi).collect::<Vec<_>>())
+        })?;
+        let p = compose::propose(&self.root, witness, ctl, check)?;
+        if p.surplus != 0 || p.line != *witness {
+            return None;
+        }
+        self.solved = Some((p.line.clone(), clean));
+        self.lines = sweep.lines;
+        *proposal = p;
+        Some(pivot)
     }
 }

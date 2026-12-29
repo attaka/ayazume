@@ -519,6 +519,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                             p.line.len()
                         )?;
                     }
+                    if before == p.line.len() {
+                        if let Some(prefix) =
+                            scan.shorten_tail(&mate.strategy, &mut p, budget, check)
+                        {
+                            changed = true;
+                            writeln!(
+                                out,
+                                "revision=ShorterTail fixed_prefix={prefix} previous_plies={before} revised_plies={}",
+                                p.line.len()
+                            )?;
+                        }
+                    }
                 }
                 writeln!(
                     out,

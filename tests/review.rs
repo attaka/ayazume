@@ -214,3 +214,44 @@ fn immediate_recapture_can_rejoin_a_promoted_proof_line() {
     assert_eq!(p.line[1..], raw[1..]);
     assert!(scan.visits <= 100000);
 }
+
+#[test]
+fn shorter_tail_requires_a_completed_search_and_keeps_equal_defences() {
+    use ayazume::{compose::Proposal, pvs::StrategyLines};
+    use rust_tsume::{board::Move, proof::ProofDag};
+
+    let b = parse("4+B2n1/8k/9/6ppB/9/7P1/9/9/9 b 2R4g4s3n4l15p 1", false).unwrap();
+    let moves = |s: &str| {
+        s.split_whitespace()
+            .map(|m| Move::from_usi(m).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let long = moves(
+        "R*3b N*2b 1d2c+ 1b2c R*4c L*3c 3b3c+ 2a3c 5a3c 2c1b 3c2c 1b1a L*1b 1a2a 4c4a B*3a N*1c",
+    );
+    let short = "R*3b N*2b 1d2c+ 1b2c R*4c 2c1b 3b2b+ 1b2b N*1d 2b1a 4c1c+ 2a1c 5a3c 1a2a 3c2b";
+    // Supply just the hint path. The minimax search must independently
+    // cover all legal replies after R*4c, including L*3c.
+    let mut dag = ProofDag::new();
+    for (i, m) in moves(short).into_iter().enumerate().rev() {
+        dag.root = if i % 2 == 0 {
+            dag.add_attack(m, dag.root)
+        } else {
+            dag.add_defend(vec![(m, dag.root)])
+        };
+    }
+    let mut p = Proposal {
+        line: long.clone(),
+        surplus: 0,
+        check: None,
+    };
+    let mut scan = StrategyLines::scan(&b, &dag, long.len(), 500000);
+    assert_eq!(scan.shorten_tail(&dag, &mut p, 20000, 0), None);
+    assert_eq!(p.line, long);
+    assert_eq!(scan.shorten_tail(&dag, &mut p, 500000, 0), Some(5));
+    assert_eq!(p.line, moves(short));
+    let r = review(&b, short, Some(&scan), scan.visits, Profile::MidV1, 3).unwrap();
+    assert!(!r.pvs.complete);
+    assert!(r.pvs.lines.iter().any(|l| l[13] == "1a1b"));
+    assert!(r.pvs.lines.iter().all(|l| l.len() == 15 && l[5] == "2c1b"));
+}
