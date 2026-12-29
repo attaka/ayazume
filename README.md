@@ -275,3 +275,19 @@ cargo test --release --locked --offline --test review --test engine -- --nocaptu
 - `shorter_tail_requires_a_completed_search_and_keeps_equal_defences` は17手と15手の競合を扱う。時間やノードが不足したときに短い経路だけを使って代表を入れ替えると失敗する。
 
 自動修正に使う場合は、失敗時の局面・予算・実際の出力・期待する判断を修正担当に返す。テストと判定基準を固定したまま同じ検査を再実行し、修正後も全テストを通す。
+
+### 段階測定の手順を作意と照合する
+
+`bench/staged.py` に `--shorten-ms 20000` を渡すと、候補の取得時に初形から詰み上界の短縮も試す。短縮時間の設定が異なる結果は別のキャッシュに保存する。
+
+~~~sh
+python3 bench/audit_pvs.py refs.json audit.csv results/attempts.csv --nodes 50000
+~~~
+
+初形と保存済み代表を照合し、各代表から MidV1、レベル3で変同を列挙する。作意手順はエンジンに渡さない。複数の attempts.csv がある場合は左から読み、各作品の最後の取得済み候補を使う。証明木を使わない再列挙なので、証明木を渡した場合と予算配分は異なる。
+
+- Included は列挙された集合に作意が存在する。列挙途中でも照合可能。
+- Undecided は手数が一致して列挙未完。Absent は同手数で列挙完了後も集合にない。
+- LengthMismatch は代表と作意の手数差。NoProposal は候補なし。どちらも別の探索で作意を発見する可能性がある。
+
+`unresolved-fork` は玉方の未解決の応手を1件ずつ表示する。Shorten は短縮の検査、Prove は指定手数以内の詰みの検査、Collect は変同の列挙。total_limit は初手から数えた次の検査の手数上限で、詰みの証明済み上界とは区別する。audit.csv の stage と total_limit は作意の最初の分岐がその応手に一致する場合にだけ入る。

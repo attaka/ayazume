@@ -133,9 +133,19 @@ pub struct Review {
     pub scan_complete: Option<bool>,
     pub rounds: u8,
     pub unresolved: usize,
+    pub unfinished: Vec<UnfinishedFork>,
     pub shorter: usize,
     /// (defence ply, reply, proven total upper bound including the prefix).
     pub reductions: Vec<(usize, String, u16)>,
+}
+
+/// Next outstanding decision on a specific history, not a proven bound.
+#[derive(Debug, PartialEq, Eq)]
+pub struct UnfinishedFork {
+    pub ply: usize,
+    pub reply: String,
+    pub stage: &'static str,
+    pub total_limit: u16,
 }
 
 // Only resume from a completed decision on exactly this fork, with
@@ -288,7 +298,26 @@ pub fn review(
         todo = pending;
     }
     seed.set.complete = todo.is_empty();
-    let unresolved = todo.len();
+    let unfinished: Vec<_> = todo
+        .iter()
+        .map(|(f, stage)| {
+            let ply = f.i + 1;
+            let (stage, total_limit) = match stage {
+                Stage::Shorten(depth) if ply as u16 + depth < seed.set.plies => {
+                    ("Shorten", ply as u16 + depth)
+                }
+                Stage::Shorten(_) | Stage::Prove => ("Prove", seed.set.plies),
+                Stage::Collect => ("Collect", seed.set.plies),
+            };
+            UnfinishedFork {
+                ply,
+                reply: f.reply.to_usi(),
+                stage,
+                total_limit,
+            }
+        })
+        .collect();
+    let unresolved = unfinished.len();
     let todo: HashSet<_> = todo.into_iter().map(|(f, _)| f).collect();
     let pending = witnesses
         .into_iter()
@@ -301,6 +330,7 @@ pub fn review(
         scan_complete,
         rounds,
         unresolved,
+        unfinished,
         shorter: reductions.len(),
         reductions,
     })

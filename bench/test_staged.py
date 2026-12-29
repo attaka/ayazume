@@ -11,7 +11,7 @@ class StagedTest(TestCase):
     def test_waves_resume_and_rescore(self):
         calls = []
 
-        def search(binary, sfen, ms, nodes, eager, tt_mb, refine_ms):
+        def search(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms):
             calls.append((sfen, ms, eager, tt_mb))
             pv = ['a'] if sfen == 'one' or ms == 30 else []
             return dict(ms=ms, pv=pv, stage='Search', reason='Deadline',
@@ -37,3 +37,6 @@ class StagedTest(TestCase):
                 staged.main()
                 self.assertEqual(len(calls), 5)
                 self.assertEqual(json.loads((out/'summary.json').read_text())[-1]['exact'], 1)
+                argv.extend(['--shorten-ms', '50'])
+                staged.main()
+                self.assertEqual(len(calls), 10)

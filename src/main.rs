@@ -47,6 +47,13 @@ fn print_review(
             "shorter-fork ply={ply} reply={reply} total_upper={upper}"
         )?;
     }
+    for fork in review.unfinished {
+        writeln!(
+            out,
+            "unresolved-fork ply={} reply={} stage={} total_limit={}",
+            fork.ply, fork.reply, fork.stage, fork.total_limit
+        )?;
+    }
     for line in review.pending {
         writeln!(out, "pending-line {}", line.join(" "))?;
     }

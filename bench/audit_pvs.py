@@ -1,0 +1,90 @@
+"""Replay staged candidates, then compare returned PVs with held-out moves."""
+import argparse
+import csv
+import json
+import re
+import subprocess
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from works import APP
+
+
+def candidates(paths, refs):
+    chosen = {}
+    for path in paths:
+        with path.open(newline='') as f:
+            for row in csv.DictReader(f):
+                key = row['id']
+                if row['sfen'] != refs[key][0]:
+                    raise ValueError(f'{key}: position changed')
+                if row['pv']:
+                    chosen[key] = row
+    return chosen
+
+
+def score(output, pv, ref):
+    header = re.search(r'^pvs=(Complete|Incomplete) target_plies=(\d+) count=(\d+) ', output, re.M)
+    lines = set(re.findall(r'^pvs-line (.+)$', output, re.M))
+    if (not header or int(header[2]) != len(pv) or len(lines) != int(header[3])
+            or any(len(line.split()) != len(pv) for line in lines)):
+        raise ValueError('inconsistent PV enumeration')
+    forks = re.findall(r'^unresolved-fork ply=(\d+) reply=(\S+) stage=(\w+) total_limit=(\d+)$',
+                       output, re.M)
+    unresolved = int(re.search(r'\bunresolved_forks=(\d+)', output)[1])
+    if len(forks) != unresolved or (header[1] == 'Complete') != (unresolved == 0):
+        raise ValueError('inconsistent fork diagnostics or outdated binary')
+    if ' '.join(ref) in lines:
+        status = 'Included'
+    elif len(pv) != len(ref):
+        status = 'LengthMismatch'
+    elif header[1] == 'Complete':
+        status = 'Absent'
+    else:
+        status = 'Undecided'
+    first = next((i for i, (x, y) in enumerate(zip(pv, ref)) if x != y), None)
+    stage, limit = next(((s, n) for i, m, s, n in forks
+                         if first is not None and int(i) == first + 1 and ref[first] == m), ('', ''))
+    return dict(status=status, enumeration=header[1], count=len(lines), unresolved=unresolved,
+                divergence='' if first is None else first + 1, stage=stage, total_limit=limit)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('inputs', type=Path)
+    parser.add_argument('report', type=Path)
+    parser.add_argument('attempts', nargs='+', type=Path)
+    parser.add_argument('--binary', type=Path, default=APP/'target/release/ayazume')
+    parser.add_argument('--workers', type=int, default=2)
+    parser.add_argument('--nodes', type=int, default=50000)
+    args = parser.parse_args()
+    if min(args.nodes, args.workers) < 1:
+        parser.error('positive node budget and worker count required')
+    refs = json.loads(args.inputs.read_text())
+    chosen = candidates(args.attempts, refs)
+
+    def evaluate(key):
+        row = chosen.get(key)
+        sfen, ref = refs[key]
+        result = dict(id=key, reference=len(ref), status='NoProposal')
+        if row:
+            cmd = [args.binary, sfen, '--mid', '--pvs-from', row['pv'], '--level', '3',
+                   '--nodes', str(args.nodes)]
+            output = subprocess.check_output(cmd, text=True, timeout=180)
+            pv = row['pv'].split()
+            result.update(plies=len(pv), proposal=row['proposal'], ms=row['ms'], nodes=args.nodes)
+            result.update(score(output, pv, ref))
+        return result
+
+    with ThreadPoolExecutor(args.workers) as pool:
+        rows = list(pool.map(evaluate, sorted(refs)))
+    with args.report.open('w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=list(dict.fromkeys(k for r in rows for k in r)))
+        writer.writeheader()
+        writer.writerows(rows)
+    print(Counter(r['status'] for r in rows))
+
+
+if __name__ == '__main__':
+    main()

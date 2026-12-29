@@ -39,6 +39,17 @@ fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
     let complete = enumerate_profile(&b, SEED, 200000, p).unwrap();
     for n in [0, 1, 5, 20, 50, 100, 500] {
         let r = review(&b, SEED, None, n, p, 3).unwrap();
+        assert_eq!(r.unresolved, r.unfinished.len());
+        for fork in &r.unfinished {
+            assert!(fork.ply == 2 || fork.ply == 4);
+            assert_ne!(
+                fork.reply,
+                SEED.split_whitespace().nth(fork.ply - 1).unwrap()
+            );
+            assert!(fork.total_limit as usize > fork.ply);
+            assert_eq!(fork.total_limit < 5, fork.stage == "Shorten");
+            assert!(fork.total_limit <= 5);
+        }
         assert!(r.pvs.visits <= n);
         assert!(r.rounds <= 3);
         assert!(r.pvs.lines.is_subset(&complete.lines));
