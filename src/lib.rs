@@ -128,6 +128,7 @@ struct Entry {
 type Cache = std::collections::HashMap<(u64, u16), Entry>;
 
 pub struct Search {
+    attempted_tails: HashSet<[Option<rust_tsume::piece::Piece>; 81]>,
     tails: HashSet<[Option<rust_tsume::piece::Piece>; 81]>,
     cache: Option<Cache>,
     attacker: Color,
@@ -142,6 +143,7 @@ pub struct Search {
 impl Search {
     pub fn new(root: &Board, policy: Profile, generator: Generator, budget: u64) -> Self {
         Self {
+            attempted_tails: HashSet::new(),
             tails: HashSet::new(),
             cache: None,
             attacker: root.turn,

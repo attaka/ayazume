@@ -194,6 +194,11 @@ impl Search {
         {
             return Ok(false);
         }
+        // A failed universal proof only disables this optional shortcut.
+        // The caller still searches the concrete hands and full legal replies.
+        if self.attempted_tails.len() >= 8192 || !self.attempted_tails.insert(b.squares) {
+            return Ok(false);
+        }
         let (real, blocks) = self.defenses(b);
         if !real.is_empty() {
             return Ok(false);
