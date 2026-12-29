@@ -288,6 +288,11 @@ python3 bench/audit_pvs.py refs.json audit.csv results/attempts.csv --nodes 5000
 
 - Included は列挙された集合に作意が存在する。列挙途中でも照合可能。
 - Undecided は手数が一致して列挙未完。Absent は同手数で列挙完了後も集合にない。
-- LengthMismatch は代表と作意の手数差。NoProposal は候補なし。どちらも別の探索で作意を発見する可能性がある。
+- LengthMismatch は代表と作意の手数差。別の探索で作意を発見する可能性がある。
+- NoProposal は入力した測定記録に試行があり、候補を一度も取得できなかった作品。NotRun は記録に試行がない作品。部分測定の候補取得率を計算するときは NotRun を分母から除く。
+
+`divergence` は代表と作意で最初に指し手が異なる手数。`divergence_side` は攻方（Attacker）か玉方（Defender）を示し、`pv_move` と `reference_move` にそれぞれの指し手を記録する。一方がもう一方の先頭部分と完全に一致する場合は空欄になる。変同で作意が見つかった場合にも代表との差は表示されるため、作意の有無は `status` で確認する。
+
+玉方の最初の分岐で手数と応手が `shorter-fork` に一致するとき、`total_upper` にその応手で証明された詰み手数の上界を初手から数えて記録する。最短手数は未確定の場合がある。
 
 `unresolved-fork` は玉方の未解決の応手を1件ずつ表示する。Shorten は短縮の検査、Prove は指定手数以内の詰みの検査、Collect は変同の列挙。total_limit は初手から数えた次の検査の手数上限で、詰みの証明済み上界とは区別する。audit.csv の stage と total_limit は作意の最初の分岐がその応手に一致する場合にだけ入る。

@@ -19,7 +19,8 @@ def candidates(paths, refs):
                 key = row['id']
                 if row['sfen'] != refs[key][0]:
                     raise ValueError(f'{key}: position changed')
-                if row['pv']:
+                # Remember misses, but never discard an earlier usable candidate.
+                if row['pv'].strip() or key not in chosen:
                     chosen[key] = row
     return chosen
 
@@ -52,10 +53,22 @@ def score(output, pv, ref):
     else:
         status = 'Undecided'
     first = first_difference(pv, ref)
+    side = pv_move = reference_move = upper = ''
+    if first is not None:
+        side = 'Attacker' if first % 2 == 0 else 'Defender'
+        pv_move, reference_move = pv[first], ref[first]
+    if side == 'Defender':
+        reductions = re.findall(r'^shorter-fork ply=(\d+) reply=(\S+) total_upper=(\d+)$',
+                                output, re.M)
+        upper = next((n for i, m, n in reductions
+                      if int(i) == first + 1 and m == reference_move), '')
     stage, limit = next(((s, n) for i, m, s, n in forks
-                         if first is not None and int(i) == first + 1 and ref[first] == m), ('', ''))
+                         if side == 'Defender' and int(i) == first + 1
+                         and reference_move == m), ('', ''))
     return dict(status=status, enumeration=header[1], count=len(lines), unresolved=unresolved,
-                divergence='' if first is None else first + 1, stage=stage, total_limit=limit)
+                divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
+                divergence_side=side, pv_move=pv_move, reference_move=reference_move,
+                total_upper=upper)
 
 
 def main():
@@ -75,8 +88,8 @@ def main():
     def evaluate(key):
         row = chosen.get(key)
         sfen, ref = refs[key]
-        result = dict(id=key, reference=len(ref), status='NoProposal')
-        if row:
+        result = dict(id=key, reference=len(ref), status='NotRun' if row is None else 'NoProposal')
+        if row and row['pv'].strip():
             cmd = [args.binary, sfen, '--mid', '--pvs-from', row['pv'], '--level', '3',
                    '--nodes', str(args.nodes)]
             output = subprocess.check_output(cmd, text=True, timeout=180)

@@ -1,5 +1,9 @@
+import csv
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from unittest import TestCase
-from audit_pvs import score
+from audit_pvs import main, score
 
 
 class AuditTest(TestCase):
@@ -30,3 +34,35 @@ class AuditTest(TestCase):
         defender_alt = ['8a7a', '3e7a+', '2e6e']
         output = output.replace('8a7a+ 3e7a', '8a7a 3e7a+')
         self.assertEqual(score(output, pv, defender_alt)['status'], 'Included')
+
+    def test_first_difference_diagnostics_are_specific_to_the_reply_and_ply(self):
+        pv = 'a b c d e'.split()
+        output = ('pvs=Incomplete target_plies=5 count=1 pvs_nodes=20\n'
+                  'pvs-line a b c d e\nunresolved_forks=1\n'
+                  'shorter-fork ply=2 reply=x total_upper=3\n'
+                  'unresolved-fork ply=4 reply=x stage=Shorten total_limit=5\n')
+        early = score(output, pv, 'a x c d e'.split())
+        self.assertEqual((early['divergence_side'], early['pv_move'], early['reference_move']),
+                         ('Defender', 'b', 'x'))
+        self.assertEqual((early['total_upper'], early['total_limit']), ('3', ''))
+        late = score(output, pv, 'a b c x e'.split())
+        self.assertEqual((late['total_upper'], late['total_limit']), ('', '5'))
+        self.assertEqual(score(output, pv, 'a y c d e'.split())['total_upper'], '')
+        self.assertEqual(score(output, pv, 'a b x d e'.split())['divergence_side'], 'Attacker')
+        self.assertEqual(score(output, pv, ['a'])['divergence_side'], '')
+
+    def test_partial_run_and_failed_retry(self):
+        with TemporaryDirectory() as tmp:
+            refs, attempts, report = (Path(tmp)/name for name in ('refs', 'attempts', 'report'))
+            refs.write_text('{"a":["s",["m"]],"b":["s",["m"]],"c":["s",["m"]]}')
+            attempts.write_text('id,sfen,pv,proposal,ms\na,s,m,first,1\na,s,,retry,2\nb,s,,first,1\n')
+            output = ('pvs=Complete target_plies=1 count=1 pvs_nodes=1\n'
+                      'pvs-line m\nunresolved_forks=0\n')
+            with patch('sys.argv', ['audit', str(refs), str(report), str(attempts)]), \
+                    patch('subprocess.check_output', return_value=output) as run:
+                main()
+                run.assert_called_once()
+            with report.open(newline='') as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r['status'] for r in rows], ['Included', 'NoProposal', 'NotRun'])
+            self.assertEqual(rows[0]['proposal'], 'first')
