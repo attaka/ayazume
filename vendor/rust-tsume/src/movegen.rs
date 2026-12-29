@@ -148,42 +148,27 @@ fn is_step_attack(kind: PieceKind, color: Color, df: i32, dr: i32) -> bool {
     }
 }
 
-fn path_clear(board: &Board, from: Square, target: Square, sdf: i32, sdr: i32) -> bool {
-    let (mut f, mut r) = (file_of(from) + sdf, rank_of(from) + sdr);
-    loop {
-        let Some(sq) = make_sq(f, r) else {
-            return false;
-        };
-        if sq == target {
-            return true;
-        }
-        if board.squares[sq as usize].is_some() {
-            return false;
-        }
-        f += sdf;
-        r += sdr;
-    }
-}
-
 /// Does the piece on `from` attack `target`? Allocation-free.
 pub fn piece_attacks_square(board: &Board, from: Square, piece: Piece, target: Square) -> bool {
-    let df = file_of(target) - file_of(from);
-    let dr = rank_of(target) - rank_of(from);
-    if df == 0 && dr == 0 {
+    if from == target {
         return false;
     }
-    if is_step_attack(piece.kind, piece.color, df, dr) {
+    let t = bb_tables();
+    if t.step_attack[piece.kind as usize][piece.color as usize][from as usize] & bb_bit(target)
+        != 0
+    {
         return true;
     }
-    let f = piece.color.forward();
+    let df = file_of(target) - file_of(from);
+    let dr = rank_of(target) - rank_of(from);
+    let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+    let clear = t.between[from as usize][target as usize] & occ_all == 0;
     match piece.kind {
-        PieceKind::Lance => df == 0 && dr.signum() == f && path_clear(board, from, target, 0, f),
-        PieceKind::Bishop | PieceKind::Horse => {
-            df.abs() == dr.abs() && path_clear(board, from, target, df.signum(), dr.signum())
+        PieceKind::Lance => {
+            df == 0 && dr.signum() == piece.color.forward() && clear
         }
-        PieceKind::Rook | PieceKind::Dragon => {
-            (df == 0 || dr == 0) && path_clear(board, from, target, df.signum(), dr.signum())
-        }
+        PieceKind::Bishop | PieceKind::Horse => df.abs() == dr.abs() && clear,
+        PieceKind::Rook | PieceKind::Dragon => (df == 0 || dr == 0) && clear,
         _ => false,
     }
 }
@@ -281,67 +266,110 @@ fn attackers_impl(
 /// Stack-allocated attackers of `target` by `by` (sorted ascending, zero heap allocation).
 #[inline]
 fn attackers_stack(board: &Board, target: Square, by: Color) -> ([Square; 24], usize) {
-    let (tf, tr) = (file_of(target), rank_of(target));
+    let t = bb_tables();
     let mut out = [0u8; 24];
-    let mut len = 0usize;
-    const STEP_DIRS: [(i32, i32); 12] = [
-        (-1, -1),
-        (0, -1),
-        (1, -1),
-        (-1, 0),
-        (1, 0),
-        (-1, 1),
-        (0, 1),
-        (1, 1),
-        (-1, -2),
-        (1, -2),
-        (-1, 2),
-        (1, 2),
-    ];
-    for (df, dr) in STEP_DIRS {
-        let Some(sq) = make_sq(tf - df, tr - dr) else {
+    let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+    let occ_by = board.occ(by);
+    let mut attackers: Bb = 0;
+    // Step attackers: the union of reverse step-attack sets is a superset
+    // of the attackers; verify each occupied candidate's actual kind.
+    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & occ_by;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let p = board.squares[sq as usize].unwrap();
+        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+            attackers |= bb_bit(sq);
+        }
+    }
+    // Sliding attackers: only the nearest occupied square on each ray can
+    // attack the target.
+    for dir in 0..8 {
+        let blockers = t.ray[target as usize][dir] & occ_all;
+        if blockers == 0 {
+            continue;
+        }
+        let sq = if DIR_STEP[dir] > 0 {
+            blockers.trailing_zeros() as Square
+        } else {
+            (127 - blockers.leading_zeros()) as Square
+        };
+        let Some(p) = board.squares[sq as usize] else {
             continue;
         };
-        if let Some(p) = board.squares[sq as usize] {
-            if p.color == by && is_step_attack(p.kind, by, df, dr) {
-                out[len] = sq;
-                len += 1;
-            }
+        if p.color != by {
+            continue;
+        }
+        let hit = if dir < 4 {
+            matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
+        } else {
+            matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                || (p.kind == PieceKind::Lance
+                    && DIR_DF[dir] == 0
+                    && -DIR_DR[dir] == by.forward())
+        };
+        if hit {
+            attackers |= bb_bit(sq);
         }
     }
-    for (df, dr) in [(-1, -1), (1, -1), (-1, 1), (1, 1)] {
-        let (mut f, mut r) = (tf + df, tr + dr);
-        while let Some(sq) = make_sq(f, r) {
-            if let Some(p) = board.squares[sq as usize] {
-                if p.color == by && matches!(p.kind, PieceKind::Bishop | PieceKind::Horse) {
-                    out[len] = sq;
-                    len += 1;
-                }
-                break;
-            }
-            f += df;
-            r += dr;
-        }
+    // Bitboard extraction yields the exact ascending square order without
+    // sorting the small attacker array.
+    let mut len = 0usize;
+    while attackers != 0 {
+        let sq = attackers.trailing_zeros() as Square;
+        attackers &= attackers - 1;
+        out[len] = sq;
+        len += 1;
     }
-    for (df, dr) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-        let (mut f, mut r) = (tf + df, tr + dr);
-        while let Some(sq) = make_sq(f, r) {
-            if let Some(p) = board.squares[sq as usize] {
-                if p.color == by
-                    && (matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
-                        || (p.kind == PieceKind::Lance && df == 0 && -dr == by.forward()))
-                {
-                    out[len] = sq;
-                    len += 1;
-                }
-                break;
-            }
-            f += df;
-            r += dr;
-        }
-    }
-    out[..len].sort_unstable();
     (out, len)
+}
+
+/// Number of `by` pieces attacking `target` (same geometric semantics as
+/// `attackers_stack`, without collecting or sorting the squares).
+#[inline]
+pub(crate) fn count_attackers_on(board: &Board, target: Square, by: Color) -> u32 {
+    let t = bb_tables();
+    let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+    let occ_by = board.occ(by);
+    let mut count = 0u32;
+    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & occ_by;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let p = board.squares[sq as usize].unwrap();
+        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+            count += 1;
+        }
+    }
+    for dir in 0..8 {
+        let blockers = t.ray[target as usize][dir] & occ_all;
+        if blockers == 0 {
+            continue;
+        }
+        let sq = if DIR_STEP[dir] > 0 {
+            blockers.trailing_zeros() as Square
+        } else {
+            (127 - blockers.leading_zeros()) as Square
+        };
+        let Some(p) = board.squares[sq as usize] else {
+            continue;
+        };
+        if p.color != by {
+            continue;
+        }
+        let hit = if dir < 4 {
+            matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
+        } else {
+            matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                || (p.kind == PieceKind::Lance
+                    && DIR_DF[dir] == 0
+                    && -DIR_DR[dir] == by.forward())
+        };
+        if hit {
+            count += 1;
+        }
+    }
+    count
 }
 
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
@@ -354,7 +382,47 @@ pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
             return false;
         }
     }
-    attackers_impl(board, target, by, None)
+    let t = bb_tables();
+    let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+    let occ_by = board.occ(by);
+    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & occ_by;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let p = board.squares[sq as usize].unwrap();
+        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+            return true;
+        }
+    }
+    for dir in 0..8 {
+        let blockers = t.ray[target as usize][dir] & occ_all;
+        if blockers == 0 {
+            continue;
+        }
+        let sq = if DIR_STEP[dir] > 0 {
+            blockers.trailing_zeros() as Square
+        } else {
+            (127 - blockers.leading_zeros()) as Square
+        };
+        let Some(p) = board.squares[sq as usize] else {
+            continue;
+        };
+        if p.color != by {
+            continue;
+        }
+        let hit = if dir < 4 {
+            matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
+        } else {
+            matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
+                || (p.kind == PieceKind::Lance
+                    && DIR_DF[dir] == 0
+                    && -DIR_DR[dir] == by.forward())
+        };
+        if hit {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn in_check(board: &Board, color: Color) -> bool {
@@ -559,6 +627,8 @@ const ORTHO_DIRS: [usize; 4] = [4, 5, 6, 7];
 struct BbTables {
     /// Step-attack sets: [kind][color][square].
     step_attack: [[[Bb; 81]; 2]; 14],
+    /// Union of step-attack sets over all kinds: [color][square].
+    step_attack_all: [[Bb; 81]; 2],
     /// Ray squares (excluding the origin): [square][dir].
     ray: [[Bb; 8]; 81],
     /// Squares strictly between two aligned squares: [a][b].
@@ -616,6 +686,16 @@ fn bb_tables() -> &'static BbTables {
                 }
             }
         }
+        let mut step_attack_all = [[0 as Bb; 81]; 2];
+        for color in [Color::Black, Color::White] {
+            for sq in 0..81u8 {
+                let mut all = 0 as Bb;
+                for kind_idx in 0..14usize {
+                    all |= step_attack[kind_idx][color as usize][sq as usize];
+                }
+                step_attack_all[color as usize][sq as usize] = all;
+            }
+        }
         let mut ray = [[0 as Bb; 8]; 81];
         for sq in 0..81u8 {
             for dir in 0..8 {
@@ -656,6 +736,7 @@ fn bb_tables() -> &'static BbTables {
         }
         BbTables {
             step_attack,
+            step_attack_all,
             ray,
             between,
         }

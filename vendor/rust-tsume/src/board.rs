@@ -177,7 +177,7 @@ pub struct MoveUndo {
     prev_king_sq: [Option<Square>; 2],
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, Debug)]
 pub struct Board {
     pub squares: [Option<Piece>; 81],
     pub hand_black: [u8; 7],
@@ -189,6 +189,22 @@ pub struct Board {
     king_sq_cache: [Option<Square>; 2],
     occ: [u128; 2],
 }
+
+impl PartialEq for Board {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash
+            && self.board_hash == other.board_hash
+            && self.board_hash2 == other.board_hash2
+            && self.turn == other.turn
+            && self.hand_black == other.hand_black
+            && self.hand_white == other.hand_white
+            && self.squares == other.squares
+            && self.king_sq_cache == other.king_sq_cache
+            && self.occ == other.occ
+    }
+}
+impl Eq for Board {}
 
 /// Standard shogi piece totals in [`HandKind`] order:
 /// Pawn, Lance, Knight, Silver, Gold, Bishop, Rook = `(18, 4, 4, 4, 4, 2, 2)`

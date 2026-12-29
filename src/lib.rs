@@ -2,10 +2,14 @@
 pub mod strict;
 use rust_tsume::{
     board::{Board, DefenderHandMode, Move},
-    movegen::{checking_moves, evasion_moves, in_check, legal_moves},
+    movegen::{
+        checking_moves, checking_moves_into, evasion_moves, evasion_moves_into, in_check,
+        legal_moves,
+    },
     piece::{Color, PieceKind},
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasherDefault, Hasher};
 
 pub fn parse(sfen: &str, explicit: bool) -> Result<Board, String> {
     let fields: Vec<_> = sfen.split_whitespace().collect();
@@ -120,12 +124,49 @@ pub enum Outcome {
 struct Stop;
 type Step<T> = Result<T, Stop>;
 
+// The search tables only store u64 Zobrist keys and small tuples. SipHash's
+// DoS resistance is unnecessary here and dominated lookup time in profiles.
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517cc1b727220a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = i as u64;
+    }
+}
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
 // Hashes only select buckets. Repetition depends on the complete path.
 struct Entry {
+    fingerprint: u64,
     path: Vec<Board>,
     won: bool,
 }
-type Cache = std::collections::HashMap<(u64, u16), Entry>;
+type Cache = FastMap<(u64, u16), Entry>;
 
 pub struct Search {
     tails: HashSet<[Option<rust_tsume::piece::Piece>; 81]>,
@@ -136,8 +177,11 @@ pub struct Search {
     budget: u64,
     pub visits: u64,
     pub deferred: u64,
-    history: HashMap<u64, Move>,
+    history: FastMap<u64, Move>,
     path: Vec<Board>,
+    check_bufs: Vec<Vec<Move>>,
+    real_bufs: Vec<Vec<Move>>,
+    block_bufs: Vec<Vec<Move>>,
 }
 impl Search {
     pub fn new(root: &Board, policy: Profile, generator: Generator, budget: u64) -> Self {
@@ -150,13 +194,16 @@ impl Search {
             budget,
             visits: 0,
             deferred: 0,
-            history: HashMap::new(),
+            history: FastMap::default(),
             path: Vec::new(),
+            check_bufs: Vec::new(),
+            real_bufs: Vec::new(),
+            block_bufs: Vec::new(),
         }
     }
     /// Reuse completed decisions near the root within this search only.
     pub fn with_cache(mut self, enabled: bool) -> Self {
-        self.cache = enabled.then(Cache::new);
+        self.cache = enabled.then(Cache::default);
         self
     }
     fn tick(&mut self) -> Step<()> {
@@ -181,11 +228,101 @@ impl Search {
             }
         }
     }
-    pub(crate) fn take_history(&mut self) -> HashMap<u64, Move> {
+    pub(crate) fn take_history(&mut self) -> FastMap<u64, Move> {
         std::mem::take(&mut self.history)
     }
-    pub(crate) fn restore_history(&mut self, history: HashMap<u64, Move>) {
+    pub(crate) fn restore_history(&mut self, history: FastMap<u64, Move>) {
         self.history = history;
+    }
+    #[inline]
+    fn take_buf(bufs: &mut Vec<Vec<Move>>, depth: usize) -> Vec<Move> {
+        if bufs.len() <= depth {
+            bufs.resize_with(depth + 1, Vec::new);
+        }
+        std::mem::take(&mut bufs[depth])
+    }
+    #[inline]
+    fn put_buf(bufs: &mut [Vec<Move>], depth: usize, mut buf: Vec<Move>) {
+        buf.clear();
+        bufs[depth] = buf;
+    }
+    fn checks_into(&mut self, b: &Board, out: &mut Vec<Move>) {
+        out.clear();
+        if self.generator == Generator::Replay {
+            out.extend(
+                legal_moves(b)
+                    .into_iter()
+                    .filter(|&m| in_check(&b.apply(m), b.turn.opp())),
+            );
+        } else {
+            checking_moves_into(b, out);
+            if self.generator == Generator::Staged {
+                if let Some(ksq) = b.king_sq(b.turn.opp()) {
+                    let kf = (ksq % 9) as i32;
+                    let kr = (ksq / 9) as i32;
+                    out.sort_by_cached_key(|&m| {
+                        let dist = ((m.to % 9) as i32 - kf)
+                            .abs()
+                            .max(((m.to / 9) as i32 - kr).abs());
+                        let not_capture = i32::from(b.squares[m.to as usize].is_none());
+                        let drop_pen = match m.drop_kind {
+                            None => 0,
+                            Some(PieceKind::Gold | PieceKind::Silver) => 1,
+                            Some(PieceKind::Rook | PieceKind::Bishop) => 2,
+                            Some(_) => 3,
+                        };
+                        (dist > 1, not_capture, dist, !m.promote, drop_pen)
+                    });
+                }
+                self.prefer_in(b, out);
+            }
+        }
+    }
+    fn defenses_into(&mut self, b: &Board, real: &mut Vec<Move>, blocks: &mut Vec<Move>) {
+        debug_assert!(in_check(b, b.turn));
+        real.clear();
+        blocks.clear();
+        if self.generator == Generator::Replay {
+            for m in legal_moves(b) {
+                if b.squares[m.to as usize].is_some()
+                    || m.from
+                        .is_some_and(|s| b.squares[s as usize].unwrap().kind == PieceKind::King)
+                {
+                    real.push(m);
+                } else {
+                    blocks.push(m);
+                }
+            }
+            return;
+        }
+        evasion_moves_into(b, real, blocks);
+        if self.generator == Generator::Staged {
+            if blocks.len() > 1 {
+                blocks.sort_by_key(|m| {
+                    (
+                        m.from.is_none(),
+                        m.to,
+                        m.drop_kind.map(|k| k as u8),
+                        !m.promote,
+                    )
+                });
+                // Stable in-place partition: first occurrence of each
+                // (from,to) stays in front, duplicates are deferred.
+                let mut first_len = 0usize;
+                for i in 0..blocks.len() {
+                    let key = (blocks[i].from, blocks[i].to);
+                    let seen = blocks[..first_len].iter().any(|m| (m.from, m.to) == key);
+                    if !seen {
+                        blocks[first_len..=i].rotate_right(1);
+                        first_len += 1;
+                    }
+                }
+                self.deferred += (blocks.len() - first_len) as u64;
+            }
+            real.sort_by_key(|m| i32::from(b.squares[m.to as usize].is_none()));
+            self.prefer_in(b, real);
+            self.prefer_in(b, blocks);
+        }
     }
     fn checks(&self, b: &Board) -> Vec<Move> {
         if self.generator == Generator::Replay {
@@ -276,12 +413,11 @@ impl Search {
                 return Ok(false);
             }
             self.path.push(after.clone());
+            let depth = self.path.len();
+            let mut moves = Self::take_buf(&mut self.check_bufs, depth);
+            self.checks_into(&after, &mut moves);
             let mut found = false;
-            for c in self
-                .checks(&after)
-                .into_iter()
-                .filter(|m| m.to == a.to && m.from.is_some())
-            {
+            for &c in moves.iter().filter(|m| m.to == a.to && m.from.is_some()) {
                 let child = after.apply(c);
                 if let Some(node) = record.as_deref_mut() {
                     let Some(terminal) = self.tail_node(&child)? else {
@@ -298,6 +434,7 @@ impl Search {
                 found = true;
                 break;
             }
+            Self::put_buf(&mut self.check_bufs, depth, moves);
             self.path.pop();
             if !found {
                 return Ok(false);
@@ -332,9 +469,16 @@ impl Search {
         };
         let relevant = |p: &&Board| !mid || inventory(p) >= floor;
         let cacheable = self.cache.is_some() && (self.path.len() <= 8 || (mid && h <= 2));
+        let mut fingerprint = 0u64;
         if cacheable {
+            for p in self.path.iter().filter(relevant) {
+                fingerprint =
+                    (fingerprint.rotate_left(5) ^ p.hash).wrapping_mul(0x517cc1b727220a95);
+            }
             if let Some(entry) = self.cache.as_ref().and_then(|c| c.get(&(b.hash, h))) {
-                if self.path.iter().filter(relevant).eq(&entry.path) {
+                if entry.fingerprint == fingerprint
+                    && self.path.iter().filter(relevant).eq(&entry.path)
+                {
                     self.path.pop();
                     return Ok(entry.won);
                 }
@@ -348,6 +492,7 @@ impl Search {
                     cache.insert(
                         (b.hash, h),
                         Entry {
+                            fingerprint,
                             path: self.path.iter().filter(relevant).cloned().collect(),
                             won: *won,
                         },
@@ -359,44 +504,67 @@ impl Search {
         result
     }
     fn win_here(&mut self, b: &Board, h: u16) -> Step<bool> {
+        let depth = self.path.len();
         if b.turn == self.attacker {
             if h == 0 {
                 return Ok(false);
             }
-            for m in self.checks(b) {
+            let mut moves = Self::take_buf(&mut self.check_bufs, depth);
+            self.checks_into(b, &mut moves);
+            let mut won = false;
+            for &m in &moves {
                 if self.win(&b.apply(m), h - 1)? {
                     self.remember(b, m);
-                    return Ok(true);
+                    won = true;
+                    break;
                 }
             }
-            return Ok(false);
+            Self::put_buf(&mut self.check_bufs, depth, moves);
+            return Ok(won);
         }
-        let (real, blocks) = self.defenses(b);
+        let mut real = Self::take_buf(&mut self.real_bufs, depth);
+        let mut blocks = Self::take_buf(&mut self.block_bufs, depth);
+        self.defenses_into(b, &mut real, &mut blocks);
         if self.policy == Profile::MidV1
             && real.is_empty()
             && !blocks.is_empty()
             && self.cache.is_some()
             && self.can_share_tail(b)
-            && self.universal_tail(b)?
         {
-            return Ok(true);
+            let proved = self.universal_tail(b)?;
+            if proved {
+                Self::put_buf(&mut self.real_bufs, depth, real);
+                Self::put_buf(&mut self.block_bufs, depth, blocks);
+                return Ok(true);
+            }
         }
         if real.is_empty() && self.tail(b, &blocks, None)? {
+            Self::put_buf(&mut self.real_bufs, depth, real);
+            Self::put_buf(&mut self.block_bufs, depth, blocks);
             return Ok(true);
         }
         if h == 0 {
+            Self::put_buf(&mut self.real_bufs, depth, real);
+            Self::put_buf(&mut self.block_bufs, depth, blocks);
             return Ok(false);
         }
         if self.policy == Profile::MidV1 && !real.is_empty() && !blocks.is_empty() {
-            return self.mid_win(b, &real, &blocks, h);
+            let result = self.mid_win(b, &real, &blocks, h);
+            Self::put_buf(&mut self.real_bufs, depth, real);
+            Self::put_buf(&mut self.block_bufs, depth, blocks);
+            return result;
         }
-        for m in real.into_iter().chain(blocks) {
+        let mut won = true;
+        for &m in real.iter().chain(blocks.iter()) {
             if !self.win(&b.apply(m), h - 1)? {
                 self.remember(b, m);
-                return Ok(false);
+                won = false;
+                break;
             }
         }
-        Ok(true)
+        Self::put_buf(&mut self.real_bufs, depth, real);
+        Self::put_buf(&mut self.block_bufs, depth, blocks);
+        Ok(won)
     }
     // Precondition: h is the exact optimal value with this prefix.
     fn collect(
@@ -416,16 +584,18 @@ impl Search {
             return Ok(());
         }
         self.path.push(b.clone());
+        let depth = self.path.len();
         let attack = b.turn == self.attacker;
-        let moves = if attack {
-            self.checks(b)
+        let mut moves = Self::take_buf(&mut self.check_bufs, depth);
+        let mut blocks = Self::take_buf(&mut self.block_bufs, depth);
+        if attack {
+            self.checks_into(b, &mut moves);
         } else {
-            let (mut real, blocks) = self.defenses(b);
-            real.extend(blocks);
-            real
-        };
+            self.defenses_into(b, &mut moves, &mut blocks);
+            moves.extend_from_slice(&blocks);
+        }
         let mut kept = 0;
-        for m in moves {
+        for &m in &moves {
             let child = b.apply(m);
             // Under MidV1 a defender reply may be covered only by a
             // zero-cost pair. Do not splice that pair into a displayed PV.
@@ -441,6 +611,8 @@ impl Search {
             self.collect(&child, h - 1, prefix, s)?;
             prefix.pop();
         }
+        Self::put_buf(&mut self.check_bufs, depth, moves);
+        Self::put_buf(&mut self.block_bufs, depth, blocks);
         assert!(kept > 0);
         if kept > 1 {
             if attack {

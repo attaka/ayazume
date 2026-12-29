@@ -92,6 +92,54 @@ z003 の公式17手手順は Strict の最短ではなく、TailV1（無駄合�
 `strict_dfpn=Upper(19)` は変更しない。z086 は25手（Surplus 4）から17手（Surplus 1）になった。
 回帰テスト `proof_dag_clean_path_shortens_tailv1_proposal` を追加した。
 
+## 探索高速化（品質・意味論を維持）
+
+探索の意味論・検証条件・候補抽出条件は変えず、ホットパスの割り当てと攻撃判定を高速化した。
+
+### 変更内容
+
+- `Search` の `win_here` / `tail` / `collect` で、深さごとに再利用するムーブバッファを使い、
+  `checking_moves_into` / `evasion_moves_into` で毎ノードの `Vec` 確保を削減した。
+- 防御のブロック重複排除を `HashSet` と追加 `Vec` の確保から、既存の並びを保つ in-place 分割に変更した。
+  並び順・`deferred` 数・探索結果は同じ。
+- 履歴・キャッシュのキーは u64 Zobrist と小さなタプルだけなので、SipHash から軽量ハッシャーに変更した。
+  キャッシュにはパスの指紋を追加し、完全パス比較の前に不一致を高速に棄却する（完全一致比較は維持）。
+- `Board::eq` はハッシュ系フィールドを先に比較して不一致を早期棄却する（全フィールドの完全比較は維持）。
+- `movegen` の `attackers_stack` / `is_attacked` / `count_attackers_on` をビットボードの逆引きテーブルで実装し、
+  `piece_attacks_square` は事前計算したステップ攻撃集合と `between` テーブルで判定する。
+  `attackers_stack` はビットボードから昇順に取り出すため、従来のソート済み順序と一致する。
+- 攻撃判定の差分回帰テスト `tests/movegen.rs` を追加した
+  （ランダム盤面上の全駒・全対象平方で `piece_attacks_square` / `is_attacked` を参照実装と比較）。
+
+### 同一予算の比較（変更前 = `29b8cc0`、変更後 = 本変更）
+
+review 探索: `--mid --pvs-from PV --level 3`、同一ノード予算（`z130` のみ 4M、他は 2M）。
+10作すべてで出力（`pvs=`、`review_rounds=`、未確定・短縮フォーク数）が完全一致した。
+
+| 作品 | 変更前 | 変更後 | 倍率 |
+|---|---:|---:|---:|
+| z003 | 1.261s | 0.710s | 1.78x |
+| z032 | 1.389s | 0.744s | 1.87x |
+| z056 | 0.065s | 0.046s | 1.42x |
+| z061 | 1.306s | 0.830s | 1.57x |
+| z070 | 0.080s | 0.054s | 1.49x |
+| z086 | 1.108s | 0.715s | 1.55x |
+| z123 | 0.027s | 0.017s | 1.53x |
+| z130 | 2.180s | 1.433s | 1.52x |
+| z162 | 1.323s | 0.888s | 1.49x |
+| z186 | 0.097s | 0.058s | 1.66x |
+
+proof-first 探索: `bench/staged.py` の12秒枠（`--nodes 2000000 --workers 6`）を代表10作で比較。
+9作は Complete のまま提案・PV・work が変更前と完全一致し、未解決の `z009` は同じ12秒で
+work が 5,470,848 → 6,783,616（+24.0%）に増えた（提案は両方 `Unknown/Deadline`）。
+`z009` の 12秒単体実行でも work 5,763,840 → 7,069,504（+22.7%）を確認した。
+
+### 検証
+
+`cargo fmt --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、
+`cargo test --offline --locked --release`、`python3 -m unittest discover -s bench` がすべて通過。
+既存の詰み・監査・review 回帰テストに加え、上記の攻撃判定差分テストを追加した。
+
 ## 再現用ファイル（測定作業ディレクトリ）
 
 `/Users/ataka/Documents/Codex/2026-12-27/deepseek1214` 配下:

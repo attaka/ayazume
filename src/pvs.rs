@@ -259,7 +259,7 @@ pub fn review(
     todo.sort_by_key(|(f, _)| !guided.contains(f));
     let mut reductions = vec![];
     let mut rounds = 0;
-    let mut histories: HashMap<Fork, HashMap<u64, Move>> = HashMap::new();
+    let mut histories: HashMap<Fork, crate::FastMap<u64, Move>> = HashMap::new();
     for round in 1..=level {
         if todo.is_empty() || seed.set.visits == budget {
             break;
