@@ -2,7 +2,7 @@
 use rust_tsume::{
     board::{Board, Move},
     control::{Control, StopReason},
-    dfpn::{DfpnResult, DfpnSolver},
+    dfpn::{DfpnResult, DfpnSolver, SolveMode},
     mudaai::{filter_and_truncate_pv_controlled, verify_line_modulo_controlled},
     proof::{verify_proof_dag_covering, ProofDag},
     sakui::{verify_sakui_with_budget, SakuiReport},
@@ -33,6 +33,9 @@ pub struct Diagnosis {
     pub search: &'static str,
     pub work: u64,
     pub entries: usize,
+    pub tt_hits: u64,
+    pub tt_misses: u64,
+    pub tt_replacements: u64,
     pub search_ms: u128,
     pub elapsed_ms: u128,
     pub proof: &'static str,
@@ -48,6 +51,9 @@ impl Diagnosis {
             search: "Skipped",
             work: 0,
             entries: 0,
+            tt_hits: 0,
+            tt_misses: 0,
+            tt_replacements: 0,
             search_ms: 0,
             elapsed_ms: 0,
             proof: "Absent",
@@ -130,7 +136,15 @@ pub fn derive_diagnosed(
     ms: u32,
     alternatives: u64,
 ) -> (Option<Mate>, Diagnosis) {
-    derive_diagnosed_inner(root, budget, staged, ms, alternatives, false)
+    derive_diagnosed_inner(
+        root,
+        budget,
+        staged,
+        ms,
+        alternatives,
+        false,
+        SolveMode::Full,
+    )
 }
 
 /// Time-budgeted variant of [`derive_diagnosed`]. The main search is bounded
@@ -143,7 +157,35 @@ pub fn derive_diagnosed_auto(
     ms: u32,
     alternatives: u64,
 ) -> (Option<Mate>, Diagnosis) {
-    derive_diagnosed_inner(root, budget, staged, ms, alternatives, true)
+    derive_diagnosed_inner(
+        root,
+        budget,
+        staged,
+        ms,
+        alternatives,
+        true,
+        SolveMode::Full,
+    )
+}
+
+/// Stop after the verified strategy and its witness, before optional PV refinement.
+pub fn derive_proof_first(
+    root: &Board,
+    budget: u64,
+    staged: bool,
+    ms: u32,
+    alternatives: u64,
+    auto_nodes: bool,
+) -> (Option<Mate>, Diagnosis) {
+    derive_diagnosed_inner(
+        root,
+        budget,
+        staged,
+        ms,
+        alternatives,
+        auto_nodes,
+        SolveMode::ProofDagOnly,
+    )
 }
 
 fn derive_diagnosed_inner(
@@ -153,6 +195,7 @@ fn derive_diagnosed_inner(
     ms: u32,
     alternatives: u64,
     auto_nodes: bool,
+    mode: SolveMode,
 ) -> (Option<Mate>, Diagnosis) {
     let started = Instant::now();
     if budget == 0 || ms == 0 {
@@ -165,12 +208,17 @@ fn derive_diagnosed_inner(
     let stage_budget = if auto_nodes { u64::MAX } else { budget };
     let mut solver = DfpnSolver::new(stage_budget);
     solver.set_use_tt_engine(true);
+    solver.set_solve_mode(mode);
     solver.set_delayed_interpositions(staged);
     solver.set_cancellation(None, Some(deadline));
     let search_started = Instant::now();
     let result = solver.solve(root);
     let search_ms = search_started.elapsed().as_millis();
     let mut diag = Diagnosis::new("Search", "Unknown");
+    let timings = solver.last_timings();
+    diag.tt_hits = timings.tt_hits;
+    diag.tt_misses = timings.tt_misses;
+    diag.tt_replacements = timings.tt_replacements;
     diag.search_ms = search_ms;
     diag.elapsed_ms = started.elapsed().as_millis();
     let pv = match result {

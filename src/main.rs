@@ -60,7 +60,7 @@ fn write_diag(
 ) -> std::io::Result<()> {
     writeln!(
         out,
-        "{prefix}_stage={} {prefix}_reason={} {prefix}_search={} {prefix}_work={} {prefix}_entries={} {prefix}_search_ms={} {prefix}_elapsed_ms={} {prefix}_proof={} {prefix}_verify={} {prefix}_replay={}",
+        "{prefix}_stage={} {prefix}_reason={} {prefix}_search={} {prefix}_work={} {prefix}_entries={} {prefix}_search_ms={} {prefix}_elapsed_ms={} {prefix}_proof={} {prefix}_verify={} {prefix}_replay={} {prefix}_tt_hits={} {prefix}_tt_misses={} {prefix}_tt_replacements={}",
         d.stage,
         d.reason,
         d.search,
@@ -70,7 +70,7 @@ fn write_diag(
         d.elapsed_ms,
         d.proof,
         d.verify,
-        d.replay
+        d.replay, d.tt_hits, d.tt_misses, d.tt_replacements
     )
 }
 
@@ -101,11 +101,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cache = false;
     let mut refine_ms = None;
     let mut auto_nodes = false;
+    let mut load_proof = None;
+    let mut proof_first = false;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--auto-nodes] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -123,6 +125,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 ))
             }
             "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--from-proof" => load_proof = Some(args.next().ok_or(usage)?),
+            "--proof-first" => proof_first = true,
             "--auto-nodes" => auto_nodes = true,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
             "--proof" => save = Some(args.next().ok_or(usage)?),
@@ -154,6 +158,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
+    }
+    if load_proof.is_some()
+        && (!(pvs || proposal_only)
+            || after.is_some()
+            || save.is_some()
+            || verify.is_some()
+            || retry.is_some()
+            || ms.is_some()
+            || proof_first
+            || auto_nodes
+            || eager)
+    {
+        return Err("--from-proof requires --pvs or --proposal-only without search options".into());
+    }
+    if proof_first && !pvs && !proposal_only {
+        return Err("--proof-first requires --proposal-only or --pvs".into());
     }
     if spectrum.is_some() && (!pvs || spectrum == Some(0)) {
         return Err("--spectrum requires --pvs and a positive node budget".into());
@@ -430,7 +450,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         writeln!(out, "scope=Subtree after={seq}")?;
     }
-    if let Some(file) = verify {
+    let mut loaded = None;
+    if let Some(file) = verify.as_ref().or(load_proof.as_ref()) {
         if save.is_some() {
             return Err("choose proof or verify".into());
         }
@@ -439,15 +460,33 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         std::fs::File::open(file)?
             .take(16 * 1024 * 1024 + 1)
             .read_to_string(&mut proof)?;
-        let n =
-            evidence::verify(&b, &proof, budget).ok_or("invalid proof or verification limit")?;
+        let (dag, n) =
+            evidence::decode(&b, &proof, budget).ok_or("invalid proof or verification limit")?;
         writeln!(out, "verified=Mate strict_upper={n}")?;
-        return Ok(());
+        if load_proof.is_none() {
+            return Ok(());
+        }
+        let mut ctl = rust_tsume::control::Control::new(None, None, Some(budget));
+        let verified = rust_tsume::proof::verify_proof_dag_covering(&b, &dag, b.turn, &mut ctl)
+            .ok()
+            .flatten()
+            .ok_or("strategy verification failed or exhausted")?;
+        let mut replay = rust_tsume::control::Control::new(None, None, Some(budget));
+        let proposal = compose::propose(&b, &verified.pv, &mut replay, check);
+        loaded = Some(compose::Mate {
+            upper: n,
+            strategy: std::sync::Arc::new(dag),
+            proposal,
+        });
     }
     let mut diag = None;
-    let mut full = if after.is_none() && (!strict_only || save.is_some()) {
+    let mut full = if loaded.is_some() {
+        loaded
+    } else if after.is_none() && (!strict_only || save.is_some()) {
         let limit = ms.unwrap_or(12000);
-        let (mate, d) = if auto_nodes {
+        let (mate, d) = if proof_first {
+            compose::derive_proof_first(&b, budget, !eager, limit, check, auto_nodes)
+        } else if auto_nodes {
             compose::derive_diagnosed_auto(&b, budget, !eager, limit, check)
         } else {
             compose::derive_diagnosed(&b, budget, !eager, limit, check)
@@ -460,7 +499,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((nodes, limit)) = retry {
         if full.as_ref().and_then(|m| m.proposal.as_ref()).is_none() {
             let first_diag = diag.clone();
-            let (extra, retry_d) = compose::derive_diagnosed(&b, nodes, !eager, limit, check);
+            let (extra, retry_d) = if proof_first {
+                compose::derive_proof_first(&b, nodes, !eager, limit, check, false)
+            } else {
+                compose::derive_diagnosed(&b, nodes, !eager, limit, check)
+            };
             let recovered = extra.as_ref().is_some_and(|m| m.proposal.is_some());
             if recovered || full.is_none() {
                 full = extra;
@@ -515,7 +558,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let fact = match full.as_ref() {
         Some(mate) => Strict::Upper(mate.upper),
-        None if after.is_some() => Strict::Unknown,
+        None if proof_first && diag.as_ref().is_some_and(|d| d.search == "NoMate") => {
+            Strict::NoMate
+        }
+        None if after.is_some() || proof_first => Strict::Unknown,
         None => strict::search(&b, budget, !eager),
     };
     if let Some(file) = save {

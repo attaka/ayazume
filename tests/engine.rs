@@ -34,6 +34,16 @@ fn strategy_round_trip() {
         assert!(log.contains(expected), "{log}");
     }
     assert!(run(&[FIVE, "--verify", file]).status.success());
+    let reused = run(&[FIVE, "--from-proof", file, "--pvs", "--level", "3"]);
+    assert!(reused.status.success(), "{reused:?}");
+    let log = String::from_utf8(reused.stdout).unwrap();
+    assert!(
+        log.contains("pvs=Complete target_plies=5 count=1 "),
+        "{log}"
+    );
+    assert!(!run(&[BLOCK, "--from-proof", file, "--pvs"])
+        .status
+        .success());
     assert!(!run(&[BLOCK, "--verify", file]).status.success());
     assert!(!run(&[FIVE, "--verify", file, "--nodes", "1"])
         .status
@@ -46,6 +56,9 @@ fn strategy_round_trip() {
         proof.replace("D 0", ""),
     ] {
         std::fs::write(file, bad).unwrap();
+        assert!(!run(&[FIVE, "--from-proof", file, "--proposal-only"])
+            .status
+            .success());
         assert!(!run(&[FIVE, "--verify", file]).status.success());
     }
     std::fs::remove_file(file).unwrap();
@@ -338,4 +351,24 @@ fn why_defense_compares_drops_without_claiming_unknown_is_unique() {
     assert!(limited.contains("未確定"));
     assert!(!limited.contains("唯一"));
     assert!(!run("P*3e", "10000").status.success());
+}
+
+#[test]
+fn proof_first_respects_limits() {
+    for (ms, expected) in [("3000", "proposal=Replayed"), ("0", "strict_dfpn=Unknown")] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([
+                FIVE,
+                "--proposal-only",
+                "--proof-first",
+                "--auto-nodes",
+                "--ms",
+                ms,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let log = String::from_utf8(output.stdout).unwrap();
+        assert!(log.contains(expected), "{log}");
+    }
 }

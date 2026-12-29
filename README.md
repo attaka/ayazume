@@ -228,3 +228,28 @@ target/release/ayazume "$sfen" --mid --pvs --level 3 --nodes 2000000 --ms 12000 
 `--promotion-lines` も指定すると、初期候補と同手数の証明木の手順を先頭128本まで調べ、成・不成の変更で再生できた候補を `spectrum-attack` に分ける。各手順から最大16本。これらは証明木の外にあり、別の応手に対する勝ちを保証しない。
 
 `--level 1` 以上で `shorter-fork ply=4 reply=2c1c total_upper=13` と出た場合、代表の3手目までを固定して4手目に2c1cと応じると、選択中の規則で初手から13手以内に詰む。15手の代表と同じ手数の棋譜が存在しても、この応手からの手順は15手の変同に含めない。
+
+### 証明を先に取得して再利用する（P1）
+
+`--proof-first` は `--proposal-only` または `--pvs` と併用する。主探索で玉方の全応手を覆う証明木が得られたら、通常の手順最適化を省き、証明木を再検証して代表候補を再生する。時間切れで証明がなければ別枠の strict 探索を始めず Unknown を返す。主探索、証明の再検証、候補の再生はそれぞれ独立した時間枠を持つ。`--auto-nodes` が拡張するのは主探索のみ。`--refine-ms` で駒余りのある候補に限り追加の時間枠を設けられる。
+
+~~~sh
+cargo build --release --locked
+target/release/ayazume "$sfen" --proof-first --auto-nodes --ms 12000 --proposal-only --proof example.aya
+target/release/ayazume "$sfen" --from-proof example.aya --mid --pvs --level 3 --nodes 2000000
+~~~
+
+`--proof` は新規ファイルにだけ書き込む。証明が取得できない場合や書き出し上限に達した場合は失敗する。`--from-proof` は AYAZUME-1 の初形、王手、全応手、終端を検査し、証明木から候補を再構築する。保存前に行った手順の最適化は記録されない。再読込時も検証と列挙に `--nodes` を使う。代表候補の手数は最短詰を保証しない。
+
+#### 段階的な再測定
+
+入力は作品IDから [SFEN文字列, 作意のUSI指し手配列] への JSON オブジェクト。作意は照合のみに使用する。以下は順に初回のみ、同じ結果を利用する全段階の実行例。
+
+~~~sh
+python3 bench/staged.py refs.json results --ms 12000
+python3 bench/staged.py refs.json results --ms 12000 60000 300000 --diversify
+~~~
+
+- 候補を取得済みの作品と不詰確定の作品を次の段階から除く。各回は初形から探索する。既定は2並列、置換表は各64 MiB。`--diversify` を付けると2段階目は128 MiBで合駒を遅延せず、3段階目は256 MiBで遅延する。`--retry-limit N` は各再試行をID順に先頭N作に絞る。`--only z005 z009` で対象を限定できる。
+- バイナリ、局面、予算、探索設定、並列数ごとに結果を保存。中断後は同じコマンドで再開できる。作意を変更するとキャッシュから再照合する。出力先には局面・候補手順が含まれる。実行ごとに集計ファイルを更新するため、独立した測定には別ディレクトリを使う。
+- attempts.csv に各試行の結果、summary.json に段階別の新規取得数、累計、駒余り数、代表と作意の完全一致数、停止理由を出す。累計は駒余りを含む。PVs の列挙・作意包含・最短性は別途検証する。

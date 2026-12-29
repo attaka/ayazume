@@ -49,8 +49,20 @@ pub fn encode(root: &Board, dag: &ProofDag, mut limit: u64) -> Option<String> {
     visit(root, dag.root, dag, &mut out, &mut limit, 0)?;
     Some(out)
 }
-pub fn verify(root: &Board, proof: &str, mut remaining: u64) -> Option<usize> {
-    fn replay(b: &Board, lines: &mut std::str::Lines, left: &mut u64, d: usize) -> Option<usize> {
+pub fn verify(root: &Board, proof: &str, remaining: u64) -> Option<usize> {
+    decode(root, proof, remaining).map(|(_, bound)| bound)
+}
+
+/// Reconstruct only edges checked against the actual position. A stored
+/// defender count is never used to decide which replies to visit.
+pub fn decode(root: &Board, proof: &str, mut remaining: u64) -> Option<(ProofDag, usize)> {
+    fn replay(
+        b: &Board,
+        lines: &mut std::str::Lines,
+        left: &mut u64,
+        d: usize,
+        dag: &mut ProofDag,
+    ) -> Option<(ProofId, usize)> {
         if d > MAX_DEPTH {
             return None;
         }
@@ -63,17 +75,24 @@ pub fn verify(root: &Board, proof: &str, mut remaining: u64) -> Option<usize> {
             if !in_check(&q, q.turn) {
                 return None;
             }
-            Some(1 + replay(&q, lines, left, d + 1)?)
+            let (child, bound) = replay(&q, lines, left, d + 1, dag)?;
+            Some((dag.add_attack(m, child), 1 + bound))
         } else {
             let moves = replies(b);
             if line != format!("D {}", moves.len()) {
                 return None;
             }
+            if moves.is_empty() {
+                return Some((ProofDag::MATED_ID, 0));
+            }
+            let mut edges = Vec::with_capacity(moves.len());
             let mut longest = 0;
             for m in moves {
-                longest = longest.max(1 + replay(&b.apply(m), lines, left, d + 1)?);
+                let (child, bound) = replay(&b.apply(m), lines, left, d + 1, dag)?;
+                edges.push((m, child));
+                longest = longest.max(1 + bound);
             }
-            Some(longest)
+            Some((dag.add_defend(edges), longest))
         }
     }
     if proof.len() > MAX_BYTES {
@@ -83,6 +102,8 @@ pub fn verify(root: &Board, proof: &str, mut remaining: u64) -> Option<usize> {
     if lines.next()? != format!("AYAZUME-1 {}", root.to_sfen()) {
         return None;
     }
-    let bound = replay(root, &mut lines, &mut remaining, 0)?;
-    lines.next().is_none().then_some(bound)
+    let mut dag = ProofDag::new();
+    let (id, bound) = replay(root, &mut lines, &mut remaining, 0, &mut dag)?;
+    dag.set_root(id);
+    lines.next().is_none().then_some((dag, bound))
 }
