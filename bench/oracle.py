@@ -11,11 +11,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("refs", type=Path, help="JSON mapping ID to [SFEN, USI moves]")
     parser.add_argument("--plies", type=int, choices=(1, 3, 5), default=3)
-    parser.add_argument("--profile", choices=("strict", "tail", "mid"), default="strict")
+    parser.add_argument("--profile", choices=("strict", "tail", "mid", "mid2"), default="strict")
     parser.add_argument("--only", action="append", metavar="ID")
     args = parser.parse_args()
-    if args.profile == "mid" and args.plies > 3:
-        parser.error("MidV1 verification supports up to three plies")
+    if args.profile in ("mid", "mid2") and args.plies > 3:
+        parser.error("MidV1/MidV2 verification supports up to three plies")
     refs = json.loads(args.refs.read_text(encoding="utf-8"))
     selected = set(args.only or refs)
     if not selected or selected - refs.keys():

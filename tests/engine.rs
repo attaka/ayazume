@@ -374,6 +374,83 @@ fn proof_first_respects_limits() {
 }
 
 #[test]
+fn proof_dag_clean_path_shortens_tailv1_proposal() {
+    // z003: strict minimum is 19 plies, but the verified strategy also
+    // contains the 17-ply TailV1 line used by the official solution.
+    const Z003: &str = "7r1/9/9/9/8k/9/9/9/7R1 b BG2Pb3g4s4n4l16p 1";
+    const LINE: &str =
+        "B*3c L*2d P*1f 1e1f P*1g 1f1g 3c4d+ 1g1f 4d3d 1f1g 3d3e 1g1f G*1g 1f1e 3e2d 2a2d L*1f";
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            Z003,
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        log.contains(&format!("proposal=Replayed plies=17 surplus=0 pv={LINE}")),
+        "{log}"
+    );
+    assert!(log.contains("strict_dfpn=Upper(19)"), "{log}");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            Z003,
+            "--mid",
+            "--pvs-from",
+            LINE,
+            "--level",
+            "3",
+            "--nodes",
+            "2000000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        log.contains("pvs=Complete target_plies=17 count=1 "),
+        "{log}"
+    );
+    assert!(log.contains(&format!("pvs-line {LINE}\n")), "{log}");
+}
+
+#[test]
+fn clean_path_is_not_shortened_past_a_longer_defence() {
+    // z082: the proof also contains a clean 7-ply path, but a defence
+    // before its end lasts until the published 9 plies.
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        log.contains(
+            "proposal=Replayed plies=9 surplus=0 pv=R*3f 3c3f B*3d 5f4f 6g4g 4f4g G*4h 4g4f 5i6h"
+        ),
+        "{log}"
+    );
+}
+
+#[test]
 fn shorter_proof_changes_both_display_and_enumeration() {
     let root = "8k/9/7R1/9/9/9/9/9/9 b G 1";
     let path = std::env::temp_dir().join(format!("aya-{}-short", std::process::id()));

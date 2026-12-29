@@ -511,18 +511,7 @@ pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
 }
 
 pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
-    let mut n = 0u32;
-    let mut bb = board.occ(by);
-    while bb != 0 {
-        let sq = bb.trailing_zeros() as u8;
-        bb &= bb - 1;
-        if let Some(p) = board.squares[sq as usize] {
-            if piece_attacks_square(board, sq, p, target) {
-                n += 1;
-            }
-        }
-    }
-    n
+    crate::movegen::count_attackers_on(board, target, by)
 }
 
 fn total_hand_pieces(board: &Board) -> u32 {

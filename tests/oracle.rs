@@ -50,7 +50,12 @@ fn terminal(
 // away, so the last pair and its parent suffice for repetition checks.
 type Hidden = std::collections::HashMap<u64, (Board, Vec<Board>, bool)>;
 
-fn hidden_win(next: &Board, path: &mut Vec<Board>, memo: &mut Hidden) -> bool {
+fn hidden_win(next: &Board, path: &mut Vec<Board>, memo: &mut Hidden, profile: Profile) -> bool {
+    // Returning the captured piece keeps inventory constant. Every earlier
+    // position can be relevant to a MidV2 repetition.
+    if profile == Profile::MidV2 {
+        return minimax(next, next.turn.opp(), 2, profile, path, true, memo).is_some();
+    }
     let start = path.len().saturating_sub(3);
     if let Some((pos, history, won)) = memo.get(&next.hash) {
         if pos == next && history == &path[start..] {
@@ -106,7 +111,9 @@ fn minimax(
     // With at most three visible plies, a non-block defence that
     // survives the horizon always refutes the check. Otherwise its
     // allowance is exactly two plies, including the defence.
-    let allow_pair = profile == Profile::MidV1 && !attack && moves.iter().any(|&m| !block(b, m));
+    let allow_pair = matches!(profile, Profile::MidV1 | Profile::MidV2)
+        && !attack
+        && moves.iter().any(|&m| !block(b, m));
     if attack && witness_only {
         moves.sort_by_key(|m| (m.from.is_none(), !m.promote));
     }
@@ -134,8 +141,18 @@ fn minimax(
                 assert_eq!(left, 2);
                 path.push(child.clone());
                 let hidden = captures_on(&child, m.to).into_iter().any(|take| {
-                    let next = child.apply(take);
-                    in_check(&next, next.turn) && hidden_win(&next, path, memo)
+                    let mut next = child.apply(take);
+                    if profile == Profile::MidV2 {
+                        // Identify the gain by comparing inventories, independently
+                        // of the engine's conversion of the captured piece.
+                        let gain = (0..7)
+                            .find(|&k| next.hand(attacker)[k] > child.hand(attacker)[k])
+                            .unwrap();
+                        next.hand_mut(attacker)[gain] -= 1;
+                        next.hand_mut(attacker.opp())[gain] += 1;
+                        next.hash = next.compute_hash();
+                    }
+                    in_check(&next, next.turn) && hidden_win(&next, path, memo, profile)
                 });
                 path.pop();
                 if hidden {
@@ -178,7 +195,7 @@ fn compare(sfen: &str, depth: u16) -> Option<Lines> {
 }
 
 fn compare_position(root: &Board, depth: u16, profile: Profile) -> Option<Lines> {
-    assert!(profile != Profile::MidV1 || depth <= 3);
+    assert!(!matches!(profile, Profile::MidV1 | Profile::MidV2) || depth <= 3);
     let expected = minimax(
         root,
         root.turn,
@@ -264,6 +281,7 @@ fn strict_corpus_endgames() {
     let profile = match std::env::var("AYAZUME_ORACLE_PROFILE").as_deref() {
         Ok("tail") => Profile::TailV1,
         Ok("mid") => Profile::MidV1,
+        Ok("mid2") => Profile::MidV2,
         Ok("strict") | Err(_) => Profile::Strict,
         _ => panic!("unknown profile"),
     };
@@ -349,13 +367,13 @@ fn strict_corpus_endgames() {
 fn tail_and_mid_interpositions() {
     let tail = parse("7lk/9/7G1/6R2/9/9/9/9/9 b - 1", false).unwrap();
     assert!(compare_position(&tail, 1, Profile::Strict).is_none());
-    for policy in [Profile::TailV1, Profile::MidV1] {
+    for policy in [Profile::TailV1, Profile::MidV1, Profile::MidV2] {
         assert!(compare_position(&tail, 1, policy).is_some());
     }
 
     let b = parse("8k/9/7G1/6R2/6L2/9/9/9/9 b p 1", true).unwrap();
     let check = b.apply(Move::from_usi("3d1d").unwrap());
-    for policy in [Profile::TailV1, Profile::MidV1] {
+    for policy in [Profile::TailV1, Profile::MidV1, Profile::MidV2] {
         let expected = minimax(
             &check,
             b.turn,
@@ -365,7 +383,7 @@ fn tail_and_mid_interpositions() {
             false,
             &mut Hidden::new(),
         );
-        assert_eq!(expected.is_some(), policy == Profile::MidV1);
+        assert_eq!(expected.is_some(), policy != Profile::TailV1);
         let (actual, _, _) = Search::new(&b, policy, Generator::Staged, 50000)
             .with_cache(true)
             .after(&b, "3d1d", 3)
