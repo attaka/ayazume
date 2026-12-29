@@ -8,6 +8,10 @@ use super::{legal_moves, Board, Generator, Move, Outcome, Profile, Search, Solut
 use rust_tsume::mudaai::verify_line_modulo;
 use std::collections::{BTreeSet, HashSet};
 
+/// Longest line accepted by PV replay and enumeration. Award-winning works
+/// include mates well beyond 127 plies; keep the bound large enough for them.
+pub const MAX_PLIES: usize = 2048;
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pvs {
     pub plies: u16,
@@ -26,8 +30,8 @@ struct Seed {
 impl Seed {
     fn replay(root: &Board, seed: &str) -> Result<Self, String> {
         let n = seed.split_whitespace().count();
-        if n > 127 || n.is_multiple_of(2) {
-            return Err("expected an odd PV length in 1..=127".into());
+        if n > MAX_PLIES || n.is_multiple_of(2) {
+            return Err(format!("expected an odd PV length in 1..={MAX_PLIES}"));
         }
         let plies = n as u16;
         let mut replay = Search::new(root, Profile::TailV1, Generator::Staged, 0);
@@ -78,6 +82,37 @@ impl Seed {
         start.push(f.reply.to_usi());
         (branch, self.boards[f.i].apply(f.reply), start)
     }
+}
+
+/// Choose a promotion variant of a clean representative when it is preferred
+/// by the same capture/promotion tie-break used for presentation: scanning
+/// attacker plies from the start, a promotion beats a non-promotion. Seeds
+/// that alter anything other than promotion flags are ignored.
+pub fn preferred_promotion_seed(root: &Board, seq: &str) -> Result<Option<Vec<String>>, String> {
+    let mut best: Vec<String> = seq.split_whitespace().map(str::to_owned).collect();
+    if best.is_empty() || best.len().is_multiple_of(2) {
+        return Ok(None);
+    }
+    for seed in promotion_seeds(root, seq)? {
+        if seed.len() != best.len()
+            || !seed
+                .iter()
+                .zip(&best)
+                .all(|(a, b)| a.trim_end_matches('+') == b.trim_end_matches('+'))
+        {
+            continue;
+        }
+        if seed
+            .iter()
+            .zip(&best)
+            .find(|(a, b)| a != b)
+            .is_some_and(|(a, b)| a.ends_with('+') && !b.ends_with('+'))
+        {
+            best = seed;
+        }
+    }
+    let current: Vec<String> = seq.split_whitespace().map(str::to_owned).collect();
+    Ok((best != current).then_some(best))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -224,6 +259,23 @@ pub fn review(
                         })
                         .cloned(),
                 );
+            }
+        }
+        // Clean same-length paths already verified in the proof DAG are
+        // legitimate coequal variations. Keep those whose first difference
+        // from the representative is a defender reply; later searches only
+        // need to cover forks the DAG did not already settle.
+        for line in &scan.lines {
+            if line.len() == seed.moves.len()
+                && line
+                    .iter()
+                    .zip(&seed.moves)
+                    .position(|(x, y)| x != y)
+                    .is_some_and(|i| i % 2 == 1)
+            {
+                seed.set
+                    .lines
+                    .insert(line.iter().map(Move::to_usi).collect());
             }
         }
         for line in &scan.lines {

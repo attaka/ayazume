@@ -538,8 +538,41 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 writeln!(out, "refinement={state}")?;
             }
+            let mut seq = p
+                .line
+                .iter()
+                .map(|m| m.to_usi())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if p.surplus == 0 {
+                if let Some(better) = ayazume::pvs::preferred_promotion_seed(&b, &seq)? {
+                    let moves = better
+                        .iter()
+                        .map(|s| {
+                            rust_tsume::board::Move::from_usi(s).ok_or("invalid promotion seed")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let mut ctl = rust_tsume::control::Control::new(
+                        None,
+                        Some(
+                            std::time::Instant::now()
+                                + std::time::Duration::from_millis(u64::from(ms.unwrap_or(12000))),
+                        ),
+                        Some(budget),
+                    );
+                    if let Some(next) = compose::propose(&b, &moves, &mut ctl, check) {
+                        if next.surplus == 0 && next.line.len() == p.line.len() {
+                            p = next;
+                            seq = better.join(" ");
+                        }
+                    }
+                }
+            }
             let mut strategy = None;
-            if let Some(mate) = full.as_ref().filter(|_| level > 0 && p.line.len() <= 127) {
+            if let Some(mate) = full
+                .as_ref()
+                .filter(|_| level > 0 && p.line.len() <= ayazume::pvs::MAX_PLIES)
+            {
                 let mut scan =
                     ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget);
                 let mut changed =
@@ -622,13 +655,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 write_diag(&mut out, "proposal", d)?;
             }
             if pvs || !proposal_only {
-                let seq = p
-                    .line
-                    .iter()
-                    .map(|m| m.to_usi())
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                if p.line.len() > 127 {
+                if p.line.len() > ayazume::pvs::MAX_PLIES {
                     writeln!(out, "pvs=Unknown reason=Length")?;
                 } else {
                     report_pvs(&mut out, &seq, strategy.as_ref())?;
