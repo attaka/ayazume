@@ -125,6 +125,83 @@ pub fn propose(
     propose_inner(root, raw, ctl, alternatives).ok()
 }
 
+// The strict proof can contain clean modulo paths shorter than the solver's
+// strict PV. Use a bounded scan of the verified strategy and only adopt a
+// shorter line when an independent same-length review completes within a
+// bounded budget. Incomplete scans or reviews keep the existing proposal.
+fn shorten_clean(
+    root: &Board,
+    strategy: &ProofDag,
+    proposal: &mut Proposal,
+    budget: u64,
+    ms: u32,
+    alternatives: u64,
+) -> bool {
+    if proposal.line.len() <= 1 || budget < 4096 {
+        return false;
+    }
+    let scan_budget = budget / 8;
+    if scan_budget < 1024 {
+        return false;
+    }
+    let paths = crate::pvs::spectrum(root, strategy, scan_budget);
+    if !paths.complete {
+        return false;
+    }
+    let Some((&target, lines)) = paths
+        .lines
+        .iter()
+        .rev()
+        .find(|(&len, _)| len < proposal.line.len())
+    else {
+        return false;
+    };
+    if target == 0 || target % 2 == 0 {
+        return false;
+    }
+    let mut candidates: Vec<&Vec<Move>> = lines.iter().collect();
+    candidates.sort_by_key(|line| {
+        line.iter()
+            .zip(&proposal.line)
+            .position(|(a, b)| a != b)
+            .unwrap_or(line.len())
+    });
+    let mut remaining = budget / 2;
+    let trial = (budget / 4).max(1024);
+    let mut seen: std::collections::HashSet<Vec<Move>> = std::collections::HashSet::new();
+    for line in candidates {
+        if remaining < 1024 {
+            break;
+        }
+        let key: Vec<Move> = line.iter().take(2).copied().collect();
+        if !seen.insert(key) {
+            continue;
+        }
+        let seq = line.iter().map(Move::to_usi).collect::<Vec<_>>().join(" ");
+        let cap = remaining.min(trial);
+        let Ok(review) = crate::pvs::review(root, &seq, None, cap, crate::Profile::MidV1, 3) else {
+            remaining = remaining.saturating_sub(cap);
+            continue;
+        };
+        remaining = remaining.saturating_sub(review.pvs.visits.min(cap));
+        if !review.pvs.complete || review.unresolved != 0 {
+            continue;
+        }
+        let mut ctl = Control::new(
+            None,
+            Some(Instant::now() + Duration::from_millis(ms.into())),
+            Some(budget),
+        );
+        if let Some(p) = propose(root, line, &mut ctl, alternatives) {
+            if p.surplus == 0 && p.line.len() == target && p.line.len() < proposal.line.len() {
+                *proposal = p;
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn derive(root: &Board, nodes: u64, staged: bool, ms: u32, alternatives: u64) -> Option<Mate> {
     derive_diagnosed(root, nodes, staged, ms, alternatives).0
 }
@@ -278,7 +355,15 @@ fn derive_diagnosed_inner(
                 Some(budget),
             );
             match propose_inner(root, &pv, &mut proposal_ctl, alternatives) {
-                Ok(proposal) => {
+                Ok(mut proposal) => {
+                    shorten_clean(
+                        root,
+                        strategy.as_ref(),
+                        &mut proposal,
+                        budget,
+                        ms,
+                        alternatives,
+                    );
                     diag.replay = if proposal.surplus == 0 {
                         "Replayed"
                     } else {
