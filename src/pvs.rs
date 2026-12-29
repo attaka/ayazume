@@ -260,10 +260,10 @@ pub fn review(
     let mut reductions = vec![];
     let mut rounds = 0;
     let mut histories: HashMap<Fork, crate::FastMap<u64, Move>> = HashMap::new();
-    for round in 1..=level {
-        if todo.is_empty() || seed.set.visits == budget {
-            break;
-        }
+    // The last round can finish later siblings cheaply after a costly
+    // earlier fork hit its share. Reassign that remainder to pending forks.
+    while !todo.is_empty() && seed.set.visits < budget {
+        let round = (rounds + 1).min(level);
         rounds = round;
         // Passes have weights 1, 2, ... level. Return unused visits to
         // siblings and later passes. Widen before multiplying the budget.
@@ -303,7 +303,13 @@ pub fn review(
             pool -= branch.visits;
             seed.set.visits += branch.visits;
         }
+        // Every interrupted search consumes its entire allowance. With no
+        // completed sibling there is no remaining work to redistribute.
+        let settled = pending.len() < count;
         todo = pending;
+        if round == level && (!settled || pool == 0) {
+            break;
+        }
     }
     seed.set.complete = todo.is_empty();
     let unfinished: Vec<_> = todo

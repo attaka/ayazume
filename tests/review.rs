@@ -51,6 +51,9 @@ fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
             assert!(fork.total_limit <= 5);
         }
         assert!(r.pvs.visits <= n);
+        // A late cheap sibling must not strand budget that an unresolved
+        // defence can still use in the last round.
+        assert!(r.pvs.complete || r.pvs.visits == n, "budget={n}");
         assert!(r.rounds <= 3);
         assert!(r.pvs.lines.is_subset(&complete.lines));
         assert_eq!(r.pvs.complete, r.unresolved == 0);
@@ -80,6 +83,9 @@ fn mid_review_retries_keep_ordered_search_results_sound() {
     for n in [0, 1, 5, 20, 50, 100, 500, 200000] {
         let r = review(&root, SEED, None, n, policy, 3).unwrap();
         assert!(r.pvs.visits <= n);
+        // A late cheap sibling must not strand budget that an unresolved
+        // defence can still use in the last round.
+        assert!(r.pvs.complete || r.pvs.visits == n, "budget={n}");
         assert_eq!(r.pvs.complete, r.unresolved == 0);
         assert!(r.pvs.lines.is_subset(&exact.lines));
         if r.pvs.complete {
@@ -329,4 +335,23 @@ fn shorter_tail_requires_a_completed_search_and_keeps_equal_defences() {
     assert!(!r.pvs.complete);
     assert!(r.pvs.lines.iter().any(|l| l[13] == "1a1b"));
     assert!(r.pvs.lines.iter().all(|l| l.len() == 15 && l[5] == "2c1b"));
+}
+
+#[test]
+fn replayed_attacker_promotion_does_not_enter_defence_pvs() {
+    let root = parse(
+        "1R7/4+b4/3+L1l3/+p1k1S4/6+b+R1/1L6K/3S5/9/9 b 17pl4n2s4g 1",
+        false,
+    )
+    .unwrap();
+    let seed = "8a7a 3e7a 2e6e";
+    for policy in [Profile::TailV1, Profile::MidV1] {
+        let result = review(&root, seed, None, 0, policy, 3).unwrap();
+        assert!(!result.pvs.complete);
+        assert_eq!(result.pvs.visits, 0);
+        assert_eq!(
+            result.pvs.lines,
+            [seed.split_whitespace().map(str::to_owned).collect()].into()
+        );
+    }
 }
