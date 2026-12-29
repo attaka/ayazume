@@ -51,6 +51,9 @@ fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
             assert!(fork.total_limit <= 5);
         }
         assert!(r.pvs.visits <= n);
+        // A late cheap sibling must not strand budget that an unresolved
+        // defence can still use in the last round.
+        assert!(r.pvs.complete || r.pvs.visits == n, "budget={n}");
         assert!(r.rounds <= 3);
         assert!(r.pvs.lines.is_subset(&complete.lines));
         assert_eq!(r.pvs.complete, r.unresolved == 0);
@@ -80,6 +83,9 @@ fn mid_review_retries_keep_ordered_search_results_sound() {
     for n in [0, 1, 5, 20, 50, 100, 500, 200000] {
         let r = review(&root, SEED, None, n, policy, 3).unwrap();
         assert!(r.pvs.visits <= n);
+        // A late cheap sibling must not strand budget that an unresolved
+        // defence can still use in the last round.
+        assert!(r.pvs.complete || r.pvs.visits == n, "budget={n}");
         assert_eq!(r.pvs.complete, r.unresolved == 0);
         assert!(r.pvs.lines.is_subset(&exact.lines));
         if r.pvs.complete {
