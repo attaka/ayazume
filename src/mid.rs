@@ -47,6 +47,7 @@ impl Search {
     ) -> Step<bool> {
         for &m in real {
             if !self.win(&b.apply(m), h - 1)? {
+                self.remember(b, m);
                 return Ok(false);
             }
         }
@@ -70,6 +71,7 @@ impl Search {
                 }
             };
             if self.capture(&child, m, limit)?.is_none() {
+                self.remember(b, m);
                 return Ok(false);
             }
         }
