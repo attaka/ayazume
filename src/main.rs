@@ -41,6 +41,12 @@ fn print_review(
         },
         review.pending.len()
     )?;
+    for (ply, reply, upper) in review.reductions {
+        writeln!(
+            out,
+            "shorter-fork ply={ply} reply={reply} total_upper={upper}"
+        )?;
+    }
     for line in review.pending {
         writeln!(out, "pending-line {}", line.join(" "))?;
     }
@@ -68,6 +74,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut proposal_only = false;
     let mut pvs = false;
     let mut promotions = false;
+    let mut spectrum = None;
     let mut level = 0u8;
     let mut seed = None;
     let mut cache = false;
@@ -76,7 +83,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines]"
+            "{usage} [--ms 12000] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -114,6 +121,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--explain-tail" => explain_tail = true,
             "--refine-ms" => refine_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--level" => level = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
+            "--spectrum" => spectrum = Some(args.next().ok_or(usage)?.parse::<u64>()?),
             "--promotion-lines" => promotions = true,
             "--pvs" => pvs = true,
             "--pvs-from" => seed = Some(args.next().ok_or(usage)?),
@@ -123,6 +131,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
+    }
+    if spectrum.is_some() && (!pvs || spectrum == Some(0)) {
+        return Err("--spectrum requires --pvs and a positive node budget".into());
     }
     if promotions && !pvs && seed.is_none() {
         return Err("--promotion-lines requires --pvs or --pvs-from".into());
@@ -426,6 +437,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 out,
                 "retry_nodes={nodes} retry_ms={limit} retry_recovered={recovered}"
             )?;
+        }
+    }
+    if let Some(cap) = spectrum {
+        if let Some(mate) = &full {
+            let paths = ayazume::pvs::spectrum(&b, &mate.strategy, cap);
+            writeln!(
+                out,
+                "spectrum={} max_plies=127 nodes={}",
+                if paths.complete {
+                    "Complete"
+                } else {
+                    "Incomplete"
+                },
+                paths.visits
+            )?;
+            let mut extra = std::collections::BTreeSet::new();
+            for (len, lines) in paths.lines {
+                writeln!(out, "spectrum-group length={len} paths={}", lines.len())?;
+                let expand =
+                    promotions && mate.proposal.as_ref().is_some_and(|p| p.line.len() == len);
+                for (i, line) in lines.into_iter().enumerate() {
+                    let seq = line
+                        .iter()
+                        .map(|m| m.to_usi())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    writeln!(out, "spectrum-line {seq}")?;
+                    if expand && i < 128 {
+                        extra.extend(ayazume::pvs::promotion_seeds(&b, &seq)?);
+                    }
+                }
+            }
+            for line in extra {
+                writeln!(out, "spectrum-attack {}", line.join(" "))?;
+            }
+        } else {
+            writeln!(out, "spectrum=Unavailable")?;
         }
     }
     let fact = match full.as_ref() {

@@ -10,6 +10,7 @@ use rust_tsume::{
 
 struct Sweep<'a> {
     target: usize,
+    dead: Option<std::collections::HashMap<(ProofId, usize, u64), Board>>,
     dag: &'a ProofDag,
     ctl: Control<'static>,
     lines: Vec<Vec<Move>>,
@@ -23,22 +24,32 @@ impl Sweep<'_> {
         id: ProofId,
         path: &mut Vec<Board>,
         line: &mut Vec<Move>,
-    ) -> Result<(), ()> {
+    ) -> Result<bool, ()> {
         self.ctl.step().map_err(|_| ())?;
         let i = line.len();
         let b = path.last().unwrap();
         let root = &path[0];
-        if i == self.target {
+        // Only the all-length scan memoizes empty subtrees. Check the full
+        // board, including hands, and never cache a history-dependent cut.
+        let key = (id, i, b.key());
+        if self.dead.as_ref().and_then(|cache| cache.get(&key)) == Some(b) {
+            return Ok(true);
+        }
+        let before = self.lines.len();
+        let mut independent = true;
+        if i == self.target || (self.dead.is_some() && i % 2 == 1) {
             if b.hand(root.turn).iter().all(|&n| n == 0)
                 && verify_line_modulo_controlled(root, line, root.turn, &mut self.ctl)
                     .map_err(|_| ())?
             {
                 self.lines.push(line.clone());
             }
-            return Ok(());
+            if i == self.target {
+                return Ok(true);
+            }
         }
         let edges = match self.dag.nodes.get(id.0 as usize).ok_or(())? {
-            ProofDagNode::Mated => return Ok(()),
+            ProofDagNode::Mated => return Ok(true),
             ProofDagNode::Attack { mv, child } => {
                 vec![(*mv, *child)]
             }
@@ -50,15 +61,54 @@ impl Sweep<'_> {
                 continue;
             };
             if path.contains(&child) {
+                independent = false;
                 continue;
             }
             path.push(child);
             line.push(m);
-            self.visit(next, path, line)?;
+            independent &= self.visit(next, path, line)?;
             line.pop();
             path.pop();
         }
-        Ok(())
+        if independent && self.lines.len() == before {
+            if let Some(cache) = &mut self.dead {
+                if cache.len() < 65536 {
+                    cache.insert(key, path.last().unwrap().clone());
+                }
+            }
+        }
+        Ok(independent)
+    }
+}
+
+/// Replayed, clean paths from one strict strategy, grouped independently
+/// of the representative. They are not necessarily optimal nominal lines.
+pub struct Spectrum {
+    pub lines: std::collections::BTreeMap<usize, Vec<Vec<Move>>>,
+    pub visits: u64,
+    pub complete: bool,
+}
+
+pub fn spectrum(root: &Board, dag: &ProofDag, budget: u64) -> Spectrum {
+    let mut sweep = Sweep {
+        target: 127,
+        dead: Some(Default::default()),
+        dag,
+        ctl: Control::new(None, None, Some(budget)),
+        lines: vec![],
+    };
+    let complete = budget > 0
+        && sweep
+            .visit(dag.root, &mut vec![root.clone()], &mut vec![])
+            .is_ok();
+    let mut lines = std::collections::BTreeMap::new();
+    for line in sweep.lines {
+        lines.entry(line.len()).or_insert_with(Vec::new).push(line);
+    }
+    Spectrum {
+        lines,
+        visits: sweep.ctl.nodes_used().min(budget),
+        complete,
     }
 }
 
@@ -85,6 +135,7 @@ impl StrategyLines {
     pub fn scan(root: &Board, dag: &ProofDag, target: usize, budget: u64) -> Self {
         let cap = budget / 8;
         let mut sweep = Sweep {
+            dead: None,
             target,
             dag,
             ctl: Control::new(None, None, Some(cap)),
@@ -325,6 +376,7 @@ impl StrategyLines {
                     // of the optimal length under MidV1.
                     let pivot = self.comparisons.last().unwrap().ply - 1;
                     let mut sweep = Sweep {
+                        dead: None,
                         target: n - 2,
                         dag,
                         ctl: ctl.sub_budget(room / 4),
@@ -355,6 +407,7 @@ impl StrategyLines {
         }
         if replacement.is_none() && !shorter && n < upper {
             let mut sweep = Sweep {
+                dead: None,
                 target: n + 2,
                 dag,
                 ctl: ctl.sub_budget(room / 4),
@@ -434,6 +487,7 @@ impl StrategyLines {
             && proposal.line[1].to == proposal.line[2].to
         {
             let mut sweep = Sweep {
+                dead: None,
                 target: n - 2,
                 dag,
                 ctl: ctl.sub_budget(room / 8),

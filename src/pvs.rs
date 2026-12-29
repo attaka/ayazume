@@ -2,7 +2,7 @@
 mod promotion;
 pub use promotion::promotion_seeds;
 mod rebuild;
-pub use rebuild::{Comparison, StrategyLines};
+pub use rebuild::{spectrum, Comparison, Spectrum, StrategyLines};
 
 use super::{legal_moves, Board, Generator, Move, Outcome, Profile, Search, Solution, Step};
 use rust_tsume::mudaai::verify_line_modulo;
@@ -130,6 +130,8 @@ pub struct Review {
     pub rounds: u8,
     pub unresolved: usize,
     pub shorter: usize,
+    /// (defence ply, reply, proven total upper bound including the prefix).
+    pub reductions: Vec<(usize, String, u16)>,
 }
 
 // Only resume from a completed decision on exactly this fork, with
@@ -225,7 +227,7 @@ pub fn review(
     }
     let guided: HashSet<_> = witnesses.iter().map(|(f, _)| *f).collect();
     todo.sort_by_key(|(f, _)| !guided.contains(f));
-    let mut shorter = 0;
+    let mut reductions = vec![];
     let mut rounds = 0;
     for round in 1..=level {
         if todo.is_empty() || seed.set.visits == budget {
@@ -246,7 +248,12 @@ pub fn review(
             }
             let (mut branch, b, prefix) = seed.branch(f, policy, cap);
             match branch.at_target(&b, prefix, seed.set.plies, &mut stage) {
-                Ok(None) => shorter += 1,
+                Ok(None) => {
+                    let Stage::Shorten(depth) = stage else {
+                        unreachable!()
+                    };
+                    reductions.push((f.i + 1, f.reply.to_usi(), (f.i + 1) as u16 + depth));
+                }
                 Ok(Some(sol)) => seed.set.lines.extend(
                     sol.lines
                         .into_iter()
@@ -274,6 +281,7 @@ pub fn review(
         scan_complete,
         rounds,
         unresolved,
-        shorter,
+        shorter: reductions.len(),
+        reductions,
     })
 }
