@@ -424,6 +424,33 @@ fn proof_dag_clean_path_shortens_tailv1_proposal() {
 }
 
 #[test]
+fn clean_path_is_not_shortened_past_a_longer_defence() {
+    // z082: the proof also contains a clean 7-ply path, but a defence
+    // before its end lasts until the published 9 plies.
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        log.contains(
+            "proposal=Replayed plies=9 surplus=0 pv=R*3f 3c3f B*3d 5f4f 6g4g 4f4g G*4h 4g4f 5i6h"
+        ),
+        "{log}"
+    );
+}
+
+#[test]
 fn shorter_proof_changes_both_display_and_enumeration() {
     let root = "8k/9/7R1/9/9/9/9/9/9 b G 1";
     let path = std::env::temp_dir().join(format!("aya-{}-short", std::process::id()));

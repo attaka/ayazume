@@ -7,7 +7,7 @@ use super::*;
 impl Search {
     // Board b is the current defender node and is already on path.
     // None means that some non-block defence outlasts the horizon.
-    fn baseline(&mut self, b: &Board, real: &[Move], h: u16) -> Step<Option<u16>> {
+    pub(super) fn baseline(&mut self, b: &Board, real: &[Move], h: u16) -> Step<Option<u16>> {
         debug_assert!(!real.is_empty());
         let mut depth = 2;
         for &mv in real {
@@ -22,7 +22,7 @@ impl Search {
         Ok(Some(depth))
     }
 
-    fn capture(&mut self, after: &Board, block: Move, limit: u16) -> Step<Option<Move>> {
+    pub(super) fn capture(&mut self, after: &Board, block: Move, limit: u16) -> Step<Option<Move>> {
         self.tick()?;
         if self.memo.is_none() && self.path.contains(after) {
             return Ok(None);

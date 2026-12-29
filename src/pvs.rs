@@ -137,6 +137,9 @@ pub struct Review {
     pub shorter: usize,
     /// (defence ply, reply, proven total upper bound including the prefix).
     pub reductions: Vec<(usize, String, u16)>,
+    /// Replies not mated within the target length, by index and move.
+    /// A futile block is listed too: see [`outlasts`].
+    pub overruns: Vec<(usize, Move)>,
 }
 
 /// Next outstanding decision on a specific history, not a proven bound.
@@ -258,6 +261,7 @@ pub fn review(
     let guided: HashSet<_> = witnesses.iter().map(|(f, _)| *f).collect();
     todo.sort_by_key(|(f, _)| !guided.contains(f));
     let mut reductions = vec![];
+    let mut overruns = vec![];
     let mut rounds = 0;
     let mut histories: HashMap<Fork, crate::FastMap<u64, Move>> = HashMap::new();
     // The last round can finish later siblings cheaply after a costly
@@ -292,6 +296,7 @@ pub fn review(
                     };
                     reductions.push((f.i + 1, f.reply.to_usi(), (f.i + 1) as u16 + depth));
                 }
+                Ok(Some(sol)) if sol.lines.is_empty() => overruns.push((f.i, f.reply)),
                 Ok(Some(sol)) => seed.set.lines.extend(
                     sol.lines
                         .into_iter()
@@ -347,5 +352,33 @@ pub fn review(
         unfinished,
         shorter: reductions.len(),
         reductions,
+        overruns,
     })
+}
+
+/// Does an overrun from [`review`] really prolong the line? A block does not
+/// if the profile skips it at this node. `None` means the budget ran out.
+pub fn outlasts(
+    root: &Board,
+    line: &str,
+    (i, reply): (usize, Move),
+    budget: u64,
+    policy: Profile,
+) -> (Option<bool>, u64) {
+    let Ok(seed) = Seed::replay(root, line) else {
+        return (None, 0);
+    };
+    let mut search = Search::new(root, policy, Generator::Staged, budget).with_cache(true);
+    search.path.extend_from_slice(&seed.boards[..=i]);
+    let b = &seed.boards[i];
+    let (real, blocks) = search.defenses(b);
+    if !policy.is_mid() || real.is_empty() || !blocks.contains(&reply) {
+        return (Some(true), 0);
+    }
+    let left = seed.set.plies - i as u16;
+    let result = search.baseline(b, &real, left).and_then(|d| match d {
+        Some(d) => Ok(search.capture(&b.apply(reply), reply, d)?.is_none()),
+        None => Ok(true),
+    });
+    (result.ok(), search.visits)
 }
