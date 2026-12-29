@@ -181,6 +181,18 @@ fn retry_is_opt_in_and_does_not_expand_review_budget() {
     assert!(next.status.success());
     let s = String::from_utf8(next.stdout).unwrap();
     assert!(s.contains("retry_recovered=true"), "{s}");
+    assert!(
+        s.contains("first_stage=Search first_reason=NodeBudget"),
+        "{s}"
+    );
+    assert!(
+        s.contains("retry_stage=Complete retry_reason=Complete"),
+        "{s}"
+    );
+    assert!(
+        s.contains("proposal_stage=Complete proposal_reason=Complete"),
+        "{s}"
+    );
     assert!(s.contains("pvs_nodes=1\n"), "{s}");
     assert!(!run(&["--retry", "0", "1"]).status.success());
 }

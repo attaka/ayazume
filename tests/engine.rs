@@ -93,6 +93,57 @@ fn proposal_only_preserves_unknown_without_proof() {
 }
 
 #[test]
+fn proposal_diagnosis_reports_stage_and_observed_stop_reason() {
+    let run = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .arg(FIVE)
+            .arg("--proposal-only")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let zero = run(&["--nodes", "0"]);
+    assert!(zero.contains("proposal=Unknown"), "{zero}");
+    assert!(
+        zero.contains("proposal_stage=Setup proposal_reason=ZeroNodes"),
+        "{zero}"
+    );
+    let no_time = run(&["--ms", "0"]);
+    assert!(
+        no_time.contains("proposal_stage=Setup proposal_reason=ZeroTime"),
+        "{no_time}"
+    );
+    let nodes = run(&["--nodes", "1", "--ms", "10000"]);
+    assert!(nodes.contains("proposal=Unknown"), "{nodes}");
+    assert!(
+        nodes.contains("proposal_stage=Search proposal_reason=NodeBudget proposal_search=Unknown"),
+        "{nodes}"
+    );
+    assert!(
+        nodes.contains("proposal_proof=Absent proposal_verify=Skipped"),
+        "{nodes}"
+    );
+    let time = run(&["--nodes", "1000000", "--ms", "1"]);
+    assert!(time.contains("proposal=Unknown"), "{time}");
+    assert!(
+        time.contains("proposal_stage=Search proposal_reason=Deadline proposal_search=Unknown"),
+        "{time}"
+    );
+    let done = run(&[]);
+    assert!(
+        done.contains("proposal_stage=Complete proposal_reason=Complete proposal_search=Mate"),
+        "{done}"
+    );
+    assert!(
+        done.contains("proposal_proof=Present proposal_verify=Ok proposal_replay=Replayed"),
+        "{done}"
+    );
+    assert!(!done.contains("visits="), "{done}");
+}
+
+#[test]
 fn proposal_only_rejects_incompatible_options() {
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_ayazume"))

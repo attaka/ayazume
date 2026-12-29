@@ -167,12 +167,14 @@ pub fn derive_diagnosed(
         }
         DfpnResult::Unknown { visits, nodes } => {
             diag.search = "Unknown";
-            diag.reason = if visits > budget {
-                "NodeBudget"
-            } else if Instant::now() >= deadline {
-                "Deadline"
-            } else {
-                "Unknown"
+            // Both limits can be reached by the time the solver returns.
+            // Only name a limit when the observed data singles it out.
+            let node_stop = visits > budget;
+            let time_stop = Instant::now() >= deadline;
+            diag.reason = match (node_stop, time_stop) {
+                (true, false) => "NodeBudget",
+                (false, true) => "Deadline",
+                _ => "Unknown",
             };
             diag.work = visits;
             diag.entries = nodes;
@@ -188,14 +190,20 @@ pub fn derive_diagnosed(
     // Verification and representative extraction are post-processing of a
     // proven mate. Each gets its own deadline and node allowance instead of
     // sharing the search deadline that may have just expired.
-    let mut verify_ctl =
-        Control::new(None, Some(Instant::now() + Duration::from_millis(ms.into())), Some(budget));
+    let mut verify_ctl = Control::new(
+        None,
+        Some(Instant::now() + Duration::from_millis(ms.into())),
+        Some(budget),
+    );
     match verify_proof_dag_covering(root, &strategy, root.turn, &mut verify_ctl) {
         Ok(Some(proof)) => {
             diag.verify = "Ok";
             diag.stage = "Proposal";
-            let mut proposal_ctl =
-                Control::new(None, Some(Instant::now() + Duration::from_millis(ms.into())), Some(budget));
+            let mut proposal_ctl = Control::new(
+                None,
+                Some(Instant::now() + Duration::from_millis(ms.into())),
+                Some(budget),
+            );
             match propose_inner(root, &pv, &mut proposal_ctl, alternatives) {
                 Ok(proposal) => {
                     diag.replay = if proposal.surplus == 0 {
