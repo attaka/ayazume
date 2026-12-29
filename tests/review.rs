@@ -163,6 +163,33 @@ fn rebuild_uses_the_proof_but_preserves_other_defences() {
     assert!(limited.pending.iter().any(|l| l.join(" ") == seq));
     assert!(limited.pending.is_disjoint(&limited.pvs.lines));
     assert_eq!(limited.pvs.lines.len(), 1);
+    // Exercise the transition from hint to confirmed variation. Compare
+    // against full enumeration without DAG hints under the same rules.
+    for policy in [Profile::TailV1, Profile::MidV1] {
+        let exact = enumerate_profile(&b, &new, 200000, policy).unwrap();
+        assert!(exact.complete);
+        for extra in [0, 1, 8, 64, 512, 4096, 200000] {
+            let cap = scan.visits + extra;
+            let run = review(&b, &new, Some(&scan), cap, policy, 3).unwrap();
+            let case = format!("profile={policy:?} budget={cap} extra={extra}");
+            assert!(run.pvs.visits <= cap, "{case}: exceeded budget");
+            assert!(
+                run.pending.is_disjoint(&run.pvs.lines),
+                "{case}: a pending path cannot also be a PV"
+            );
+            assert!(
+                run.pvs.lines.is_subset(&exact.lines),
+                "{case}: proof hints added an unverified path"
+            );
+            if run.pvs.complete {
+                assert!(
+                    run.pending.is_empty(),
+                    "{case}: complete with pending paths"
+                );
+                assert_eq!(run.pvs.lines, exact.lines, "{case}: missing variations");
+            }
+        }
+    }
     let r = review(&b, &new, Some(&scan), 200000, Profile::TailV1, 3).unwrap();
     assert!(r.pvs.complete);
     assert!(r.pvs.lines.iter().any(|l| l.join(" ") == seq));

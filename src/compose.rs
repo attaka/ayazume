@@ -372,3 +372,64 @@ pub fn refine_surplus(root: &Board, proposal: &mut Proposal, ms: u32, alternativ
     *proposal = new;
     true
 }
+
+/// Try a tighter root bound using all defender replies. Never replace a
+/// strategy with a single path or with an unchecked partial search result.
+pub fn shorten_proof(root: &Board, mate: &mut Mate, ms: u32, nodes: u64, check: u64) -> bool {
+    use rust_tsume::shortest::{
+        minimize_strict_mate_controlled, MinimizationPolicy, ShortestOutcome,
+    };
+    if ms == 0 || nodes == 0 || mate.upper <= 1 {
+        return false;
+    }
+    let mut ctl = Control::new(
+        None,
+        Some(Instant::now() + Duration::from_millis(ms.into())),
+        Some(nodes),
+    );
+    let proof = match minimize_strict_mate_controlled(
+        root,
+        root.turn,
+        mate.upper,
+        Some(&mate.strategy),
+        MinimizationPolicy::ProofDagGuided,
+        &mut ctl,
+    ) {
+        ShortestOutcome::ExactMinimal { proof_dag, .. } => proof_dag,
+        ShortestOutcome::Incomplete {
+            best_proof: Some(dag),
+            best_plies,
+            ..
+        } if best_plies < mate.upper => dag,
+        _ => return false,
+    };
+    // The minimizer can return its last completed proof on timeout. Give
+    // verification a separate bounded allowance, as in the initial search.
+    let mut verify = Control::new(
+        None,
+        Some(Instant::now() + Duration::from_millis(ms.into())),
+        Some(nodes),
+    );
+    let Ok(Some(v)) = verify_proof_dag_covering(root, &proof, root.turn, &mut verify) else {
+        return false;
+    };
+    if v.upper_bound >= mate.upper {
+        return false;
+    }
+    let Some(p) = propose(root, &v.pv, &mut verify, check) else {
+        return false;
+    };
+    if mate
+        .proposal
+        .as_ref()
+        .is_some_and(|old| old.line.len() < p.line.len())
+    {
+        return false;
+    }
+    *mate = Mate {
+        upper: v.upper_bound,
+        strategy: proof,
+        proposal: Some(p),
+    };
+    true
+}

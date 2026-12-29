@@ -103,11 +103,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut auto_nodes = false;
     let mut load_proof = None;
     let mut proof_first = false;
+    let mut shorten_ms = None;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -126,6 +127,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--from-proof" => load_proof = Some(args.next().ok_or(usage)?),
+            "--shorten-ms" => shorten_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--proof-first" => proof_first = true,
             "--auto-nodes" => auto_nodes = true,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
@@ -171,6 +173,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || eager)
     {
         return Err("--from-proof requires --pvs or --proposal-only without search options".into());
+    }
+    if shorten_ms.is_some() && (!(proposal_only || pvs) || shorten_ms == Some(0)) {
+        return Err(
+            "--shorten-ms requires --proposal-only or --pvs and positive milliseconds".into(),
+        );
     }
     if proof_first && !pvs && !proposal_only {
         return Err("--proof-first requires --proposal-only or --pvs".into());
@@ -518,6 +525,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             write_diag(&mut out, "retry", &retry_d)?;
         }
+    }
+    if let (Some(ms), Some(mate)) = (shorten_ms, full.as_mut()) {
+        let old = mate.upper;
+        let changed = compose::shorten_proof(&b, mate, ms, budget, check);
+        writeln!(
+            out,
+            "shortened={changed} previous_upper={old} strict_upper={}",
+            mate.upper
+        )?;
     }
     if let Some(cap) = spectrum {
         if let Some(mate) = &full {

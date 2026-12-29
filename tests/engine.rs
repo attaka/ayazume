@@ -372,3 +372,42 @@ fn proof_first_respects_limits() {
         assert!(log.contains(expected), "{log}");
     }
 }
+
+#[test]
+fn shorter_proof_changes_both_display_and_enumeration() {
+    let root = "8k/9/7R1/9/9/9/9/9/9 b G 1";
+    let path = std::env::temp_dir().join(format!("aya-{}-short", std::process::id()));
+    std::fs::write(
+        &path,
+        format!("AYAZUME-1 {root}\nA G*2a\nD 1\nA 2a2b\nD 0\n"),
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([root, "--explicit", "--pvs", "--from-proof"])
+            .arg(&path)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let original = run(&[]);
+    assert!(
+        original.contains("plies=3 surplus=0 pv=G*2a 1a1b 2a2b"),
+        "{original}"
+    );
+    let revised = run(&["--shorten-ms", "3000"]);
+    assert!(
+        revised.contains("shortened=true previous_upper=3 strict_upper=1"),
+        "{revised}"
+    );
+    assert!(revised.contains("plies=1 surplus=0 pv=G*2b"), "{revised}");
+    assert!(
+        revised.contains("pvs=Complete target_plies=1 count=1 "),
+        "{revised}"
+    );
+    assert!(revised.contains("pvs-line G*2b\n"));
+    assert!(revised.contains("strict_dfpn=Upper(1)"));
+    std::fs::remove_file(path).unwrap();
+}

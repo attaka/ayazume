@@ -253,3 +253,25 @@ python3 bench/staged.py refs.json results --ms 12000 60000 300000 --diversify
 - 候補を取得済みの作品と不詰確定の作品を次の段階から除く。各回は初形から探索する。既定は2並列、置換表は各64 MiB。`--diversify` を付けると2段階目は128 MiBで合駒を遅延せず、3段階目は256 MiBで遅延する。`--retry-limit N` は各再試行をID順に先頭N作に絞る。`--only z005 z009` で対象を限定できる。
 - バイナリ、局面、予算、探索設定、並列数ごとに結果を保存。中断後は同じコマンドで再開できる。作意を変更するとキャッシュから再照合する。出力先には局面・候補手順が含まれる。実行ごとに集計ファイルを更新するため、独立した測定には別ディレクトリを使う。
 - attempts.csv に各試行の結果、summary.json に段階別の新規取得数、累計、駒余り数、代表と作意の完全一致数、停止理由を出す。累計は駒余りを含む。PVs の列挙・作意包含・最短性は別途検証する。
+
+### 証明木を使って攻方の手順を短縮する
+
+`--shorten-ms N` は初形から全応手を対象に、現在の詰み上界より短い詰みを探索する。保存した証明にも、新規の `--proof-first` にも使える。短縮探索と、結果の再検証・候補再生にはそれぞれ N ミリ秒と `--nodes` を上限として与える。PVs 列挙の予算は別枠。
+
+~~~sh
+target/release/ayazume "$sfen" --from-proof example.aya --shorten-ms 20000 --nodes 4000000 --mid --pvs --level 3
+~~~
+
+`shortened=true` は全応手を覆うより短い証明を再検証できたことを示す。探索が中断しても、既に完成した短い証明があれば検査する。検査未完や表示手順が長くなる場合は元の証明を残す。`shortened=false` から最短性は判断できない。無駄合を含む厳密な上界と表示手数は異なることがある。
+
+### PVs の変更を検査する
+
+~~~sh
+cargo test --release --locked --offline --test review --test engine -- --nocapture
+~~~
+
+- `rebuild_uses_the_proof_but_preserves_other_defences` は同じ証明木で TailV1・MidV1 と残予算7通りを試す。保留と確定の重複、証明木のヒントを使わない全列挙との差、予算超過を調べる。
+- `shorter_proof_changes_both_display_and_enumeration` は3手の証明がある局面の1手詰を探し、表示・列挙の手数・手順・詰み上界を同時に照合する。
+- `shorter_tail_requires_a_completed_search_and_keeps_equal_defences` は17手と15手の競合を扱う。時間やノードが不足したときに短い経路だけを使って代表を入れ替えると失敗する。
+
+自動修正に使う場合は、失敗時の局面・予算・実際の出力・期待する判断を修正担当に返す。テストと判定基準を固定したまま同じ検査を再実行し、修正後も全テストを通す。
