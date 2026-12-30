@@ -1,0 +1,10 @@
+--- a/src/pvs/promotion.rs
++++ b/src/pvs/promotion.rs
+@@ -34,7 +34,6 @@
+             mv.promote = !mv.promote;
+         } else if j % 2 == 0 && mv.from == Some(square) {
+             mv.promote = false;
+-            square = mv.to;
+         }
+         if j % 2 == 0 && !checking_moves(&board).contains(&mv) {
+             return None;

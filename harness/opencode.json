@@ -1,0 +1,42 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "autoupdate": false,
+  "share": "disabled",
+  "provider": {
+    "routerplus": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "RouterPlus",
+      "options": { "baseURL": "https://api.routerplus.com/v1", "apiKey": "{env:TM_API_KEY}" },
+      "models": {
+        "deepseek/deepseek-v4.1-flash-1214": {
+          "name": "DeepSeek V4.1 Flash 1214",
+          "limit": { "context": 1048576, "output": 393216 }
+        }
+      }
+    }
+  },
+  "model": "routerplus/deepseek/deepseek-v4.1-flash-1214",
+  "small_model": "routerplus/deepseek/deepseek-v4.1-flash-1214",
+  "permission": {
+    "edit": "allow",
+    "webfetch": "deny",
+    "external_directory": "deny",
+    "bash": {
+      "*": "deny",
+      "./gate.sh*": "allow",
+      "cargo *": "allow",
+      "target/release/ayazume *": "allow",
+      "git diff*": "allow",
+      "git status*": "allow",
+      "grep *": "allow",
+      "rg *": "allow",
+      "ls*": "allow",
+      "cat *": "allow",
+      "head *": "allow",
+      "tail *": "allow",
+      "wc *": "allow",
+      "sed -n *": "allow",
+      "rm tests/*": "allow"
+    }
+  }
+}

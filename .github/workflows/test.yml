@@ -12,3 +12,4 @@ jobs:
       - run: cargo test --offline --locked --release
       - run: bench/vendor_test.sh
       - run: python3 -m unittest discover -s bench
+      - run: python3 -m unittest discover -s harness
