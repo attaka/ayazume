@@ -1,0 +1,5 @@
+{
+  "kind": "mutant",
+  "allow": ["tests/pawn_trap.rs"],
+  "tests": ["pawn_trap"]
+}

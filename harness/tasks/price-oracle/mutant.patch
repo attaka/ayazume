@@ -1,0 +1,21 @@
+--- a/src/price.rs
++++ b/src/price.rs
+@@ -101,17 +101,17 @@
+                 self.path.push(q.clone());
+                 let works = self.priced(&q.apply(c), b - 1, optimistic, probe);
+                 self.path.pop();
+                 if works? && self.preserves(p, a, c, probe)?.unwrap_or(optimistic) {
+                     covered = true;
+                     break;
+                 }
+             }
+-            if !covered {
++            if covered {
+                 return Ok(false);
+             }
+         }
+         Ok(true)
+     }
+ }
+ 
+ pub fn bounds(root: &Board, cap: u16, nodes: u64) -> Bounds {

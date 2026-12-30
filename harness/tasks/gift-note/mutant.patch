@@ -1,0 +1,21 @@
+--- a/src/why.rs
++++ b/src/why.rs
+@@ -208,17 +208,17 @@
+     let after = b.apply(selected);
+     for take in checking_moves(&after)
+         .into_iter()
+         .filter(|m| m.to == selected.to && m.from.is_some())
+     {
+         let check = after.apply(take);
+         let answers = legal_moves(&check);
+         if answers.is_empty()
+-            || answers
++            && answers
+                 .iter()
+                 .any(|&m| !mating_drops(&check.apply(m), kind).is_empty())
+         {
+             continue;
+         }
+         let mut examples = vec![];
+         for &other in replies
+             .iter()

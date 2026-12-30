@@ -1,0 +1,21 @@
+--- a/src/why.rs
++++ b/src/why.rs
+@@ -83,17 +83,17 @@
+                     || in_check(&indirect.apply(p), indirect.turn)
+                     || !is_uchifuzume(&indirect, p)
+                 {
+                     continue;
+                 }
+                 let escape = legal_moves(&direct.apply(p));
+                 if escape.len() != 1
+                     || escape[0].from != b.king_sq(b.turn)
+-                    || !piece_attacks_square(&indirect, block.to, piece, escape[0].to)
++                    && !piece_attacks_square(&indirect, block.to, piece, escape[0].to)
+                 {
+                     continue;
+                 }
+                 return Some(format!("すぐ{}なら{}に{}と逃げられるため、歩を打てます。{}に{}と取らせてから{}なら、{}の{}が{}にも利きます。今度は{}に合法応手がなく、打歩詰で禁手です。",
+                     notation(b,d),notation(&direct,p),notation(&direct.apply(p),escape[0]),notation(b,block),notation(&after,take),notation(&drawn,d),square(block.to),name(piece.kind),square(escape[0].to),notation(&indirect,p)));
+             }
+         }
+     }

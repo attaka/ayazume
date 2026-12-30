@@ -1,0 +1,4 @@
+{
+  "kind": "plain",
+  "allow": ["src/variations.rs"]
+}
