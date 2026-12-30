@@ -1,3 +1,4 @@
+import json
 import math
 import tempfile
 import unittest
@@ -54,8 +55,26 @@ class Parsing(unittest.TestCase):
         for path in (h.HERE / "tasks").iterdir():
             task = h.load_task(path.name)
             self.assertTrue((path / "task.md").exists())
+            self.assertIn(task["effort"], h.EFFORTS)
             if task["kind"] == "mutant":
                 self.assertTrue((path / "mutant.patch").exists() and task["tests"])
+
+    def test_effort_defaults_to_high_and_is_checked(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(h, "HERE", Path(d)):
+            path = Path(d, "tasks", "t")
+            path.mkdir(parents=True)
+            for extra, want in ({}, "high"), ({"effort": "max"}, "max"):
+                (path / "task.json").write_text(json.dumps({"kind": "plain", "allow": ["src/"], **extra}))
+                self.assertEqual(h.load_task("t")["effort"], want)
+            (path / "task.json").write_text('{"kind": "plain", "allow": ["src/"], "effort": "ultra"}')
+            with self.assertRaises(SystemExit):
+                h.load_task("t")
+
+    def test_opencode_knows_every_effort(self):
+        config = json.loads((h.HERE / "opencode.json").read_text())
+        provider, model = h.MODEL.split("/", 1)
+        variants = config["provider"][provider]["models"][model]["variants"]
+        self.assertEqual({k: v["reasoningEffort"] for k, v in variants.items()}, {e: e for e in h.EFFORTS})
 
     def test_environment_has_no_tokens(self):
         with unittest.mock.patch.dict("os.environ", GH_TOKEN="x", TM_API_KEY="x"):
