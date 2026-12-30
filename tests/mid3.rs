@@ -331,7 +331,9 @@ fn report_matches_the_rule() {
     }
 }
 
-const REPORTS: [(&str, &str, u16); 14] = [
+const REPORTS: [(&str, &str, u16); 16] = [
+    ("5B2+P/5gSk+r/9/9/8+R/9/9/9/9 b Lgp 1", "L*2f", 5),
+    ("6R2/9/3R5/p8/2k6/+P8/4G4/9/9 b Pgp 1", "3a7a", 5),
     ("7k1/5+L3/7gS/9/7n1/3+B3N1/2l2p3/4p4/9 b Ppb 1", "6f7f", 7),
     ("7k1/5+L3/7gS/9/4+B4/3l3N1/5p3/9/9 b Pn 1", "5e6e", 7),
     (
