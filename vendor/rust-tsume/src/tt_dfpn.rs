@@ -300,6 +300,19 @@ enum LookupHit {
 const CLUSTER_WAYS: usize = 8;
 type Cluster = [TtEntry; CLUSTER_WAYS];
 
+const TAG_VALID: u16 = 1 << 15;
+const TAG_IS_OR: u16 = 1 << 14;
+
+/// Small per-way fingerprint stored in a side array so a lookup scans 16
+/// bytes of tags before touching any 40-byte entry. A tag match is still
+/// verified against the full key in the entry, so collisions only cost an
+/// extra entry load.
+#[inline(always)]
+fn cluster_tag(key_lo: u64, key_hi: u64, is_or: bool) -> u16 {
+    let fp = ((key_lo >> 32) ^ (key_hi >> 32) ^ (key_hi >> 16)) as u16 & 0x3FFF;
+    TAG_VALID | if is_or { TAG_IS_OR } else { 0 } | fp
+}
+
 /// Fixed-memory transposition table of the unbounded TT engine.
 ///
 /// This type is deliberately **private to this module**: `TtSolver` is its
@@ -311,6 +324,7 @@ type Cluster = [TtEntry; CLUSTER_WAYS];
 /// not by convention.
 struct TtTable {
     clusters: Vec<Cluster>,
+    tags: Vec<[u16; CLUSTER_WAYS]>,
     mask: usize,
     generation: u8,
     stored_entries: usize,
@@ -344,6 +358,7 @@ impl TtTable {
         let cap = num_clusters * CLUSTER_WAYS;
         Self {
             clusters: vec![[TtEntry::default(); CLUSTER_WAYS]; num_clusters],
+            tags: vec![[0u16; CLUSTER_WAYS]; num_clusters],
             mask: num_clusters - 1,
             generation: 0,
             stored_entries: 0,
@@ -371,10 +386,11 @@ impl TtTable {
         let mut freed = 0usize;
         let mut level = 1u32;
         while freed < target_free && level <= 64 {
-            for c in &mut self.clusters {
-                for e in c.iter_mut() {
+            for (ci, c) in self.clusters.iter_mut().enumerate() {
+                for (wi, e) in c.iter_mut().enumerate() {
                     if e.valid() && e.pn != 0 && e.dn != 0 && e.amount_val() <= level {
                         *e = TtEntry::default();
+                        self.tags[ci][wi] = 0;
                         self.stored_entries = self.stored_entries.saturating_sub(1);
                         freed += 1;
                     }
@@ -406,6 +422,9 @@ impl TtTable {
             for e in c.iter_mut() {
                 *e = TtEntry::default();
             }
+        }
+        for t in &mut self.tags {
+            *t = [0u16; CLUSTER_WAYS];
         }
         self.stored_entries = 0;
         self.gc_next_trigger = (cap * 3) / 4;
@@ -504,9 +523,24 @@ impl TtTable {
         is_or: bool,
         use_dominance: bool,
     ) -> LookupHit {
-        let cluster = &self.clusters[self.cluster_idx(key_lo)];
+        let idx = self.cluster_idx(key_lo);
+        let want = cluster_tag(key_lo, key_hi, is_or);
+        let tags = &self.tags[idx];
+        let mut cand: u8 = 0;
+        for (i, &tag) in tags.iter().enumerate() {
+            if tag == want {
+                cand |= 1u8 << i;
+            }
+        }
+        if cand == 0 {
+            return LookupHit::Miss;
+        }
+        let cluster = &self.clusters[idx];
         let mut exact_slot: Option<TtEntry> = None;
-        for &e in cluster {
+        while cand != 0 {
+            let i = cand.trailing_zeros() as usize;
+            cand &= cand - 1;
+            let e = cluster[i];
             if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
                 continue;
             }
@@ -731,6 +765,7 @@ impl TtTable {
             amount: TtEntry::pack_amount_dist(amount, min_dist),
             meta: TtEntry::pack_meta(is_or, gen, best_mv, hd),
         };
+        self.tags[idx][target] = cluster_tag(key_lo, key_hi, is_or);
     }
 }
 
