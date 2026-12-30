@@ -324,21 +324,22 @@ fn attackers_stack(board: &Board, target: Square, by: Color) -> ([Square; 24], u
     (out, len)
 }
 
-/// Number of `by` pieces attacking `target` (same geometric semantics as
-/// `attackers_stack`, without collecting or sorting the squares).
+/// Number of Black and White pieces attacking `target` (same geometric
+/// semantics as `attackers_stack`). Computes both colours in one pass.
 #[inline]
-pub(crate) fn count_attackers_on(board: &Board, target: Square, by: Color) -> u32 {
+pub(crate) fn count_attackers_both(board: &Board, target: Square) -> [u32; 2] {
     let t = bb_tables();
     let occ_all = board.occ(Color::Black) | board.occ(Color::White);
-    let occ_by = board.occ(by);
-    let mut count = 0u32;
-    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & occ_by;
-    while cand != 0 {
-        let sq = cand.trailing_zeros() as Square;
-        cand &= cand - 1;
-        let p = board.squares[sq as usize].unwrap();
-        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
-            count += 1;
+    let mut counts = [0u32; 2];
+    for by in [Color::Black, Color::White] {
+        let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & board.occ(by);
+        while cand != 0 {
+            let sq = cand.trailing_zeros() as Square;
+            cand &= cand - 1;
+            let p = board.squares[sq as usize].unwrap();
+            if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+                counts[by as usize] += 1;
+            }
         }
     }
     for dir in 0..8 {
@@ -354,22 +355,19 @@ pub(crate) fn count_attackers_on(board: &Board, target: Square, by: Color) -> u3
         let Some(p) = board.squares[sq as usize] else {
             continue;
         };
-        if p.color != by {
-            continue;
-        }
         let hit = if dir < 4 {
             matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
         } else {
             matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
                 || (p.kind == PieceKind::Lance
                     && DIR_DF[dir] == 0
-                    && -DIR_DR[dir] == by.forward())
+                    && -DIR_DR[dir] == p.color.forward())
         };
         if hit {
-            count += 1;
+            counts[p.color as usize] += 1;
         }
     }
-    count
+    counts
 }
 
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
@@ -1624,9 +1622,10 @@ fn discovered_check_blockers(
     mover: Color,
     t: &BbTables,
     occ: Bb,
-) -> ([bool; 81], [Square; 81]) {
-    let mut blockers = [false; 81];
-    let mut slider_sq = [0 as Square; 81];
+) -> (Bb, [(Square, Square); 8], usize) {
+    let mut blockers: Bb = 0;
+    let mut slider_sq = [(0 as Square, 0 as Square); 8];
+    let mut len = 0usize;
     for dir in 0..8 {
         // First occupied square on the ray from the king.
         let blocked = t.ray[ksq as usize][dir] & occ;
@@ -1669,11 +1668,12 @@ fn discovered_check_blockers(
                 || (sp.kind == PieceKind::Lance && df == 0 && -dr == mover.forward())
         };
         if matches_ray {
-            blockers[bsq as usize] = true;
-            slider_sq[bsq as usize] = ssq;
+            blockers |= bb_bit(bsq);
+            slider_sq[len] = (bsq, ssq);
+            len += 1;
         }
     }
-    (blockers, slider_sq)
+    (blockers, slider_sq, len)
 }
 
 /// For each `mover` piece, the squares it may move to without
@@ -1682,8 +1682,15 @@ fn discovered_check_blockers(
 /// then only move along that ray (up to and including capturing
 /// the slider). Unpinned pieces get 0 (no restriction). Indexed by
 /// square; meaningful only where a `mover` piece stands.
-fn pinned_lines(board: &Board, own_ksq: Square, mover: Color, t: &BbTables, occ: Bb) -> [Bb; 81] {
-    let mut pin = [0 as Bb; 81];
+fn pinned_lines(
+    board: &Board,
+    own_ksq: Square,
+    mover: Color,
+    t: &BbTables,
+    occ: Bb,
+) -> ([(Square, Bb); 8], usize) {
+    let mut pin = [(0 as Square, 0 as Bb); 8];
+    let mut len = 0usize;
     let opp = mover.opp();
     for dir in 0..8 {
         let blocked = t.ray[own_ksq as usize][dir] & occ;
@@ -1727,10 +1734,14 @@ fn pinned_lines(board: &Board, own_ksq: Square, mover: Color, t: &BbTables, occ:
         if matches_ray {
             // Ray squares from the king up to and including the
             // pinning slider.
-            pin[x1 as usize] = t.ray[own_ksq as usize][dir] ^ t.ray[x2 as usize][dir];
+            pin[len] = (
+                x1,
+                t.ray[own_ksq as usize][dir] ^ t.ray[x2 as usize][dir],
+            );
+            len += 1;
         }
     }
-    pin
+    (pin, len)
 }
 
 /// Checking moves for the attacker (side to move), with uchifuzume
@@ -1765,28 +1776,9 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
         return;
     };
     let t = bb_tables();
-    // Bitboard-driven piece scan: visits mover's pieces in strictly ascending square order.
     let occ_all: Bb = board.occ(Color::Black) | board.occ(Color::White);
-    let mut mover_pieces: [(Square, Piece); 40] = [(
-        0,
-        Piece {
-            kind: PieceKind::Pawn,
-            color: Color::Black,
-        },
-    ); 40];
-    let mut n_mover = 0usize;
-    let mut mine = board.occ(mover);
-    while mine != 0 {
-        let sq = mine.trailing_zeros() as Square;
-        mine &= mine - 1;
-        if let Some(piece) = board.squares[sq as usize] {
-            if n_mover < 40 {
-                mover_pieces[n_mover] = (sq, piece);
-                n_mover += 1;
-            }
-        }
-    }
-    let (blockers, blocker_slider) = discovered_check_blockers(board, ksq, mover, t, occ_all);
+    let (blockers, blocker_slider, blocker_len) =
+        discovered_check_blockers(board, ksq, mover, t, occ_all);
     // On a (game-illegal) root where the opponent is *already* in
     // check, the reference filter also returns moves that merely
     // preserve the existing check; the candidate filter below only
@@ -1803,13 +1795,13 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
     // resolve that check, which the proofs do not cover, so the
     // skips are disabled then.
     let mover_in_check = !root_in_check && in_check(board, mover);
-    let pin_lines: [Bb; 81] = if !root_in_check && !mover_in_check {
+    let (pins, pin_len) = if !root_in_check && !mover_in_check {
         match board.king_sq(mover) {
             Some(own_ksq) => pinned_lines(board, own_ksq, mover, t, occ_all),
-            None => [0; 81],
+            None => ([(0 as Square, 0 as Bb); 8], 0),
         }
     } else {
-        [0; 81]
+        ([(0 as Square, 0 as Bb); 8], 0)
     };
     // Process one candidate destination of the piece on `sq`
     // (`is_blocker`, `b_between`, `b_slider`, `pin_bb` are the
@@ -1858,15 +1850,27 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
             }
         }};
     }
-    for &(sq, piece) in &mover_pieces[..n_mover] {
-        let is_blocker = blockers[sq as usize];
+    let mut mine = board.occ(mover);
+    while mine != 0 {
+        let sq = mine.trailing_zeros() as Square;
+        mine &= mine - 1;
+        let Some(piece) = board.squares[sq as usize] else {
+            continue;
+        };
+        let is_blocker = blockers & bb_bit(sq) != 0;
         let (b_between, b_slider) = if is_blocker {
-            let s = blocker_slider[sq as usize];
+            let s = blocker_slider[..blocker_len]
+                .iter()
+                .find(|x| x.0 == sq)
+                .map_or(0, |x| x.1);
             (t.between[s as usize][ksq as usize], s)
         } else {
             (0, 0)
         };
-        let pin_bb = pin_lines[sq as usize];
+        let pin_bb = pins[..pin_len]
+            .iter()
+            .find(|x| x.0 == sq)
+            .map_or(0, |x| x.1);
         let (cand_keep, cand_prom) = if root_in_check {
             (!0, !0)
         } else {
@@ -1884,6 +1888,10 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
         // Enumerate destinations in exactly the order
         // `for_each_piece_dest` produces (step table first, then
         // slide rays near to far), testing candidate membership.
+        // When the move can neither give direct check nor uncover a
+        // discovered check, `visit_to!` would reject every variant, so
+        // skip the call (and its variant construction) up front.
+        let cand_any = cand_keep | cand_prom;
         let (f0, r0) = (file_of(sq), rank_of(sq));
         for &(df, dr) in step_offsets(piece.kind, piece.color) {
             let Some(to) = make_sq(f0 + df, r0 + dr) else {
@@ -1893,7 +1901,11 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
                 Some(p) if p.color == mover || p.kind == PieceKind::King => continue,
                 _ => {}
             }
-            visit_to!(sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider, pin_bb);
+            if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
+                visit_to!(
+                    sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider, pin_bb
+                );
+            }
         }
         for &(df, dr) in slide_dirs(piece.kind, piece.color) {
             let (mut f, mut r) = (f0, r0);
@@ -1903,13 +1915,18 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
                 let Some(to) = make_sq(f, r) else { break };
                 match board.squares[to as usize] {
                     None => {
-                        visit_to!(
-                            sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider,
-                            pin_bb
-                        );
+                        if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
+                            visit_to!(
+                                sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
+                                b_slider, pin_bb
+                            );
+                        }
                     }
                     Some(p) => {
-                        if p.color != mover && p.kind != PieceKind::King {
+                        if p.color != mover
+                            && p.kind != PieceKind::King
+                            && (root_in_check || is_blocker || cand_any & bb_bit(to) != 0)
+                        {
                             visit_to!(
                                 sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
                                 b_slider, pin_bb
@@ -2270,5 +2287,241 @@ impl KingEscapeInfo {
             Color::White => &mut board.hand_white[hk as usize],
         };
         *hand_mut -= 1;
+    }
+}
+
+#[cfg(test)]
+mod order_hash_test {
+    use super::*;
+
+    const WORKS: [&str; 8] = [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+        "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+        "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+        "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn move_code(mv: Move) -> u64 {
+        let from = mv.from.map_or(255u64, |s| s as u64);
+        let drop = mv.drop_kind.map_or(255u64, |k| k as u64);
+        from | ((mv.to as u64) << 8) | ((mv.promote as u64) << 16) | (drop << 24)
+    }
+
+    fn order_hash(count: usize) -> (u64, u64) {
+        let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+        let mut idx = 0usize;
+        let mut board = Board::from_sfen(WORKS[0]).unwrap();
+        let mut ply = 0usize;
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        for _ in 0..count {
+            let checks = checking_moves(&board);
+            mix(&mut h1, checks.len() as u64);
+            mix(&mut h2, (checks.len() as u64) ^ 0x9e37_79b9_7f4a_7c15);
+            for &mv in &checks {
+                let c = move_code(mv);
+                mix(&mut h1, c);
+                mix(&mut h2, c.rotate_left(29));
+            }
+            let legal = legal_moves(&board);
+            ply += 1;
+            if legal.is_empty() || ply >= 80 {
+                idx = (idx + 1) % WORKS.len();
+                board = Board::from_sfen(WORKS[idx]).unwrap();
+                ply = 0;
+            } else {
+                let mv = legal[rng.below(legal.len())];
+                board = board.apply(mv);
+            }
+        }
+        (h1, h2)
+    }
+
+    #[test]
+    fn checking_moves_order_matches_origin_main_on_400k_positions() {
+        let (h1, h2) = order_hash(400_000);
+        // Computed from origin/main (50b2d6b) over the same deterministic
+        // 400,000-position walk and checking_moves outputs.
+        assert_eq!(
+            (h1, h2),
+            (0xade7_a1ff_4be1_a1c9u64, 0x5755_2773_7b3e_227cu64)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORKS: [&str; 8] = [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+        "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+        "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+        "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn walk_positions(seed: u64, max_plies: usize, count: usize, mut visit: impl FnMut(&Board)) {
+        let mut rng = Rng::new(seed);
+        let mut idx = 0usize;
+        let mut board = Board::from_sfen(WORKS[0]).unwrap();
+        let mut ply = 0usize;
+        for _ in 0..count {
+            visit(&board);
+            let legal = legal_moves(&board);
+            ply += 1;
+            if legal.is_empty() || ply >= max_plies {
+                idx = (idx + 1) % WORKS.len();
+                board = Board::from_sfen(WORKS[idx]).unwrap();
+                ply = 0;
+            } else {
+                let mv = legal[rng.below(legal.len())];
+                board = board.apply(mv);
+            }
+        }
+    }
+
+    fn move_code(mv: Move) -> u64 {
+        let from = mv.from.map_or(255u64, |s| s as u64);
+        let drop = mv.drop_kind.map_or(255u64, |k| k as u64);
+        from | ((mv.to as u64) << 8) | ((mv.promote as u64) << 16) | (drop << 24)
+    }
+
+    fn brute_counts(board: &Board, target: Square) -> [u32; 2] {
+        let mut counts = [0u32; 2];
+        for sq in 0..81u8 {
+            if let Some(p) = board.squares[sq as usize] {
+                if piece_attacks_square(board, sq, p, target) {
+                    counts[p.color as usize] += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn count_attackers_both_matches_piece_attacks_square() {
+        let mut positions = 0usize;
+        walk_positions(0x1234_5678, 80, 400, |board| {
+            positions += 1;
+            for target in 0..81u8 {
+                let got = count_attackers_both(board, target);
+                let want = brute_counts(board, target);
+                assert_eq!(got, want, "target={target} board={board:?}");
+            }
+        });
+        assert_eq!(positions, 400);
+    }
+
+    #[derive(Default)]
+    struct Flags {
+        promotion: bool,
+        discovered: bool,
+        pin: bool,
+        self_check: bool,
+    }
+
+    fn check_position(board: &Board, flags: &mut Flags) {
+        let checks = checking_moves(board);
+        let mut sorted = checks.clone();
+        sorted.sort_by_key(|m| move_code(*m));
+        let mut dedup = sorted.clone();
+        dedup.dedup();
+        assert_eq!(sorted.len(), dedup.len(), "duplicate checking moves");
+
+        let mut legal_checks = Vec::new();
+        for mv in legal_moves(board) {
+            let next = board.apply(mv);
+            if in_check(&next, next.turn) {
+                legal_checks.push(mv);
+            }
+        }
+        legal_checks.sort_by_key(|m| move_code(*m));
+        legal_checks.dedup();
+        assert_eq!(sorted, legal_checks, "checking_moves mismatch on {board:?}");
+
+        let t = bb_tables();
+        let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+        flags.self_check |= in_check(board, board.turn);
+        flags.promotion |= checks.iter().any(|m| m.promote);
+        if let Some(ksq) = board.king_sq(board.turn.opp()) {
+            let (_, _, blen) = discovered_check_blockers(board, ksq, board.turn, t, occ_all);
+            flags.discovered |= blen > 0;
+        }
+        if !in_check(board, board.turn) {
+            if let Some(own_ksq) = board.king_sq(board.turn) {
+                let (_, pin_len) = pinned_lines(board, own_ksq, board.turn, t, occ_all);
+                flags.pin |= pin_len > 0;
+            }
+        }
+    }
+
+    #[test]
+    fn checking_moves_match_legal_filter_and_cover_key_cases() {
+        let crafted = [
+            "4k4/4S4/4R4/9/9/9/9/9/K8 b - 1",
+            "3k5/4P4/9/9/9/9/9/9/K8 b - 1",
+            "r8/S8/K8/9/9/9/9/9/4k4 b - 1",
+            "4r4/9/4K4/9/9/9/9/9/k8 b - 1",
+        ];
+        let mut flags = Flags::default();
+        for sfen in crafted {
+            let board = Board::from_sfen(sfen).unwrap();
+            check_position(&board, &mut flags);
+        }
+        walk_positions(0xabcd_ef01, 100, 3000, |board| {
+            check_position(board, &mut flags);
+        });
+        assert!(flags.promotion, "promotion check not covered");
+        assert!(flags.discovered, "discovered check not covered");
+        assert!(flags.pin, "pin position not covered");
+        assert!(flags.self_check, "own-king-in-check position not covered");
     }
 }

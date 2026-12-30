@@ -10,4 +10,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --offline --locked --all-targets -- -D warnings
       - run: cargo test --offline --locked --release
+      - run: bench/vendor_test.sh
       - run: python3 -m unittest discover -s bench

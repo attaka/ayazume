@@ -58,7 +58,9 @@
 
 use crate::board::{file_of, make_sq, rank_of, Board, Move, Z_SQ, Z_TURN};
 use crate::control::{Control, StopReason};
-use crate::movegen::{checking_moves, evasion_moves, is_mated, piece_attacks_square};
+use crate::movegen::{
+    checking_moves, count_attackers_both, evasion_moves, is_mated, piece_attacks_square,
+};
 use crate::piece::{Color, Piece, PieceKind};
 use crate::proof::{
     build_proof_dag_for_with_control, check_proof_dag_for_controlled, copy_subdag_into,
@@ -510,10 +512,6 @@ pub(crate) fn gen_moves(board: &Board, attacker: bool) -> Vec<Move> {
     }
 }
 
-pub(crate) fn count_attackers_on(board: &Board, target: u8, by: Color) -> u32 {
-    crate::movegen::count_attackers_on(board, target, by)
-}
-
 fn total_hand_pieces(board: &Board) -> u32 {
     board.hand_black.iter().copied().map(u32::from).sum::<u32>()
         + board.hand_white.iter().copied().map(u32::from).sum::<u32>()
@@ -532,8 +530,9 @@ pub(crate) fn static_eval_and(
     let mut pn = UNIT;
     let mut dn = UNIT;
     let to = mv.to;
-    let atk_sup = count_attackers_on(parent, to, atk_color) + u32::from(mv.from.is_none());
-    let def_sup = count_attackers_on(parent, to, def_color);
+    let counts = count_attackers_both(parent, to);
+    let atk_sup = counts[atk_color as usize] + u32::from(mv.from.is_none());
+    let def_sup = counts[def_color as usize];
     if def_sup >= 2 {
         pn += UNIT;
     }
@@ -636,8 +635,9 @@ pub(crate) fn static_eval_or(
             (2, 2)
         };
     }
-    let atk_sup = count_attackers_on(parent, mv.to, atk_color);
-    let def_sup = count_attackers_on(parent, mv.to, def_color) + u32::from(mv.from.is_none());
+    let counts = count_attackers_both(parent, mv.to);
+    let atk_sup = counts[atk_color as usize];
+    let def_sup = counts[def_color as usize] + u32::from(mv.from.is_none());
     if atk_sup < def_sup {
         (4, 2)
     } else {
