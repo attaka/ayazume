@@ -1,0 +1,5 @@
+{
+  "kind": "mutant",
+  "allow": ["tests/gift_note.rs"],
+  "tests": ["gift_note"]
+}
