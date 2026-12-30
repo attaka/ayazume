@@ -7,11 +7,19 @@ pub struct Reply {
     pub surplus: usize,
     pub hidden: usize,
 }
+/// Equal choices of the attacker at one position. They are second solutions
+/// or free promotions, never variations of the defence.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Attack {
+    pub moves: BTreeMap<String, Reply>,
+    /// The moves differ only in whether the piece promotes.
+    pub promotion_only: bool,
+}
 impl Solution {
-    pub fn forks(&self) -> BTreeMap<Vec<String>, BTreeMap<String, Reply>> {
+    fn grouped(&self, parity: usize) -> BTreeMap<Vec<String>, BTreeMap<String, Reply>> {
         let mut groups = BTreeMap::<Vec<String>, BTreeMap<String, Reply>>::new();
         for l in &self.lines {
-            for i in (1..l.moves.len()).step_by(2) {
+            for i in (parity..l.moves.len()).step_by(2) {
                 let r = groups
                     .entry(l.moves[..i].to_vec())
                     .or_default()
@@ -27,6 +35,26 @@ impl Solution {
         }
         groups.retain(|_, v| v.len() > 1);
         groups
+    }
+    pub fn forks(&self) -> BTreeMap<Vec<String>, BTreeMap<String, Reply>> {
+        self.grouped(1)
+    }
+    pub fn attacks(&self) -> BTreeMap<Vec<String>, Attack> {
+        self.grouped(0)
+            .into_iter()
+            .map(|(prefix, moves)| {
+                let mut keys = moves.keys();
+                let first = keys.next().unwrap().trim_end_matches('+');
+                let promotion_only = keys.all(|k| k.trim_end_matches('+') == first);
+                (
+                    prefix,
+                    Attack {
+                        moves,
+                        promotion_only,
+                    },
+                )
+            })
+            .collect()
     }
 }
 impl Search {
