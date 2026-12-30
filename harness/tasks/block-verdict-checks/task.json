@@ -1,0 +1,6 @@
+{
+  "kind": "mutant",
+  "allow": ["tests/mid3.rs"],
+  "tests": ["mid3"],
+  "edit_tests": true
+}

@@ -1,0 +1,13 @@
+diff --git a/src/mid.rs b/src/mid.rs
+index 8b4b0f1..fcb5e69 100644
+--- a/src/mid.rs
++++ b/src/mid.rs
+@@ -118,7 +118,7 @@ impl Search {
+         for (next, m, block) in rest {
+             // Another block on the way back may be futile as well.
+             result = result
+-                && (self.win(&next, limit - 1)?
++                && (self.win(&next, limit + 1)?
+                     || block && self.capture(&next, m, limit - 2)?.is_some());
+         }
+         self.path.pop();
