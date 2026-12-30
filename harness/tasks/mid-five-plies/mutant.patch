@@ -1,0 +1,18 @@
+diff --git a/src/mid.rs b/src/mid.rs
+index 8b4b0f1..1f7c637 100644
+--- a/src/mid.rs
++++ b/src/mid.rs
+@@ -322,12 +322,7 @@ impl Search {
+             let limit = match allowance {
+                 Some(d) => d,
+                 None => {
+-                    let d = if h == 2 {
+-                        2
+-                    } else {
+-                        self.baseline(b, real, h)?
+-                            .expect("real defences already covered")
+-                    };
++                    let d = h;
+                     allowance = Some(d);
+                     d
+                 }

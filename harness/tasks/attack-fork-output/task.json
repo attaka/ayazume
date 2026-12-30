@@ -1,0 +1,4 @@
+{
+  "kind": "plain",
+  "allow": ["src/main.rs", "README.md"]
+}
