@@ -553,7 +553,7 @@ pub fn settle(
     ms: u32,
     check: u64,
 ) -> Settled {
-    const LINE_NODES: u64 = 1_000_000;
+    const LINE_NODES: u64 = 5_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
     let before = exact.nodes;
@@ -563,21 +563,23 @@ pub fn settle(
     let upper = upper.clamp(1, crate::pvs::MAX_PLIES - 1) as u16;
     let (length, done) = exact.minimize(root, upper - (upper + 1) % 2, old.len() as u16);
     exact.allow(u64::MAX, Some(Instant::now() + time));
-    // An upper bound above a line without surplus is no reason to drop it,
-    // unless a reply is seen to outlast that line.
+    // Without surplus and with nothing shorter known, keep the attack of the
+    // old line unless a reply is seen to outlast it.
     let clean = proposal.as_ref().is_some_and(|p| p.surplus == 0);
+    let mut stands = |n: usize| {
+        clean
+            && (n == old.len() || n > old.len() && !done)
+            && !exact
+                .variations(root, &old, OUTLAST_NODES)
+                .replies
+                .iter()
+                .any(|r| r.2 == crate::exact::Reply::Longer)
+    };
     let line = length
-        .filter(|&n| {
-            done || !clean
-                || usize::from(n) <= old.len()
-                || exact
-                    .variations(root, &old, OUTLAST_NODES)
-                    .replies
-                    .iter()
-                    .any(|r| r.2 == crate::exact::Reply::Longer)
-        })
+        .filter(|&n| !stands(n.into()))
         .and_then(|n| exact.line(root, n, &old, LINE_NODES))
-        .or_else(|| (!old.is_empty()).then(|| exact.promoted(root, &old, PROMOTE_NODES)));
+        .or_else(|| (!old.is_empty()).then_some(old.clone()))
+        .map(|line| exact.promoted(root, &line, PROMOTE_NODES));
     let mut replaced = false;
     if let Some(line) = line.filter(|l| *l != old) {
         let mut ctl = Control::new(None, Some(Instant::now() + time), None);
