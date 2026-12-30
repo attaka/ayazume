@@ -1624,9 +1624,10 @@ fn discovered_check_blockers(
     mover: Color,
     t: &BbTables,
     occ: Bb,
-) -> ([bool; 81], [Square; 81]) {
-    let mut blockers = [false; 81];
-    let mut slider_sq = [0 as Square; 81];
+) -> (Bb, [(Square, Square); 8], usize) {
+    let mut blockers: Bb = 0;
+    let mut slider_sq = [(0 as Square, 0 as Square); 8];
+    let mut len = 0usize;
     for dir in 0..8 {
         // First occupied square on the ray from the king.
         let blocked = t.ray[ksq as usize][dir] & occ;
@@ -1669,11 +1670,12 @@ fn discovered_check_blockers(
                 || (sp.kind == PieceKind::Lance && df == 0 && -dr == mover.forward())
         };
         if matches_ray {
-            blockers[bsq as usize] = true;
-            slider_sq[bsq as usize] = ssq;
+            blockers |= bb_bit(bsq);
+            slider_sq[len] = (bsq, ssq);
+            len += 1;
         }
     }
-    (blockers, slider_sq)
+    (blockers, slider_sq, len)
 }
 
 /// For each `mover` piece, the squares it may move to without
@@ -1682,8 +1684,15 @@ fn discovered_check_blockers(
 /// then only move along that ray (up to and including capturing
 /// the slider). Unpinned pieces get 0 (no restriction). Indexed by
 /// square; meaningful only where a `mover` piece stands.
-fn pinned_lines(board: &Board, own_ksq: Square, mover: Color, t: &BbTables, occ: Bb) -> [Bb; 81] {
-    let mut pin = [0 as Bb; 81];
+fn pinned_lines(
+    board: &Board,
+    own_ksq: Square,
+    mover: Color,
+    t: &BbTables,
+    occ: Bb,
+) -> ([(Square, Bb); 8], usize) {
+    let mut pin = [(0 as Square, 0 as Bb); 8];
+    let mut len = 0usize;
     let opp = mover.opp();
     for dir in 0..8 {
         let blocked = t.ray[own_ksq as usize][dir] & occ;
@@ -1727,10 +1736,14 @@ fn pinned_lines(board: &Board, own_ksq: Square, mover: Color, t: &BbTables, occ:
         if matches_ray {
             // Ray squares from the king up to and including the
             // pinning slider.
-            pin[x1 as usize] = t.ray[own_ksq as usize][dir] ^ t.ray[x2 as usize][dir];
+            pin[len] = (
+                x1,
+                t.ray[own_ksq as usize][dir] ^ t.ray[x2 as usize][dir],
+            );
+            len += 1;
         }
     }
-    pin
+    (pin, len)
 }
 
 /// Checking moves for the attacker (side to move), with uchifuzume
@@ -1765,28 +1778,9 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
         return;
     };
     let t = bb_tables();
-    // Bitboard-driven piece scan: visits mover's pieces in strictly ascending square order.
     let occ_all: Bb = board.occ(Color::Black) | board.occ(Color::White);
-    let mut mover_pieces: [(Square, Piece); 40] = [(
-        0,
-        Piece {
-            kind: PieceKind::Pawn,
-            color: Color::Black,
-        },
-    ); 40];
-    let mut n_mover = 0usize;
-    let mut mine = board.occ(mover);
-    while mine != 0 {
-        let sq = mine.trailing_zeros() as Square;
-        mine &= mine - 1;
-        if let Some(piece) = board.squares[sq as usize] {
-            if n_mover < 40 {
-                mover_pieces[n_mover] = (sq, piece);
-                n_mover += 1;
-            }
-        }
-    }
-    let (blockers, blocker_slider) = discovered_check_blockers(board, ksq, mover, t, occ_all);
+    let (blockers, blocker_slider, blocker_len) =
+        discovered_check_blockers(board, ksq, mover, t, occ_all);
     // On a (game-illegal) root where the opponent is *already* in
     // check, the reference filter also returns moves that merely
     // preserve the existing check; the candidate filter below only
@@ -1803,13 +1797,13 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
     // resolve that check, which the proofs do not cover, so the
     // skips are disabled then.
     let mover_in_check = !root_in_check && in_check(board, mover);
-    let pin_lines: [Bb; 81] = if !root_in_check && !mover_in_check {
+    let (pins, pin_len) = if !root_in_check && !mover_in_check {
         match board.king_sq(mover) {
             Some(own_ksq) => pinned_lines(board, own_ksq, mover, t, occ_all),
-            None => [0; 81],
+            None => ([(0 as Square, 0 as Bb); 8], 0),
         }
     } else {
-        [0; 81]
+        ([(0 as Square, 0 as Bb); 8], 0)
     };
     // Process one candidate destination of the piece on `sq`
     // (`is_blocker`, `b_between`, `b_slider`, `pin_bb` are the
@@ -1858,15 +1852,27 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
             }
         }};
     }
-    for &(sq, piece) in &mover_pieces[..n_mover] {
-        let is_blocker = blockers[sq as usize];
+    let mut mine = board.occ(mover);
+    while mine != 0 {
+        let sq = mine.trailing_zeros() as Square;
+        mine &= mine - 1;
+        let Some(piece) = board.squares[sq as usize] else {
+            continue;
+        };
+        let is_blocker = blockers & bb_bit(sq) != 0;
         let (b_between, b_slider) = if is_blocker {
-            let s = blocker_slider[sq as usize];
+            let s = blocker_slider[..blocker_len]
+                .iter()
+                .find(|x| x.0 == sq)
+                .map_or(0, |x| x.1);
             (t.between[s as usize][ksq as usize], s)
         } else {
             (0, 0)
         };
-        let pin_bb = pin_lines[sq as usize];
+        let pin_bb = pins[..pin_len]
+            .iter()
+            .find(|x| x.0 == sq)
+            .map_or(0, |x| x.1);
         let (cand_keep, cand_prom) = if root_in_check {
             (!0, !0)
         } else {
@@ -1884,6 +1890,10 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
         // Enumerate destinations in exactly the order
         // `for_each_piece_dest` produces (step table first, then
         // slide rays near to far), testing candidate membership.
+        // When the move can neither give direct check nor uncover a
+        // discovered check, `visit_to!` would reject every variant, so
+        // skip the call (and its variant construction) up front.
+        let cand_any = cand_keep | cand_prom;
         let (f0, r0) = (file_of(sq), rank_of(sq));
         for &(df, dr) in step_offsets(piece.kind, piece.color) {
             let Some(to) = make_sq(f0 + df, r0 + dr) else {
@@ -1893,7 +1903,11 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
                 Some(p) if p.color == mover || p.kind == PieceKind::King => continue,
                 _ => {}
             }
-            visit_to!(sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider, pin_bb);
+            if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
+                visit_to!(
+                    sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider, pin_bb
+                );
+            }
         }
         for &(df, dr) in slide_dirs(piece.kind, piece.color) {
             let (mut f, mut r) = (f0, r0);
@@ -1903,13 +1917,18 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
                 let Some(to) = make_sq(f, r) else { break };
                 match board.squares[to as usize] {
                     None => {
-                        visit_to!(
-                            sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider,
-                            pin_bb
-                        );
+                        if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
+                            visit_to!(
+                                sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
+                                b_slider, pin_bb
+                            );
+                        }
                     }
                     Some(p) => {
-                        if p.color != mover && p.kind != PieceKind::King {
+                        if p.color != mover
+                            && p.kind != PieceKind::King
+                            && (root_in_check || is_blocker || cand_any & bb_bit(to) != 0)
+                        {
                             visit_to!(
                                 sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
                                 b_slider, pin_bb
