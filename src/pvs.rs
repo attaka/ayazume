@@ -392,13 +392,16 @@ pub fn outlasts(
     if !real.contains(&reply) && !blocks.contains(&reply) {
         return (None, 0);
     }
-    if !policy.is_mid() || real.is_empty() || !blocks.contains(&reply) {
+    if !policy.is_mid() || (real.is_empty() && policy != Profile::MidV3) || !blocks.contains(&reply)
+    {
         return (Some(true), 0);
     }
     let left = seed.set.plies - i as u16;
-    let result = search.baseline(b, &real, left).and_then(|d| match d {
-        Some(d) => Ok(search.capture(&b.apply(reply), reply, d)?.is_none()),
-        None => Ok(true),
-    });
+    let result = search
+        .allowance(b, &real, &blocks, left)
+        .and_then(|d| match d {
+            Some(d) => Ok(search.capture(&b.apply(reply), reply, d)?.is_none()),
+            None => Ok(true),
+        });
     (result.ok(), search.visits)
 }

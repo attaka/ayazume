@@ -86,9 +86,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
-        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules | --mid | --mid2] [--audit] [--cache]";
+        "ayazume 'SFEN' [--explicit] [--max 7] [--nodes 1000000] [--eager] [--strict | --compare-rules | --mid | --mid2 | --mid3] [--audit] [--cache]";
     let mut mid = false;
-    let mut mid2 = false;
+    let mut mid_policy = Profile::MidV1;
     let mut blocks = false;
     let mut compare = false;
     let mut after = None;
@@ -153,7 +153,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--mid" => mid = true,
             "--mid2" => {
                 mid = true;
-                mid2 = true;
+                mid_policy = Profile::MidV2;
+            }
+            "--mid3" => {
+                mid = true;
+                mid_policy = Profile::MidV3;
             }
             "--strict" => strict_only = true,
             "--max" => max = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
@@ -259,10 +263,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("incompatible option for --mid".into());
     }
-    let policy = if mid2 {
-        Profile::MidV2
-    } else if mid {
-        Profile::MidV1
+    let policy = if mid {
+        mid_policy
     } else if strict_only {
         Profile::Strict
     } else {
@@ -638,7 +640,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 let mut scan =
                     ayazume::pvs::StrategyLines::scan(&b, &mate.strategy, p.line.len(), budget)
-                        .with_policy(if mid2 { Profile::MidV2 } else { Profile::MidV1 });
+                        .with_policy(mid_policy);
                 let mut changed =
                     mate.upper == p.line.len() && scan.rebuild(&mut p, level, budget, check);
                 if level >= 3 && mid {

@@ -2,6 +2,8 @@
 //! checking recapture. The block and capture are still played on the board.
 //! MidV2 also hands the captured piece back to the defender first, so a
 //! block is futile only if the attacker mates in time without that gain.
+//! MidV3 also lets blocks set the allowance: the shortest block that outlasts
+//! it without being futile raises it, and the others are judged again.
 use super::*;
 
 impl Search {
@@ -31,7 +33,7 @@ impl Search {
         let result = (|| {
             for mv in self.recaps(after, block) {
                 let mut child = after.apply(mv);
-                if self.policy == Profile::MidV2 {
+                if self.policy != Profile::MidV1 {
                     self.give_back(after, mv, &mut child);
                 }
                 // A returned position already on the path counts as a
@@ -55,6 +57,114 @@ impl Search {
         child.hash = child.compute_hash();
     }
 
+    /// The allowance for blocks at b, which is already on path.
+    /// None means that some non-block defence outlasts h. Under MidV3 a
+    /// block that is still open at the result has no length within h.
+    pub(super) fn allowance(
+        &mut self,
+        b: &Board,
+        real: &[Move],
+        blocks: &[Move],
+        h: u16,
+    ) -> Step<Option<u16>> {
+        let mut d = if real.is_empty() {
+            0
+        } else {
+            match self.baseline(b, real, h)? {
+                Some(d) => d,
+                None => return Ok(None),
+            }
+        };
+        if self.policy != Profile::MidV3 {
+            return Ok(Some(d));
+        }
+        let mut open = blocks.to_vec();
+        loop {
+            let mut rest = vec![];
+            for m in open {
+                let child = b.apply(m);
+                if !(d > 0 && self.win(&child, d - 1)?) && self.capture(&child, m, d)?.is_none() {
+                    rest.push(m);
+                }
+            }
+            open = rest;
+            let mut next = None;
+            'w: for w in (d + 2..=h).step_by(2) {
+                for &m in &open {
+                    if self.win(&b.apply(m), w - 1)? {
+                        next = Some(w);
+                        break 'w;
+                    }
+                }
+            }
+            match next {
+                Some(w) => d = w,
+                None => return Ok(Some(d)),
+            }
+        }
+    }
+
+    // Same rule as allowance(), as a bounded test that stops at the first
+    // block that cannot be futile. Real defences are already covered by h.
+    fn mid_win_v3(&mut self, b: &Board, real: &[Move], blocks: &[Move], h: u16) -> Step<bool> {
+        // The allowance so far and the last length searched for a raise.
+        let mut state = None;
+        for &m in blocks {
+            let child = b.apply(m);
+            if self.win(&child, h - 1)? {
+                continue;
+            }
+            let (mut d, mut w) = match state {
+                Some(s) => s,
+                None => {
+                    let d = if real.is_empty() {
+                        0
+                    } else if h == 2 {
+                        2
+                    } else {
+                        self.baseline(b, real, h)?
+                            .expect("real defences already covered")
+                    };
+                    (d, d)
+                }
+            };
+            let mut futile = self.capture(&child, m, d)?.is_some();
+            while !futile && w < h {
+                w += 2;
+                // The allowance never exceeds h, so the block must at least
+                // be futile there before the costliest length is searched.
+                if w == h && self.capture(&child, m, h)?.is_none() {
+                    break;
+                }
+                if self.raises(b, blocks, d, w)? {
+                    d = w;
+                    futile = w == h || self.capture(&child, m, d)?.is_some();
+                }
+            }
+            if !futile {
+                self.remember(b, m);
+                return Ok(false);
+            }
+            state = Some((d, w));
+        }
+        Ok(true)
+    }
+
+    // Does a block that is not futile at d last until w?
+    // Shorter lengths above d have already been searched.
+    fn raises(&mut self, b: &Board, blocks: &[Move], d: u16, w: u16) -> Step<bool> {
+        for &m in blocks {
+            let child = b.apply(m);
+            if self.win(&child, w - 1)?
+                && !(d > 0 && self.win(&child, d - 1)?)
+                && self.capture(&child, m, d)?.is_none()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) fn mid_win(
         &mut self,
         b: &Board,
@@ -67,6 +177,9 @@ impl Search {
                 self.remember(b, m);
                 return Ok(false);
             }
+        }
+        if self.policy == Profile::MidV3 {
+            return self.mid_win_v3(b, real, blocks, h);
         }
         let mut allowance = None;
         for &m in blocks {
@@ -112,7 +225,7 @@ pub struct Report {
     pub visits: u64,
 }
 
-/// Test each legal block against the same longest non-block defence.
+/// Test each legal block against the same allowance.
 /// A failure at this allowance is not a proof of escape at a larger depth.
 pub fn classify(
     root: &Board,
@@ -124,7 +237,7 @@ pub fn classify(
     classify_profile(root, prefix, max, budget, generator, Profile::MidV1)
 }
 
-/// [`classify`] under either mid-block profile.
+/// [`classify`] under any mid-block profile.
 pub fn classify_profile(
     root: &Board,
     prefix: &str,
@@ -134,7 +247,7 @@ pub fn classify_profile(
     policy: Profile,
 ) -> Result<Report, String> {
     if !policy.is_mid() {
-        return Err("expected MidV1 or MidV2".into());
+        return Err("expected a mid profile".into());
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
@@ -148,14 +261,10 @@ pub fn classify_profile(
     real.sort_by_cached_key(Move::to_usi);
     blocks.sort_by_cached_key(Move::to_usi);
     search.path.push(board.clone());
-    let allowance = if real.is_empty() {
-        Some(0)
-    } else {
-        search
-            .baseline(&board, &real, max - moves.len() as u16)
-            .ok()
-            .flatten()
-    };
+    let allowance = search
+        .allowance(&board, &real, &blocks, max - moves.len() as u16)
+        .ok()
+        .flatten();
     // On interruption a recursive caller may still have children on path.
     // No subsequent branch may rely on that state.
     let mut rows = vec![];
