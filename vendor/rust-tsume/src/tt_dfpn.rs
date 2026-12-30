@@ -2139,34 +2139,6 @@ impl TtSolver {
             None
         };
 
-        if !is_or && is_mated(board) {
-            let atk_need = [0u8; 7];
-            let def_cap = if self.use_dominance {
-                proof_def_cap_at_mated(board, &cur_def)
-            } else {
-                cur_def
-            };
-            let (ha, hd) = if self.use_dominance {
-                (pack_hand(&atk_need), pack_hand(&def_cap))
-            } else {
-                (cur_atk_bits, cur_def_bits)
-            };
-            self.tt.store(
-                board.board_hash,
-                board.board_hash2,
-                false,
-                ha,
-                hd,
-                0,
-                INF,
-                1,
-                None,
-                self.use_dominance,
-                false,
-            );
-            return (0, INF, false, Some((atk_need, def_cap)), None);
-        }
-
         let (mut moves, defer_start) = if is_or {
             let mut mvs = checking_moves(board);
             if mvs.is_empty() {
