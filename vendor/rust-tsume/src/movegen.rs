@@ -338,6 +338,21 @@ fn attacked_under(board: &Board, t: &BbTables, target: Square, by: Color, occ: B
     false
 }
 
+/// [`attacked_under`], not counting the piece on `except`.
+#[inline]
+fn attacked_under_without(
+    board: &Board,
+    t: &BbTables,
+    target: Square,
+    by: Color,
+    occ: Bb,
+    except: Square,
+) -> bool {
+    (step_attackers(board, t, target, by) | slide_attackers(board, t, target, by, occ))
+        & !bb_bit(except)
+        != 0
+}
+
 /// All `by` pieces attacking `target`.
 #[inline]
 fn attackers_bb(board: &Board, t: &BbTables, target: Square, by: Color) -> Bb {
@@ -992,6 +1007,121 @@ pub fn count_evasions(board: &Board) -> (u32, u32) {
         squares += u32::from(drop || movers_to(to) > 0);
     }
     (real, squares)
+}
+
+/// A move that mates at once with a check from next to the king or by a
+/// knight, if there is one. Checks from further away and pawn drops are not
+/// tried.
+pub fn contact_mate(board: &mut Board) -> Option<Move> {
+    let us = board.turn;
+    let them = us.opp();
+    let ksq = board.king_sq(them)?;
+    let t = bb_tables();
+    let near = adjacent_squares(ksq);
+    let jumps = t.step_attack[PieceKind::Knight as usize][them as usize][ksq as usize];
+    let occ = board.occ_all();
+    // With the king lifted: which squares around it do we attack, and to
+    // which of the others could it move?
+    let mut held: Bb = 0;
+    let mut rest = near;
+    while rest != 0 {
+        let sq = rest.trailing_zeros() as Square;
+        rest &= rest - 1;
+        if attacked_under(board, t, sq, us, occ & !bb_bit(ksq)) {
+            held |= bb_bit(sq);
+        }
+    }
+    let flights = near & !held & !board.occ(them);
+    // The squares a piece may attack from `sq`, ignoring what is in between.
+    let reach = |kind: PieceKind, sq: Square| -> Bb {
+        let [diag, ortho] = t.slide_lines[sq as usize];
+        t.step_attack[kind as usize][us as usize][sq as usize]
+            | match kind {
+                PieceKind::Bishop | PieceKind::Horse => diag,
+                PieceKind::Rook | PieceKind::Dragon => ortho,
+                PieceKind::Lance => t.ray[sq as usize][lance_dir(them)],
+                _ => 0,
+            }
+    };
+    // Does `kind` on `to` check, and could it hold every flight?
+    let fits = |kind: PieceKind, to: Square| {
+        let r = reach(kind, to);
+        r & bb_bit(ksq) != 0 && flights & !bb_bit(to) & !r == 0
+    };
+    let mates = |board: &mut Board, mv: Move| {
+        let undo = board.make_move(mv);
+        let mate = in_check(board, them) && !in_check(board, us) && !any_evasion(board);
+        board.unmake_move(mv, undo);
+        mate
+    };
+
+    let hand = *board.hand(us);
+    for hk in HandKind::ALL {
+        if hk == HandKind::Pawn || hand[hk as usize] == 0 {
+            continue;
+        }
+        let kind = hk.to_piece_kind();
+        // A piece dropped next to the king needs support.
+        let mut dests = !occ
+            & if kind == PieceKind::Knight {
+                jumps
+            } else {
+                held
+            };
+        while dests != 0 {
+            let to = dests.trailing_zeros() as Square;
+            dests &= dests - 1;
+            let mv = Move {
+                from: None,
+                to,
+                promote: false,
+                drop_kind: Some(kind),
+            };
+            if fits(kind, to) && mates(board, mv) {
+                return Some(mv);
+            }
+        }
+    }
+
+    let mut dests = (near | jumps) & !board.occ(us);
+    while dests != 0 {
+        let to = dests.trailing_zeros() as Square;
+        dests &= dests - 1;
+        let mut froms = attackers_bb(board, t, to, us);
+        while froms != 0 {
+            let from = froms.trailing_zeros() as Square;
+            froms &= froms - 1;
+            let piece = board.squares[from as usize].unwrap();
+            // Leaving `from` may open a line, which `fits` does not see.
+            let opens = slide_attackers(board, t, from, us, occ) != 0;
+            // The king takes a piece next to it that nothing else supports.
+            if !opens
+                && near & bb_bit(to) != 0
+                && !attacked_under_without(
+                    board,
+                    t,
+                    to,
+                    us,
+                    occ & !bb_bit(ksq) & !bb_bit(from),
+                    from,
+                )
+            {
+                continue;
+            }
+            let (moves, n) = move_variants_stack(from, to, piece);
+            for &mv in &moves[..n] {
+                let kind = if mv.promote {
+                    piece.kind.promoted().unwrap()
+                } else {
+                    piece.kind
+                };
+                if (opens || fits(kind, to)) && mates(board, mv) {
+                    return Some(mv);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Legal captures by the side to move of the piece on `target`
@@ -2497,6 +2627,47 @@ mod tests {
             }
         });
         assert!(mates > 0 && blocks > 0, "mates={mates} blocks={blocks}");
+    }
+
+    #[test]
+    fn contact_mate_finds_every_near_mate() {
+        let (mut found, mut none) = (0, 0);
+        let mut look = |board: &Board| {
+            let Some(ksq) = board.king_sq(board.turn.opp()) else {
+                return;
+            };
+            if in_check(board, board.turn.opp()) {
+                return;
+            }
+            let near = |to: Square| {
+                let df = (file_of(to) - file_of(ksq)).abs();
+                let dr = rank_of(to) - rank_of(ksq);
+                let jump = if board.turn == Color::Black { 2 } else { -2 };
+                df.max(dr.abs()) == 1 || (df, dr) == (1, jump)
+            };
+            let mates: Vec<Move> = checking_moves(board)
+                .into_iter()
+                .filter(|&m| near(m.to) && m.drop_kind != Some(PieceKind::Pawn))
+                .filter(|&m| !any_evasion(&board.apply(m)))
+                .collect();
+            let mut work = board.clone();
+            let got = contact_mate(&mut work);
+            assert_eq!(work.to_sfen(), board.to_sfen());
+            match got {
+                Some(m) => assert!(mates.contains(&m), "{m:?} {}", board.to_sfen()),
+                None => assert!(mates.is_empty(), "{mates:?} {}", board.to_sfen()),
+            }
+            found += usize::from(got.is_some());
+            none += usize::from(got.is_none());
+        };
+        walk_positions(0x1a7e_0001, 80, 60_000, |board| {
+            look(board);
+            // The same position with more to drop.
+            let mut armed = board.clone();
+            *armed.hand_mut(armed.turn) = [1; 7];
+            look(&armed);
+        });
+        assert!(found > 1000 && none > 1000, "{found} {none}");
     }
 
     #[test]
