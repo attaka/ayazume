@@ -4,14 +4,12 @@
 # The vendored tree only contains the library sources, so the temporary copy
 # removes the example targets declared in Cargo.toml and supplies an empty
 # bench/problems_core.tsv placeholder for the include_str! in the test module.
-# Four tests are skipped:
+# One test is skipped:
 #   - sibling_witnesses_match_independent_legal_move_list:
 #     requires the real bench/problems_core.tsv corpus, which is not vendored.
-#   - round_trip_harvested_positions,
-#     distinct_positions_have_distinct_encodings,
-#     move_round_trip_on_harvested_positions:
-#     each rebuilds harvest_all(), which runs the legacy graph solver on Z076
-#     for 2,000,000 nodes; this does not finish within the CI time budget.
+# The copy also drops the Z027 search from harvest_all() in frontier_arena.rs:
+# the legacy graph solver does not return within 40 s on Z027 even with a
+# 1,000-node budget. The Z076 and Z147 searches and all playouts still run.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -32,12 +30,22 @@ text = re.sub(r"\n\[\[example\]\][^\[]*", "\n", text)
 path.write_text(text)
 PY
 
+# Drop the Z027 search; fail if the line has changed.
+python3 - "$tmp/src/dfpn/frontier_arena.rs" <<'PY'
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+text = path.read_text()
+line = "        boards.extend(harvest_solver_nodes(Z027, 60_000));\n"
+if text.count(line) != 1:
+    sys.exit("vendor_test.sh: expected exactly one Z027 search in harvest_all()")
+path.write_text(text.replace(line, ""))
+PY
+
 mkdir -p "$tmp/bench"
 : > "$tmp/bench/problems_core.tsv"
 
 cd "$tmp"
 cargo test --offline --release -- \
-  --skip dfpn::frontier_witness::tests::sibling_witnesses_match_independent_legal_move_list \
-  --skip dfpn::frontier_arena::tests::round_trip_harvested_positions \
-  --skip dfpn::frontier_arena::tests::distinct_positions_have_distinct_encodings \
-  --skip dfpn::frontier_arena::tests::move_round_trip_on_harvested_positions
+  --skip dfpn::frontier_witness::tests::sibling_witnesses_match_independent_legal_move_list
