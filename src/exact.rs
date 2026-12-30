@@ -1,0 +1,2047 @@
+//! Exact length under a profile: a depth-bounded df-pn search whose defender
+//! nodes apply the same futile-block rules as [`crate::Search`]. A position is
+//! refuted or proven per horizon, so the first proven odd horizon is the
+//! length. A result never depends on the path: within a zero-cost chain
+//! (block, recapture) a repetition refutes, and a refutation that relied on
+//! it is not stored below the repeated position.
+use crate::{Board, Color, FastMap, Move, Profile};
+use rust_tsume::{
+    board::{file_of, make_sq, rank_of, MoveUndo, Square},
+    movegen::{captures_on, checking_moves_into, count_evasions, evasion_moves_into, in_check},
+    piece::PieceKind,
+    proof::{ProofDag, ProofDagNode, ProofId},
+    tt_dfpn::{hand_geq, pack_hand},
+};
+use std::time::Instant;
+
+const INF: u32 = 1 << 30;
+/// No repetition: larger than any index into the path.
+const FREE: usize = usize::MAX;
+const WAYS: usize = 8;
+/// Weight of an entry taken over from a strict mate, in nodes.
+const LEARNED: u64 = 100_000;
+/// Plies after a recapture within which the position before the block must
+/// recur (MidV3).
+const RETURN: u16 = 4;
+
+#[derive(Debug)]
+pub struct Stop;
+type Step<T> = Result<T, Stop>;
+
+#[derive(Clone, Copy)]
+struct Slot {
+    key: u64,
+    key2: u32,
+    hand: u32,
+    pn: u32,
+    dn: u32,
+    work: u32,
+    /// Horizon of pn and dn.
+    h: i16,
+    refuted: i16,
+    proven: i16,
+    /// The same bounds as far as they hold for every smaller (refuted) or
+    /// larger (proven) hand of the attacker.
+    low: i16,
+    up: i16,
+}
+const EMPTY: Slot = Slot {
+    key: 0,
+    key2: 0,
+    hand: 0,
+    pn: 1,
+    dn: 1,
+    work: 0,
+    h: -1,
+    refuted: -1,
+    proven: i16::MAX,
+    low: -1,
+    up: i16::MAX,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct Key(u64, u32, u32);
+impl Key {
+    fn salted(self, salt: u64) -> Self {
+        let s = (salt + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        Key(self.0 ^ s, self.1 ^ (s >> 29) as u32, self.2)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Res {
+    pn: u32,
+    dn: u32,
+    /// Smallest path index of a repeated position this refutation rests on.
+    rep: usize,
+    /// The result does not depend on an exact allowance, so a better hand
+    /// keeps a mate and a worse hand keeps a refutation.
+    mono: bool,
+}
+const WON: Res = Res {
+    pn: 0,
+    dn: INF,
+    rep: FREE,
+    mono: true,
+};
+const LOST: Res = Res {
+    pn: INF,
+    dn: 0,
+    rep: FREE,
+    mono: true,
+};
+const fn open(pn: u32, dn: u32) -> Res {
+    Res {
+        pn,
+        dn,
+        rep: FREE,
+        mono: false,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Child {
+    mv: Move,
+    key: Key,
+    res: Res,
+    group: u16,
+    block: bool,
+    /// Proven only through a recapture at the full horizon.
+    pending: bool,
+}
+
+/// How another reply compares with the one in the line.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Reply {
+    Equal,
+    /// Mated within this many plies after the reply.
+    Shorter(u16),
+    /// Outlasts the line, but the profile skips the block.
+    Futile,
+    Longer,
+}
+
+/// Result of [`Exact::variations`]. Replies are zero-based offsets.
+#[derive(Default, Debug)]
+pub struct Variations {
+    pub lines: std::collections::BTreeSet<Vec<String>>,
+    pub replies: Vec<(usize, Move, Reply)>,
+    pub open: Vec<(usize, Move)>,
+    pub rounds: u8,
+    pub nodes: u64,
+}
+
+pub struct Exact {
+    attacker: Color,
+    policy: Profile,
+    dominance: bool,
+    // Tags alone decide most lookups, so they are kept apart. 0 is empty.
+    tags: Vec<[u32; WAYS]>,
+    table: Vec<[Slot; WAYS]>,
+    mask: usize,
+    budget: u64,
+    deadline: Option<Instant>,
+    pub nodes: u64,
+    path: Vec<(Key, u16)>,
+    tails: FastMap<u64, bool>,
+    /// Lengths taken over from a strict mate, for when the table drops them.
+    learned: FastMap<Key, u16>,
+    children: Vec<Vec<Child>>,
+    moves: Vec<Vec<Move>>,
+}
+
+impl Exact {
+    pub fn new(root: &Board, policy: Profile, table_mb: usize) -> Self {
+        let sets = (table_mb.max(1) << 20) / (std::mem::size_of::<Slot>() + 4) / WAYS;
+        let sets = 1usize << (usize::BITS - 1 - sets.leading_zeros());
+        Self {
+            attacker: root.turn,
+            policy,
+            dominance: root.king_sq(root.turn).is_none(),
+            tags: vec![[0; WAYS]; sets],
+            table: vec![[EMPTY; WAYS]; sets],
+            mask: sets - 1,
+            budget: u64::MAX,
+            deadline: None,
+            nodes: 0,
+            path: vec![],
+            tails: FastMap::default(),
+            learned: FastMap::default(),
+            children: vec![],
+            moves: vec![],
+        }
+    }
+
+    pub fn policy(&self) -> Profile {
+        self.policy
+    }
+
+    /// Limits for the following calls, counted from now.
+    pub fn allow(&mut self, nodes: u64, deadline: Option<Instant>) {
+        self.budget = self.nodes.saturating_add(nodes);
+        self.deadline = deadline;
+    }
+
+    /// Is there a mate within h plies from b, whichever side is to move?
+    pub fn within(&mut self, b: &Board, h: u16) -> Step<bool> {
+        self.path.clear();
+        self.children.clear();
+        self.moves.clear();
+        self.prove(&mut b.clone(), h).map(|r| r.pn == 0)
+    }
+
+    // Is the position after m mated within h? None if undecided after the
+    // given number of nodes.
+    fn asked(&mut self, b: &mut Board, m: Move, h: u16, nodes: u64) -> Option<bool> {
+        if let Some(known) = self.known(b, m, h) {
+            return Some(known);
+        }
+        let limit = self.budget;
+        self.budget = limit.min(self.nodes.saturating_add(nodes));
+        let r = self.prove(&mut b.apply(m), h).ok().map(|r| r.pn == 0);
+        self.path.clear();
+        self.budget = limit;
+        r
+    }
+
+    fn known(&self, b: &Board, m: Move, h: u16) -> Option<bool> {
+        match self.look(self.child_key(b, m), h) {
+            Some(r) if r.pn == 0 => Some(true),
+            Some(r) if r.dn == 0 => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Length of the strategy behind a proof of h plies, often below h.
+    fn longest(&self, b: &mut Board, h: u16, seen: &mut FastMap<u64, u16>) -> u16 {
+        if h == 0 {
+            return 0;
+        }
+        if let Some(&n) = seen.get(&(b.hash ^ u64::from(h))) {
+            return n;
+        }
+        let mut n = 0;
+        if b.turn == self.attacker {
+            // A mate at once is stored without the move.
+            n = self.least(self.key(b), h).unwrap_or(h);
+            if let Some((d, m)) = self.quickest(b, n) {
+                let undo = b.make_move(m);
+                n = n.min(self.longest(b, d, seen) + 1);
+                b.unmake_move(m, undo);
+            }
+        } else if self.look(self.key(b), 0).is_none_or(|r| r.pn != 0) {
+            let (mut real, mut blocks) = (vec![], vec![]);
+            evasion_moves_into(b, &mut real, &mut blocks);
+            let first_block = real.len();
+            real.extend(blocks);
+            for (i, &m) in real.iter().enumerate() {
+                if self.known(b, m, h - 1) != Some(true) {
+                    if i < first_block {
+                        n = h;
+                    }
+                    continue;
+                }
+                let undo = b.make_move(m);
+                n = n.max(self.longest(b, h - 1, seen) + 1);
+                b.unmake_move(m, undo);
+            }
+            n = n.max(2);
+        }
+        seen.insert(b.hash ^ u64::from(h), n);
+        n
+    }
+
+    /// Take over the lengths in a replayed strict mate of the root and return
+    /// its own. No profile lengthens a strict mate, and a better hand keeps it.
+    pub fn learn(&mut self, root: &Board, dag: &ProofDag) -> u16 {
+        self.learn_at(&mut root.clone(), dag, dag.root, &mut FastMap::default())
+    }
+
+    fn learn_at(
+        &mut self,
+        b: &mut Board,
+        dag: &ProofDag,
+        id: ProofId,
+        seen: &mut FastMap<(u32, u64), u16>,
+    ) -> u16 {
+        // One node may serve several hands.
+        if let Some(&n) = seen.get(&(id.0, b.hash)) {
+            return n;
+        }
+        let mut n = 0;
+        let one;
+        let moves = match &dag.nodes[id.0 as usize] {
+            ProofDagNode::Mated => return 0,
+            ProofDagNode::Attack { mv, child } => {
+                one = [(*mv, *child)];
+                &one[..]
+            }
+            ProofDagNode::Defend { replies } => &replies[..],
+        };
+        for &(m, child) in moves {
+            let undo = b.make_move(m);
+            n = n.max(1 + self.learn_at(b, dag, child, seen));
+            b.unmake_move(m, undo);
+        }
+        seen.insert((id.0, b.hash), n);
+        // Hands of one board share a few slots, so skip what a lesser hand
+        // shows. The weight lets the entry outlast the search to come.
+        let k = self.key(b);
+        if self.least(k, n).is_none() {
+            self.store(k, n, WON, LEARNED);
+        }
+        if self.learned.len() < 1 << 22 {
+            self.learned.insert(k, n);
+        }
+        n
+    }
+
+    // Shorten a known mate from its end: ask of the positions on the longest
+    // line, last first, for a mate two plies shorter, and go on with the new
+    // longest line after each success. Returns the length reached.
+    fn refine(&mut self, root: &Board, mut n: u16, share: u64) -> Step<u16> {
+        const NEAR: usize = 8;
+        let budget = self.budget;
+        let mut failed = std::collections::HashSet::new();
+        loop {
+            let line = self.spine(root, n, share);
+            let (mut misses, mut skip) = (0, 0);
+            let mut better = None;
+            for (i, (b, h)) in line.iter().enumerate().rev() {
+                if b.turn != self.attacker || *h < 3 {
+                    continue;
+                }
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let mut r = Err(Stop);
+                if !failed.contains(&(b.hash, *h)) {
+                    self.budget = budget.min(self.nodes.saturating_add(share));
+                    r = self.within(b, h - 2);
+                    let out = r.is_err() && (self.nodes < self.budget || self.budget == budget);
+                    self.budget = budget;
+                    if out {
+                        return Err(Stop);
+                    }
+                }
+                match r {
+                    Ok(true) => {
+                        better = Some(i);
+                        break;
+                    }
+                    Ok(false) => {}
+                    Err(Stop) => {
+                        failed.insert((b.hash, *h));
+                        // Harder with every ply from here on, so take
+                        // samples of the rest only.
+                        misses += 1;
+                        skip = (1 << misses) / NEAR;
+                    }
+                }
+            }
+            let Some(i) = better else {
+                return Ok(n);
+            };
+            for (b, h) in line[..i].iter().rev() {
+                if !self.lift(b, *h) {
+                    break;
+                }
+            }
+            n = self.least(self.key(root), n).unwrap_or(n);
+        }
+    }
+
+    // The longest line of the strategy behind a proof of h plies: every
+    // position with its proven horizon.
+    fn spine(&mut self, root: &Board, mut h: u16, share: u64) -> Vec<(Board, u16)> {
+        let mut out = vec![];
+        let mut b = root.clone();
+        loop {
+            h = self.least(self.key(&b), h).unwrap_or(h);
+            out.push((b.clone(), h));
+            if h < 2 {
+                return out;
+            }
+            self.recall(&b);
+            let mut next = if b.turn == self.attacker {
+                self.quickest(&mut b, h)
+            } else {
+                self.slowest(&b, h, share / 4).0
+            };
+            if next.is_none() && b.turn == self.attacker {
+                // The table lost the way: search below b once more.
+                let budget = self.budget;
+                self.budget = budget.min(self.nodes.saturating_add(share));
+                let _ = self.visit(&mut b.clone(), self.key(&b), h, INF, INF);
+                self.path.clear();
+                self.budget = budget;
+                next = self.quickest(&mut b, h);
+            }
+            let Some((d, m)) = next else {
+                return out;
+            };
+            b.make_move(m);
+            h = d;
+        }
+    }
+
+    // The reply with the largest horizon proven below h, and whether all of
+    // them are proven. A lost entry is worth some nodes, a block need not be
+    // proven.
+    fn slowest(&mut self, b: &Board, h: u16, nodes: u64) -> (Option<(u16, Move)>, bool) {
+        let (mut real, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut real, &mut blocks);
+        let first_block = real.len();
+        real.extend(blocks);
+        let mut all = true;
+        let mut worst: Option<(u16, Move)> = None;
+        for (i, m) in real.into_iter().enumerate() {
+            let k = self.child_key(b, m);
+            let mut d = self.least(k, h - 1);
+            if d.is_none() && i < first_block && nodes > 0 {
+                self.asked(&mut b.clone(), m, h - 1, nodes);
+                d = self.least(k, h - 1);
+            }
+            // Proven with b, whatever the table still knows.
+            if d.is_none() && i < first_block {
+                d = Some(h - 1);
+                all = false;
+            }
+            match d {
+                Some(d) if worst.is_none_or(|w| d > w.0) => worst = Some((d, m)),
+                Some(_) => {}
+                None => all = false,
+            }
+        }
+        (worst, all)
+    }
+
+    // Lower the proven horizon h of b to what the next positions show.
+    fn lift(&mut self, b: &Board, h: u16) -> bool {
+        let (next, all) = if b.turn == self.attacker {
+            (self.quickest(&mut b.clone(), h), true)
+        } else {
+            self.slowest(b, h, 0)
+        };
+        let n = next.map_or(h, |x| x.0 + 1);
+        if n >= h {
+            return false;
+        }
+        if all {
+            self.store(self.key(b), n, Res { mono: false, ..WON }, 1);
+            return true;
+        }
+        let budget = self.budget;
+        self.budget = budget.min(self.nodes.saturating_add(10_000));
+        let r = self.within(b, n);
+        self.budget = budget;
+        r.is_ok_and(|won| won)
+    }
+
+    // Put the learned lengths of the next positions back into the table.
+    fn recall(&mut self, b: &Board) {
+        let mut moves = vec![];
+        if b.turn == self.attacker {
+            moves = self.checks(b);
+        } else {
+            let mut blocks = vec![];
+            evasion_moves_into(b, &mut moves, &mut blocks);
+            moves.append(&mut blocks);
+        }
+        for m in moves {
+            let k = self.child_key(b, m);
+            if let Some(&n) = self.learned.get(&k) {
+                if self.least(k, n).is_none() {
+                    self.store(k, n, WON, LEARNED);
+                }
+            }
+        }
+    }
+
+    // The check with the least proven horizon below h, and that horizon.
+    fn quickest(&self, b: &mut Board, h: u16) -> Option<(u16, Move)> {
+        let mut moves = vec![];
+        checking_moves_into(b, &mut moves);
+        moves
+            .into_iter()
+            .filter_map(|m| Some((self.least(self.child_key(b, m), h - 1)?, m)))
+            .min_by_key(|x| x.0)
+    }
+
+    // The least horizon up to h proven for a position.
+    fn least(&self, k: Key, h: u16) -> Option<u16> {
+        let (i, tag) = self.place(k);
+        (0..WAYS)
+            .filter(|&j| self.tags[i][j] == tag)
+            .map(|j| &self.table[i][j])
+            .filter(|s| s.key == k.0 && s.key2 == k.1)
+            .filter_map(|s| {
+                if s.hand == k.2 {
+                    Some(s.proven)
+                } else {
+                    (self.dominance && hand_geq(k.2, s.hand)).then_some(s.up)
+                }
+            })
+            .min()
+            .filter(|&n| n <= h as i16)
+            .map(|n| n as u16)
+    }
+
+    /// The least odd horizon up to `upper` with a mate, and whether every
+    /// smaller one is refuted. `guess` is tried first.
+    pub fn minimize(&mut self, root: &Board, upper: u16, guess: u16) -> (Option<u16>, bool) {
+        // Proving a horizon costs about the same however far it is above the
+        // length, and refuting one just below the length costs much more. So
+        // look for the least horizon within reach of a share, then raise it.
+        let budget = self.budget;
+        let mut guess = Some(guess);
+        let known = self.look(self.key(root), upper).is_some_and(|r| r.pn == 0);
+        let mut best = known.then_some(upper);
+        // Horizons are 2k - 1. All up to low are refuted.
+        let mut low = 0;
+        let mut share = 50_000;
+        loop {
+            // The largest k not reached with this share.
+            let mut short = low;
+            self.budget = budget;
+            if let Some(n) = best {
+                match self.refine(root, n, share) {
+                    Ok(n) => best = Some(n),
+                    Err(Stop) => return (best, false),
+                }
+            }
+            loop {
+                let goal = best.map_or(upper.div_ceil(2), |n| n.div_ceil(2) - 1);
+                if low >= goal {
+                    self.budget = budget;
+                    return (best, true);
+                }
+                if short >= goal {
+                    break;
+                }
+                let k = guess
+                    .take()
+                    .map(|n| n.div_ceil(2))
+                    .filter(|k| (short + 1..=goal).contains(k))
+                    .unwrap_or(short + ((goal - short) * 3).div_ceil(4));
+                let h = 2 * k - 1;
+                self.budget = budget.min(self.nodes.saturating_add(share));
+                match self.within(root, h) {
+                    Ok(true) => {
+                        // The strategy found is often shorter than h. A
+                        // lost table entry could hide a reply, so ask again.
+                        let n = self.longest(&mut root.clone(), h, &mut FastMap::default());
+                        best = Some(h);
+                        if n < h && 2 * low < n {
+                            self.budget = budget.min(self.nodes.saturating_add(share));
+                            if let Ok(true) = self.within(root, n) {
+                                best = Some(n);
+                            }
+                        }
+                    }
+                    Ok(false) => (low, short) = (k, k),
+                    Err(Stop) if self.nodes >= self.budget && self.budget < budget => short = k,
+                    Err(Stop) => {
+                        self.budget = budget;
+                        return (best, false);
+                    }
+                }
+            }
+            share *= 4;
+        }
+    }
+
+    /// A line of exactly h plies through the proof that leaves the attacker
+    /// nothing in hand: proven attacks, and replies that are not known to be
+    /// mated sooner. Ties follow the hint.
+    pub fn line(&mut self, root: &Board, h: u16, hint: &[Move], nodes: u64) -> Option<Vec<Move>> {
+        let budget = self.budget;
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        let mut probe = 20_000;
+        let mut found = None;
+        // Moves left open by a small probe may hide the only clean line.
+        while found.is_none() && self.nodes < end && probe <= nodes {
+            let mut line = vec![];
+            self.path.clear();
+            self.budget = end;
+            let mut b = root.clone();
+            if self.walk(&mut b, h, hint, probe, &mut line, &mut Default::default()) {
+                found = Some(line);
+            }
+            probe *= 5;
+        }
+        self.budget = budget;
+        found
+    }
+
+    /// A line two plies below the length h, for when every line of h plies
+    /// leaves the attacker a piece. By convention such a defence is passed
+    /// over for the best one that leaves nothing. The attacks still mate
+    /// within h, and the defender gives up the two plies as late as possible.
+    pub fn conceded(
+        &mut self,
+        root: &Board,
+        h: u16,
+        hint: &[Move],
+        nodes: u64,
+    ) -> Option<Vec<Move>> {
+        let budget = self.budget;
+        self.budget = budget.min(self.nodes.saturating_add(nodes));
+        let mut line = vec![];
+        let mut dead = Default::default();
+        let found = self.concede(&mut root.clone(), h, hint, &mut line, &mut dead);
+        self.path.clear();
+        self.budget = budget;
+        found.then_some(line)
+    }
+
+    fn concede(
+        &mut self,
+        b: &mut Board,
+        h: u16,
+        hint: &[Move],
+        line: &mut Vec<Move>,
+        dead: &mut std::collections::HashSet<(u64, u16)>,
+    ) -> bool {
+        const PROBE: u64 = 100_000;
+        if h < 4 || self.nodes >= self.budget || !dead.insert((b.hash, h)) {
+            return false;
+        }
+        let attacks = b.turn == self.attacker;
+        let mut moves;
+        if attacks {
+            moves = self.checks(b);
+        } else {
+            let mut blocks = vec![];
+            moves = vec![];
+            evasion_moves_into(b, &mut moves, &mut blocks);
+            moves.append(&mut blocks);
+        }
+        let next = hint.get(line.len()).copied();
+        moves.sort_by_key(|m| Some(*m) != next);
+        moves.retain(|&m| self.asked(b, m, h - 1, PROBE) == Some(true));
+        let mut sooner = vec![];
+        for m in moves {
+            if !attacks && self.asked(b, m, h - 3, PROBE) == Some(true) {
+                sooner.push(m);
+                continue;
+            }
+            let undo = b.make_move(m);
+            line.push(m);
+            let found = self.concede(b, h - 1, hint, line, dead);
+            b.unmake_move(m, undo);
+            if found {
+                return true;
+            }
+            line.pop();
+        }
+        for m in sooner {
+            if h > 5 && self.asked(b, m, h - 5, PROBE) == Some(true) {
+                continue;
+            }
+            let rest = hint.get(line.len() + 1..).unwrap_or(&[]);
+            if let Some(tail) = self.line(&b.apply(m), h - 3, rest, 5 * PROBE) {
+                line.push(m);
+                line.extend(tail);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// The line with its checks replaced by the usual choice among equals: a
+    /// piece that can promote does, and a rook, bishop or lance is dropped as
+    /// near to the king as possible. The rest is settled again after each
+    /// change. A promotion is also taken without proof if it cannot matter.
+    pub fn usual(&mut self, root: &Board, line: &[Move], nodes: u64) -> Vec<Move> {
+        let mut line = line.to_vec();
+        let mut b = root.clone();
+        for i in 0..line.len() {
+            let h = (line.len() - i) as u16;
+            let twins = if i % 2 == 0 {
+                self.twins(&b, line[i])
+            } else {
+                vec![]
+            };
+            for twin in twins {
+                let child = b.apply(twin);
+                let asked = self.asked(&mut b, twin, h - 1, nodes);
+                let tail = match asked {
+                    Some(true) => self.line(&child, h - 1, &line[i + 1..], nodes),
+                    None if twin.promote => {
+                        // Taken at once, the piece is the same again. A rook,
+                        // bishop or pawn only gains moves. Whether another
+                        // reply lasts longer is left to the variations.
+                        let same = line.get(i + 1).is_some_and(|m| m.to == twin.to);
+                        let kind = twin.from.and_then(|f| b.squares[f as usize]);
+                        let gains = kind.is_some_and(|p| {
+                            matches!(
+                                p.kind,
+                                PieceKind::Rook | PieceKind::Bishop | PieceKind::Pawn
+                            )
+                        });
+                        (same || gains)
+                            .then(|| self.follow(&child, twin.to, &line[i + 1..]))
+                            .flatten()
+                    }
+                    _ => None,
+                };
+                if let Some(tail) = tail {
+                    line.truncate(i);
+                    line.push(twin);
+                    line.extend(tail);
+                    break;
+                }
+            }
+            b.make_move(line[i]);
+        }
+        line
+    }
+
+    // The checks to be preferred to m if they are as good, best first. A
+    // piece that slides goes no farther than it has to.
+    fn twins(&self, b: &Board, m: Move) -> Vec<Move> {
+        let king = b.king_sq(b.turn.opp()).unwrap_or(m.to);
+        let near = |from: Square| {
+            let (file, rank) = (file_of(from), rank_of(from));
+            let (x, y) = (file_of(m.to) - file, rank_of(m.to) - rank);
+            let far = x.abs().max(y.abs());
+            let slides = x == 0 || y == 0 || x.abs() == y.abs();
+            (1..if slides { far } else { 0 })
+                .filter_map(move |i| make_sq(file + i * x.signum(), rank + i * y.signum()))
+        };
+        let promoted = Move { promote: true, ..m };
+        let mut wanted: Vec<Move> = match (m.from, m.drop_kind) {
+            (None, Some(PieceKind::Rook | PieceKind::Bishop | PieceKind::Lance)) => {
+                near(king).map(|to| Move { to, ..m }).collect()
+            }
+            (Some(from), _) => near(from)
+                .flat_map(|to| [Move { to, ..promoted }, Move { to, ..m }])
+                .collect(),
+            _ => vec![],
+        };
+        if m.from.is_some() && !m.promote {
+            wanted.push(promoted);
+        }
+        wanted.dedup();
+        if wanted.is_empty() {
+            return vec![];
+        }
+        let checks = self.checks(b);
+        wanted.into_iter().filter(|t| checks.contains(t)).collect()
+    }
+
+    // The moves of tail from b, where the piece on at has already promoted.
+    // None unless they still end in mate with nothing left in hand.
+    fn follow(&mut self, b: &Board, mut at: Square, tail: &[Move]) -> Option<Vec<Move>> {
+        let mut b = b.clone();
+        let mut out = vec![];
+        let mut alive = true;
+        for &m in tail {
+            let mut m = m;
+            if alive && m.from == Some(at) {
+                m.promote = false;
+                at = m.to;
+            } else if m.to == at {
+                alive = false;
+            }
+            let legal = if b.turn == self.attacker {
+                self.checks(&b).contains(&m)
+            } else {
+                let (mut real, mut blocks) = (vec![], vec![]);
+                evasion_moves_into(&b, &mut real, &mut blocks);
+                real.contains(&m) || blocks.contains(&m)
+            };
+            if !legal {
+                return None;
+            }
+            b.make_move(m);
+            out.push(m);
+        }
+        let over = b.turn != self.attacker && self.finished(&b).ok()?;
+        (over && b.hand(self.attacker).iter().all(|&n| n == 0)).then_some(out)
+    }
+
+    fn checks(&self, b: &Board) -> Vec<Move> {
+        let mut moves = vec![];
+        checking_moves_into(b, &mut moves);
+        moves
+    }
+
+    fn walk(
+        &mut self,
+        b: &mut Board,
+        h: u16,
+        hint: &[Move],
+        probe: u64,
+        line: &mut Vec<Move>,
+        dead: &mut std::collections::HashSet<(u64, u16)>,
+    ) -> bool {
+        if h == 0 {
+            return b.hand(self.attacker).iter().all(|&n| n == 0);
+        }
+        if dead.contains(&(b.hash, h)) {
+            return false;
+        }
+        // Smaller is better. Unproven attacks are only tried last.
+        let mut rated = vec![];
+        let next = hint.get(line.len()).copied();
+        if b.turn == self.attacker {
+            let moves = self.checks(b);
+            for &m in &moves {
+                let twin = Move { promote: true, ..m };
+                let twin = !m.promote && moves.contains(&twin);
+                match self.known(b, m, h - 1) {
+                    Some(true) => rated.push((u8::from(twin), m)),
+                    Some(false) => {}
+                    None => rated.push((2 + u8::from(twin), m)),
+                }
+            }
+            // A piece promotes unless that spoils the mate.
+            for i in 0..rated.len() {
+                let (r, m) = rated[i];
+                let twin = Move { promote: true, ..m };
+                if r == 1 && self.asked(b, twin, h - 1, 10 * probe) == Some(true) {
+                    if let Some(x) = rated.iter_mut().find(|x| x.1 == twin) {
+                        x.0 = 0;
+                    }
+                }
+            }
+        } else {
+            let (mut moves, mut blocks) = (vec![], vec![]);
+            evasion_moves_into(b, &mut moves, &mut blocks);
+            moves.extend(blocks);
+            moves.sort_by_key(|&m| Some(m) != next);
+            for m in moves {
+                if self.asked(b, m, h - 1, probe) != Some(true) {
+                    continue;
+                }
+                let sooner = if h < 3 {
+                    Some(false)
+                } else {
+                    self.asked(b, m, h - 3, probe)
+                };
+                match sooner {
+                    Some(true) => {}
+                    // As good as any: no need to look at the others first.
+                    Some(false) => {
+                        if self.step(b, m, h, hint, probe, line, dead) {
+                            return true;
+                        }
+                    }
+                    None => rated.push((1, m)),
+                }
+            }
+        }
+        rated.sort_by_key(|x| (x.0, Some(x.1) != next));
+        for (r, m) in rated {
+            if b.turn == self.attacker && r > 1 && self.asked(b, m, h - 1, probe) != Some(true) {
+                continue;
+            }
+            if self.step(b, m, h, hint, probe, line, dead) {
+                return true;
+            }
+        }
+        dead.insert((b.hash, h));
+        false
+    }
+
+    // Goes on with m. The line keeps it only if that succeeds.
+    #[allow(clippy::too_many_arguments)]
+    fn step(
+        &mut self,
+        b: &mut Board,
+        m: Move,
+        h: u16,
+        hint: &[Move],
+        probe: u64,
+        line: &mut Vec<Move>,
+        dead: &mut std::collections::HashSet<(u64, u16)>,
+    ) -> bool {
+        let undo = b.make_move(m);
+        line.push(m);
+        let found = self.walk(b, h - 1, hint, probe, line, dead);
+        b.unmake_move(m, undo);
+        if !found {
+            line.pop();
+        }
+        found
+    }
+
+    fn after<T>(
+        &mut self,
+        b: &mut Board,
+        m: Move,
+        f: impl FnOnce(&mut Self, &mut Board) -> Step<T>,
+    ) -> Step<T> {
+        let undo = b.make_move(m);
+        let r = f(self, b);
+        b.unmake_move(m, undo);
+        r
+    }
+
+    // The first question about a reply that is still open.
+    fn settle(&mut self, b: &mut Board, m: Move, h: u16) -> Step<Reply> {
+        if h > 2 && self.after(b, m, |s, b| Ok(s.prove(b, h - 2)?.pn == 0))? {
+            let mut child = b.apply(m);
+            let n = self.longest(&mut child, h - 2, &mut FastMap::default());
+            return Ok(Reply::Shorter(n));
+        }
+        if self.after(b, m, |s, b| Ok(s.prove(b, h)?.pn == 0))? {
+            return Ok(Reply::Equal);
+        }
+        Ok(if self.answered(b, m, h + 1)? {
+            Reply::Futile
+        } else {
+            Reply::Longer
+        })
+    }
+
+    // Is the block m, which outlasts h, skipped by the profile at node b?
+    fn answered(&mut self, b: &mut Board, m: Move, h: u16) -> Step<bool> {
+        let (mut real, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut real, &mut blocks);
+        if !blocks.contains(&m) || !self.folds(&real) {
+            return Ok(false);
+        }
+        for &r in &real {
+            if !self.after(b, r, |s, b| Ok(s.prove(b, h - 1)?.pn == 0))? {
+                return Ok(false);
+            }
+        }
+        let base = self.baseline(b, &real, h)?;
+        if self.taken(b, m, base)?.pn == 0 {
+            return Ok(true);
+        }
+        if self.policy != Profile::MidV3 {
+            return Ok(false);
+        }
+        let kids: Vec<Child> = blocks
+            .iter()
+            .map(|&m| Child {
+                mv: m,
+                key: self.child_key(b, m),
+                res: LOST,
+                group: 0,
+                block: true,
+                pending: false,
+            })
+            .collect();
+        let j = blocks.iter().position(|&x| x == m).expect("a block of b");
+        Ok(self.raise(b, &kids, j, base, h)?.pn == 0)
+    }
+
+    fn folds(&self, real: &[Move]) -> bool {
+        match self.policy {
+            Profile::Strict | Profile::TailV1 => false,
+            Profile::MidV1 | Profile::MidV2 => !real.is_empty(),
+            Profile::MidV3 => true,
+        }
+    }
+
+    // All optimal lines from b, mated in exactly h plies. Each line is
+    // complete by itself, so an interrupted call leaves valid lines.
+    fn gather(
+        &mut self,
+        b: &mut Board,
+        h: u16,
+        prefix: &mut Vec<Move>,
+        barren: &mut std::collections::HashSet<(u64, u16)>,
+        out: &mut std::collections::BTreeSet<Vec<String>>,
+    ) -> Step<bool> {
+        self.tick()?;
+        if h == 0 {
+            if b.hand(self.attacker).iter().all(|&n| n == 0) {
+                out.insert(prefix.iter().map(Move::to_usi).collect());
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        if barren.contains(&(b.hash, h)) {
+            return Ok(false);
+        }
+        // The size of out does not tell: an earlier try may have left lines.
+        let (mut any, attack) = (false, b.turn == self.attacker);
+        let mut moves = vec![];
+        if attack {
+            checking_moves_into(b, &mut moves);
+        } else {
+            let mut blocks = vec![];
+            evasion_moves_into(b, &mut moves, &mut blocks);
+            moves.extend(blocks);
+        }
+        for m in moves {
+            let kept = self.after(b, m, |s, b| {
+                Ok(s.prove(b, h - 1)?.pn == 0 && (attack || h < 3 || s.prove(b, h - 3)?.pn != 0))
+            })?;
+            if kept {
+                prefix.push(m);
+                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, out))?;
+                prefix.pop();
+            }
+        }
+        if !any {
+            barren.insert((b.hash, h));
+        }
+        Ok(any)
+    }
+
+    /// Every clean line of exactly h plies, or None if the limits run out.
+    pub fn all(&mut self, root: &Board, h: u16) -> Option<std::collections::BTreeSet<Vec<String>>> {
+        let mut out = Default::default();
+        self.path.clear();
+        self.gather(
+            &mut root.clone(),
+            h,
+            &mut vec![],
+            &mut Default::default(),
+            &mut out,
+        )
+        .ok()?;
+        Some(out)
+    }
+
+    /// Coequal variations of a line, like [`crate::pvs::review`], with every
+    /// question answered by this search. The allowance of an open reply
+    /// doubles each round, and the table keeps what was learnt.
+    pub fn variations(&mut self, root: &Board, line: &[Move], nodes: u64) -> Variations {
+        let plies = line.len() as u16;
+        let mut boards = vec![root.clone()];
+        for &m in line {
+            boards.push(boards[boards.len() - 1].apply(m));
+        }
+        let mut out = Variations::default();
+        if boards[line.len()]
+            .hand(self.attacker)
+            .iter()
+            .all(|&n| n == 0)
+        {
+            out.lines.insert(line.iter().map(Move::to_usi).collect());
+        }
+        let mut todo = vec![];
+        for i in (1..line.len()).step_by(2).rev() {
+            let (mut real, mut blocks) = (vec![], vec![]);
+            evasion_moves_into(&boards[i], &mut real, &mut blocks);
+            real.extend(blocks);
+            for m in real {
+                if m != line[i] && !boards[..=i].contains(&boards[i].apply(m)) {
+                    todo.push((i, m));
+                }
+            }
+        }
+        let start = self.nodes;
+        let budget = self.budget;
+        let end = budget.min(start.saturating_add(nodes));
+        let mut share = 4096;
+        while !todo.is_empty() && self.nodes < end {
+            out.rounds = out.rounds.saturating_add(1);
+            let mut open = vec![];
+            for (i, m) in todo {
+                if self.nodes >= end {
+                    open.push((i, m));
+                    continue;
+                }
+                self.path.clear();
+                self.budget = end.min(self.nodes.saturating_add(share));
+                let h = plies - i as u16 - 1;
+                match self.settle(&mut boards[i].clone(), m, h) {
+                    Ok(Reply::Equal) => {
+                        let mut prefix = line[..i].to_vec();
+                        prefix.push(m);
+                        let mut b = boards[i].apply(m);
+                        let r = self.gather(
+                            &mut b,
+                            h,
+                            &mut prefix,
+                            &mut Default::default(),
+                            &mut out.lines,
+                        );
+                        if r.is_err() {
+                            open.push((i, m));
+                        }
+                    }
+                    Ok(reply) => out.replies.push((i, m, reply)),
+                    Err(Stop) => open.push((i, m)),
+                }
+            }
+            todo = open;
+            share = share.saturating_mul(2);
+        }
+        self.path.clear();
+        self.budget = budget;
+        out.open = todo;
+        out.nodes = self.nodes - start;
+        out
+    }
+
+    fn tick(&mut self) -> Step<()> {
+        self.nodes += 1;
+        if self.nodes >= self.budget
+            || self.nodes.is_multiple_of(1024) && self.deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            return Err(Stop);
+        }
+        Ok(())
+    }
+
+    // ---- table ----
+
+    fn key(&self, b: &Board) -> Key {
+        Key(
+            b.board_hash,
+            b.board_hash2 as u32,
+            pack_hand(b.hand(self.attacker)),
+        )
+    }
+
+    fn child_key(&self, b: &Board, m: Move) -> Key {
+        let (_, k, k2, captured) = b.peek_move_hashes(m);
+        let mut hand = *b.hand(self.attacker);
+        if b.turn == self.attacker {
+            if let Some(kind) = m.drop_kind.and_then(PieceKind::as_hand_kind) {
+                hand[kind as usize] -= 1;
+            } else if let Some(kind) = captured.and_then(|p| p.kind.as_hand_kind()) {
+                hand[kind as usize] += 1;
+            }
+        }
+        Key(k, k2 as u32, pack_hand(&hand))
+    }
+
+    fn place(&self, k: Key) -> (usize, u32) {
+        ((k.0 >> 8) as usize & self.mask, (k.0 >> 32) as u32 | 1)
+    }
+
+    #[inline]
+    fn fetch(&self, k: Key) {
+        let (i, _) = self.place(k);
+        rust_tsume::tt_dfpn::prefetch(std::ptr::from_ref(&self.tags[i]).cast());
+        rust_tsume::tt_dfpn::prefetch(std::ptr::from_ref(&self.table[i]).cast());
+    }
+
+    /// Largest horizon refuted for exactly this position.
+    fn refuted(&self, k: Key) -> i16 {
+        let (i, tag) = self.place(k);
+        (0..WAYS)
+            .filter(|&j| self.tags[i][j] == tag)
+            .map(|j| &self.table[i][j])
+            .filter(|s| s.key == k.0 && s.key2 == k.1 && s.hand == k.2)
+            .map(|s| s.refuted)
+            .max()
+            .unwrap_or(-1)
+    }
+
+    // Has the test for a mate at once not failed yet?
+    fn unfinished(&self, k: Key) -> bool {
+        self.look(k, 0).is_none_or(|r| r.dn != 0)
+    }
+
+    fn look(&self, k: Key, h: u16) -> Option<Res> {
+        let h = h as i16;
+        let (i, tag) = self.place(k);
+        let mut found = None;
+        let mut near = i16::MAX;
+        for j in 0..WAYS {
+            if self.tags[i][j] != tag {
+                continue;
+            }
+            let s = &self.table[i][j];
+            if s.key != k.0 || s.key2 != k.1 {
+                continue;
+            }
+            if s.hand == k.2 {
+                if h >= s.proven {
+                    return Some(Res {
+                        mono: h >= s.up,
+                        ..WON
+                    });
+                }
+                if h <= s.refuted {
+                    return Some(Res {
+                        mono: h <= s.low,
+                        ..LOST
+                    });
+                }
+                if s.h == h {
+                    found = Some(open(s.pn, s.dn));
+                    near = 0;
+                } else if s.h >= 0 && (s.h - h).abs() < near {
+                    // Estimates at another horizon are a better start than
+                    // none, but only at half their weight.
+                    near = (s.h - h).abs();
+                    found = Some(open(1 + (s.pn - 1) / 2, 1 + (s.dn - 1) / 2));
+                }
+            } else if self.dominance {
+                if h >= s.up && hand_geq(k.2, s.hand) {
+                    return Some(WON);
+                }
+                if h <= s.low && hand_geq(s.hand, k.2) {
+                    return Some(LOST);
+                }
+            }
+        }
+        found
+    }
+
+    fn store(&mut self, k: Key, h: u16, r: Res, work: u64) {
+        if r.dn == 0 && r.rep != FREE {
+            return;
+        }
+        let h = h as i16;
+        let work = work.min(u32::MAX as u64) as u32;
+        let (i, tag) = self.place(k);
+        let set = &mut self.table[i];
+        let mut same = None;
+        let mut victim = 0;
+        for j in 0..WAYS {
+            let s = &set[j];
+            if self.tags[i][j] == tag
+                && s.key == k.0
+                && s.key2 == k.1
+                && s.hand == k.2
+                && (s.h == h || same.is_none() && (r.pn == 0 || r.dn == 0))
+            {
+                same = Some(j);
+            }
+            let free = |j: usize| self.tags[i][j] == 0;
+            if !free(victim) && (free(j) || s.work < set[victim].work) {
+                victim = j;
+            }
+        }
+        let j = same.unwrap_or_else(|| {
+            self.tags[i][victim] = tag;
+            set[victim] = Slot {
+                key: k.0,
+                key2: k.1,
+                hand: k.2,
+                ..EMPTY
+            };
+            victim
+        });
+        let s = &mut set[j];
+        s.work = s.work.saturating_add(work);
+        if r.pn == 0 {
+            s.proven = s.proven.min(h);
+            if r.mono {
+                s.up = s.up.min(h);
+            }
+        } else if r.dn == 0 {
+            s.refuted = s.refuted.max(h);
+            if r.mono {
+                s.low = s.low.max(h);
+            }
+        } else {
+            (s.h, s.pn, s.dn) = (h, r.pn, r.dn);
+        }
+    }
+
+    // ---- rules ----
+
+    // A defender node with no moves but blocks: mate if every block can be
+    // taken with check into another such node. Each pair gains a piece, so
+    // the result does not depend on the path.
+    fn tail(&mut self, b: &Board, blocks: &[Move]) -> Step<bool> {
+        if self.policy == Profile::Strict {
+            return Ok(blocks.is_empty());
+        }
+        if blocks.is_empty() {
+            return Ok(true);
+        }
+        let id = b.position_key();
+        let id = id.0 ^ id.1.rotate_left(17);
+        if let Some(&known) = self.tails.get(&id) {
+            return Ok(known);
+        }
+        let mut result = true;
+        for &m in blocks {
+            self.tick()?;
+            let after = b.apply(m);
+            let mut found = false;
+            for c in captures_on(&after, m.to) {
+                let next = after.apply(c);
+                if !in_check(&next, next.turn) {
+                    continue;
+                }
+                let (mut real, mut more) = (vec![], vec![]);
+                evasion_moves_into(&next, &mut real, &mut more);
+                if real.is_empty() && self.tail(&next, &more)? {
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
+                result = false;
+                break;
+            }
+        }
+        if self.tails.len() < 1 << 22 {
+            self.tails.insert(id, result);
+        }
+        Ok(result)
+    }
+
+    // Boards after taking the block on m.to with check, together with the
+    // hand the profile assumes for the rest of the test.
+    fn recaptures(&self, after: &Board, m: Move) -> Vec<Board> {
+        let mut out = vec![];
+        for c in captures_on(after, m.to) {
+            let mut child = after.apply(c);
+            if !in_check(&child, child.turn) {
+                continue;
+            }
+            if self.policy != Profile::MidV1 {
+                let kind = after.squares[m.to as usize]
+                    .and_then(|p| p.kind.as_hand_kind())
+                    .expect("a recapture takes the blocking piece")
+                    as usize;
+                child.hand_mut(self.attacker)[kind] -= 1;
+                child.hand_mut(self.attacker.opp())[kind] += 1;
+                child.hash = child.compute_hash();
+            }
+            out.push(child);
+        }
+        out
+    }
+
+    // ---- search ----
+
+    fn prove(&mut self, b: &mut Board, h: u16) -> Step<Res> {
+        let k = self.key(b);
+        if let Some(r) = self.look(k, h).filter(|r| r.pn == 0 || r.dn == 0) {
+            return Ok(r);
+        }
+        self.visit(b, k, h, INF, INF)
+    }
+
+    fn visit(&mut self, b: &mut Board, k: Key, h: u16, tp: u32, td: u32) -> Step<Res> {
+        let before = self.nodes;
+        let r = if b.turn == self.attacker {
+            self.attack(b, h, tp, td)?
+        } else {
+            self.defend(b, k, h, tp, td)?
+        };
+        self.store(k, h, r, self.nodes - before);
+        if r.pn == 0 && h > 1 {
+            let n = self.tight(b, h);
+            if n < h {
+                self.store(k, n, Res { mono: false, ..WON }, 0);
+            }
+        }
+        Ok(r)
+    }
+
+    // A horizon the entries of the next positions prove for b, at most h.
+    fn tight(&self, b: &mut Board, h: u16) -> u16 {
+        if b.turn == self.attacker {
+            return self.quickest(b, h).map_or(h, |x| x.0 + 1);
+        }
+        let (mut real, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut real, &mut blocks);
+        real.extend(blocks);
+        let mut n = 0;
+        for m in real {
+            match self.least(self.child_key(b, m), h - 1) {
+                Some(d) => n = n.max(d + 1),
+                None => return h,
+            }
+        }
+        n
+    }
+
+    // Starting estimate for a check: the replies left to prove. All blocks
+    // count as one, since most of them fall to the same recapture.
+    fn guess(&mut self, b: &mut Board, m: Move, key: Key) -> Res {
+        let undo = b.make_move(m);
+        let (real, squares) = count_evasions(b);
+        b.unmake_move(m, undo);
+        match real + squares.min(1) {
+            0 => {
+                self.store(key, 0, WON, 1);
+                WON
+            }
+            n => open(n, 1),
+        }
+    }
+
+    fn take_children(&mut self) -> Vec<Child> {
+        let mut v = self.children.pop().unwrap_or_default();
+        v.clear();
+        v
+    }
+    fn take_moves(&mut self) -> Vec<Move> {
+        let mut v = self.moves.pop().unwrap_or_default();
+        v.clear();
+        v
+    }
+
+    fn attack(&mut self, b: &mut Board, h: u16, tp: u32, td: u32) -> Step<Res> {
+        self.tick()?;
+        if h == 0 {
+            return Ok(LOST);
+        }
+        let mut moves = self.take_moves();
+        checking_moves_into(b, &mut moves);
+        if h == 1 {
+            let mut res = LOST;
+            for &m in &moves {
+                let undo = b.make_move(m);
+                let won = self.finished(b);
+                b.unmake_move(m, undo);
+                if won? {
+                    res = WON;
+                    break;
+                }
+            }
+            self.moves.push(moves);
+            return Ok(res);
+        }
+        let mut kids = self.take_children();
+        for &m in &moves {
+            let key = self.child_key(b, m);
+            self.fetch(key);
+            let group = m.from.map_or(1000 + u16::from(m.to), |f| {
+                u16::from(f) * 81 + u16::from(m.to) + 2000
+            });
+            kids.push(Child {
+                mv: m,
+                key,
+                res: WON,
+                group,
+                block: false,
+                pending: false,
+            });
+        }
+        self.moves.push(moves);
+        for c in kids.iter_mut() {
+            c.res = self
+                .look(c.key, h - 1)
+                .unwrap_or_else(|| self.guess(b, c.mv, c.key));
+        }
+        let res = loop {
+            let (mut best, mut second) = (None::<usize>, INF);
+            // The hardest check to refute, plus one for every other.
+            let (mut count, mut most) = (0, 0);
+            let (mut rep, mut mono) = (FREE, true);
+            let mut i = 0;
+            while i < kids.len() {
+                // Promotions and drops on one square count once.
+                let g = kids[i].group;
+                let mut top = 0;
+                while i < kids.len() && kids[i].group == g {
+                    let r = kids[i].res;
+                    if r.dn == 0 {
+                        rep = rep.min(r.rep);
+                        mono &= r.mono;
+                    }
+                    top = top.max(r.dn);
+                    match best {
+                        Some(j) if kids[j].res.pn <= r.pn => second = second.min(r.pn),
+                        _ => {
+                            if let Some(j) = best {
+                                second = kids[j].res.pn;
+                            }
+                            best = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                count += u32::from(top > 0);
+                most = most.max(top);
+            }
+            let dn = (most + count.saturating_sub(1)).min(INF);
+            let Some(j) = best else {
+                break LOST;
+            };
+            let pn = kids[j].res.pn;
+            if pn == 0 {
+                break kids[j].res;
+            }
+            if dn == 0 {
+                break Res { rep, mono, ..LOST };
+            }
+            if pn >= tp || dn >= td {
+                break open(pn, dn);
+            }
+            let c = kids[j];
+            let np = tp.min(second.saturating_add(1 + second / 4));
+            let nd = if td >= INF { INF } else { td - dn + c.res.dn };
+            let undo = b.make_move(c.mv);
+            let r = self.visit(b, c.key, h - 1, np, nd);
+            b.unmake_move(c.mv, undo);
+            kids[j].res = r?;
+        };
+        self.children.push(kids);
+        Ok(res)
+    }
+
+    // Defender to move with no plies left.
+    fn finished(&mut self, b: &Board) -> Step<bool> {
+        self.tick()?;
+        let (n, s) = count_evasions(b);
+        if n + s == 0 || n > 0 {
+            return Ok(n == 0);
+        }
+        let mut real = self.take_moves();
+        let mut blocks = self.take_moves();
+        evasion_moves_into(b, &mut real, &mut blocks);
+        let r = if real.is_empty() {
+            self.tail(b, &blocks)
+        } else {
+            Ok(false)
+        };
+        self.moves.push(real);
+        self.moves.push(blocks);
+        r
+    }
+
+    fn defend(&mut self, b: &mut Board, k: Key, h: u16, tp: u32, td: u32) -> Step<Res> {
+        // Only a chain of free pairs keeps the horizon, so nothing below the
+        // last entry with another horizon can recur.
+        for (i, e) in self.path.iter().enumerate().rev() {
+            if e.1 != h {
+                break;
+            }
+            if e.0 == k {
+                return Ok(Res { rep: i, ..LOST });
+            }
+        }
+        let at = self.path.len();
+        self.path.push((k, h));
+        let r = self.replies(b, k, h, tp, td);
+        self.path.truncate(at);
+        let mut r = r?;
+        if r.rep != FREE && r.rep >= at {
+            r.rep = FREE;
+        }
+        Ok(r)
+    }
+
+    fn replies(&mut self, b: &mut Board, k: Key, h: u16, tp: u32, td: u32) -> Step<Res> {
+        self.tick()?;
+        let mut real = self.take_moves();
+        let mut blocks = self.take_moves();
+        evasion_moves_into(b, &mut real, &mut blocks);
+        let folds = !blocks.is_empty() && self.folds(&real);
+        let done = if real.is_empty() && self.unfinished(k) && self.tail(b, &blocks)? {
+            // Mate at once: valid for every horizon.
+            self.store(k, 0, WON, 1);
+            Some(WON)
+        } else if h == 0 {
+            Some(LOST)
+        } else {
+            None
+        };
+        if let Some(r) = done {
+            self.moves.push(real);
+            self.moves.push(blocks);
+            return Ok(r);
+        }
+        let mut kids = self.take_children();
+        for (i, &m) in real.iter().enumerate() {
+            let key = self.child_key(b, m);
+            let res = self.look(key, h - 1).unwrap_or(open(1, 1));
+            kids.push(Child {
+                mv: m,
+                key,
+                res,
+                group: i as u16,
+                block: false,
+                pending: false,
+            });
+        }
+        blocks.sort_by_key(|m| m.to);
+        let mut limit = h;
+        for &m in &blocks {
+            let key = self.child_key(b, m);
+            let mut c = Child {
+                mv: m,
+                key,
+                res: WON,
+                group: 1000 + u16::from(m.to),
+                block: folds,
+                pending: false,
+            };
+            c.res = if folds {
+                self.block_look(&mut c, h, limit)
+            } else {
+                self.look(key, h - 1).unwrap_or(open(1, 1))
+            };
+            kids.push(c);
+        }
+        let mut settled = false;
+        let res = loop {
+            let (mut best, mut second) = (None::<usize>, INF);
+            let mut pn = 0u32;
+            let mut i = 0;
+            while i < kids.len() {
+                let g = kids[i].group;
+                let mut top = 0;
+                while i < kids.len() && kids[i].group == g {
+                    let r = kids[i].res;
+                    top = top.max(r.pn);
+                    match best {
+                        Some(j) if kids[j].res.dn <= r.dn => second = second.min(r.dn),
+                        _ => {
+                            if let Some(j) = best {
+                                second = kids[j].res.dn;
+                            }
+                            best = Some(i);
+                        }
+                    }
+                    i += 1;
+                }
+                pn = (pn + top).min(INF);
+            }
+            let j = best.expect("a defender node with replies");
+            let dn = kids[j].res.dn;
+            if dn == 0 {
+                if !settled || self.policy != Profile::MidV3 || !kids[j].block {
+                    break kids[j].res;
+                }
+                // Taking this block fails at the present allowance, but a
+                // block that is not futile may raise it.
+                let r = self.raise(b, &kids, j, limit, h)?;
+                if r.pn != 0 {
+                    break r;
+                }
+                kids[j].res = r;
+                continue;
+            }
+            if pn == 0 {
+                if settled || !kids.iter().any(|c| c.pending) {
+                    let mono = kids.iter().all(|c| c.res.mono);
+                    break Res { mono, ..WON };
+                }
+                // The non-blocks are mated and every other block can be
+                // taken in time. Now the exact allowance decides.
+                settled = true;
+                let base = self.baseline(b, &real, h)?;
+                if base == h {
+                    break Res { mono: false, ..WON };
+                }
+                limit = base;
+                for c in kids.iter_mut().filter(|c| c.pending) {
+                    c.pending = false;
+                    c.res = self.block_look(c, h, limit);
+                }
+                continue;
+            }
+            if pn >= tp || dn >= td {
+                break open(pn, dn);
+            }
+            let mut c = kids[j];
+            let nd = td.min(second.saturating_add(1 + second / 4));
+            let top = if c.group < 1000 {
+                c.res.pn
+            } else {
+                kids.iter()
+                    .filter(|x| x.group == c.group)
+                    .map(|x| x.res.pn)
+                    .max()
+                    .unwrap_or(0)
+            };
+            let np = if tp >= INF { INF } else { tp - pn + top };
+            if c.block {
+                let taken;
+                (c.res, taken) = self.block(b, c.mv, c.key, h, limit, np, nd)?;
+                c.pending = taken && !settled;
+                if taken && c.mv.from.is_none() && self.policy != Profile::MidV1 {
+                    // The profile hands the piece back, so every drop on
+                    // this square leads to the same position once taken.
+                    for x in kids.iter_mut().filter(|x| x.group == c.group) {
+                        if x.mv.from.is_none() && x.res.pn != 0 {
+                            x.res = c.res;
+                            x.pending = c.pending;
+                        }
+                    }
+                }
+            } else {
+                let undo = b.make_move(c.mv);
+                let r = self.visit(b, c.key, h - 1, np, nd);
+                b.unmake_move(c.mv, undo);
+                c.res = r?;
+            }
+            kids[j] = c;
+        };
+        self.children.push(kids);
+        self.moves.push(real);
+        self.moves.push(blocks);
+        Ok(res)
+    }
+
+    fn block_salt(m: Move, limit: u16) -> u64 {
+        let from = m
+            .from
+            .map_or(81 + m.drop_kind.map_or(0, |k| k as u64), u64::from);
+        (from * 2 + u64::from(m.promote)) * 4096 + u64::from(limit) + 1
+    }
+
+    fn block_look(&self, c: &mut Child, h: u16, limit: u16) -> Res {
+        let main = self.look(c.key, h - 1);
+        if let Some(r) = main {
+            if r.pn == 0 {
+                return r;
+            }
+        }
+        let r = self.look(c.key.salted(Self::block_salt(c.mv, limit)), h);
+        if let Some(r) = r {
+            c.pending = r.pn == 0;
+            return r;
+        }
+        open(1, 1)
+    }
+
+    // A block at b is answered if the mate behind it takes h-1 plies, or if
+    // taking it with check mates within limit (second value).
+    #[allow(clippy::too_many_arguments)]
+    fn block(
+        &mut self,
+        b: &mut Board,
+        m: Move,
+        key: Key,
+        h: u16,
+        limit: u16,
+        tp: u32,
+        td: u32,
+    ) -> Step<(Res, bool)> {
+        let before = self.nodes;
+        let undo = b.make_move(m);
+        let r = self.block_at(b, m, key, h, limit, tp, td, undo);
+        b.unmake_move(m, undo);
+        let r = r?;
+        self.store(
+            key.salted(Self::block_salt(m, limit)),
+            h,
+            r.0,
+            self.nodes - before,
+        );
+        Ok(r)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn block_at(
+        &mut self,
+        after: &mut Board,
+        m: Move,
+        key: Key,
+        h: u16,
+        limit: u16,
+        tp: u32,
+        td: u32,
+        undo: MoveUndo,
+    ) -> Step<(Res, bool)> {
+        self.tick()?;
+        let mut main = self.look(key, h - 1).unwrap_or(open(2, 1));
+        let mut takes = vec![];
+        // Taking is seldom needed and does not use up the horizon, so it is
+        // tried last. MidV1 gains the piece and needs it more often.
+        let late = if self.policy == Profile::MidV1 { 1 } else { 8 };
+        for board in self.recaptures(after, m) {
+            let k = self.key(&board);
+            let r = self.look(k, limit).unwrap_or(open(late, 1));
+            takes.push((board, k, r));
+        }
+        loop {
+            let mut pn = main.pn;
+            let mut dn = main.dn;
+            let mut rep = main.rep;
+            // Within the full horizon even a looser rule finds no mate.
+            let mut mono = main.mono && limit == h;
+            let mut best = usize::MAX;
+            let mut second = INF;
+            for (i, t) in takes.iter().enumerate() {
+                dn = (dn + t.2.dn).min(INF);
+                rep = rep.min(t.2.rep);
+                mono &= t.2.mono;
+                if t.2.pn <= pn {
+                    second = pn;
+                    pn = t.2.pn;
+                    best = i;
+                } else {
+                    second = second.min(t.2.pn);
+                }
+            }
+            if pn == 0 {
+                let taken = best != usize::MAX;
+                let mono = !taken && main.mono;
+                return Ok((Res { mono, ..WON }, taken));
+            }
+            if dn == 0 {
+                if self.policy == Profile::MidV3 {
+                    for t in &takes {
+                        if self.goes_back(after, &t.0, m, limit, undo)? {
+                            return Ok((Res { mono: false, ..WON }, true));
+                        }
+                    }
+                }
+                return Ok((Res { rep, mono, ..LOST }, false));
+            }
+            if pn >= tp || dn >= td {
+                return Ok((open(pn, dn), false));
+            }
+            let np = tp.min(second.saturating_add(1 + second / 4));
+            if best == usize::MAX {
+                let nd = if td >= INF { INF } else { td - dn + main.dn };
+                main = self.visit(after, key, h - 1, np, nd)?;
+            } else {
+                let (board, k, r) = &mut takes[best];
+                let nd = if td >= INF { INF } else { td - dn + r.dn };
+                *r = self.visit(board, *k, limit, np, nd)?;
+            }
+        }
+    }
+
+    // Longest non-block defence, given that all of them are mated within h.
+    fn baseline(&mut self, b: &mut Board, real: &[Move], h: u16) -> Step<u16> {
+        if real.is_empty() {
+            return Ok(0);
+        }
+        let mut order: Vec<(i16, Move)> = real
+            .iter()
+            .map(|&m| (-self.refuted(self.child_key(b, m)), m))
+            .collect();
+        order.sort_by_key(|x| x.0);
+        // A reply that lasts longer than n plies needs n + 2 of them.
+        let mut d = (3 - order[0].0).max(2) as u16;
+        for (_, m) in order {
+            if d >= h {
+                break;
+            }
+            let undo = b.make_move(m);
+            let r = (|| {
+                while d < h && self.prove(b, d - 1)?.pn != 0 {
+                    d += 2;
+                }
+                Ok(())
+            })();
+            b.unmake_move(m, undo);
+            r?;
+        }
+        Ok(d.min(h))
+    }
+
+    fn taken(&mut self, b: &mut Board, m: Move, d: u16) -> Step<Res> {
+        let key = self.child_key(b, m);
+        let salt = key.salted(Self::block_salt(m, d) + (1 << 40));
+        if let Some(r) = self.look(salt, d).filter(|r| r.pn == 0 || r.dn == 0) {
+            return Ok(r);
+        }
+        let before = self.nodes;
+        let undo = b.make_move(m);
+        let r = self.taken_at(b, m, d, undo);
+        b.unmake_move(m, undo);
+        let r = r?;
+        self.store(salt, d, r, self.nodes - before);
+        Ok(r)
+    }
+
+    fn taken_at(&mut self, after: &mut Board, m: Move, d: u16, undo: MoveUndo) -> Step<Res> {
+        let mut rep = FREE;
+        for mut board in self.recaptures(after, m) {
+            let r = self.prove(&mut board, d)?;
+            if r.pn == 0 {
+                return Ok(Res { mono: false, ..WON });
+            }
+            rep = rep.min(r.rep);
+        }
+        if self.policy == Profile::MidV3 {
+            for board in self.recaptures(after, m) {
+                if self.goes_back(after, &board, m, d, undo)? {
+                    return Ok(Res { mono: false, ..WON });
+                }
+            }
+        }
+        Ok(Res {
+            rep,
+            mono: false,
+            ..LOST
+        })
+    }
+
+    // MidV3: blocks that are not futile raise the allowance, the shortest
+    // first. Can kids[j], which outlasts h, be taken at the final one?
+    fn raise(&mut self, b: &mut Board, kids: &[Child], j: usize, base: u16, h: u16) -> Step<Res> {
+        let mut rep = kids[j].res.rep;
+        let mut last = vec![];
+        for (i, c) in kids.iter().enumerate() {
+            if i == j || !c.block {
+                continue;
+            }
+            let r = self.taken(b, c.mv, base)?;
+            if r.pn == 0 {
+                continue;
+            }
+            rep = rep.min(r.rep);
+            let undo = b.make_move(c.mv);
+            let r = (|| {
+                if self.prove(b, h - 1)?.pn != 0 {
+                    return Ok(None);
+                }
+                let mut d = base.max(2);
+                while d < h && self.prove(b, d - 1)?.pn != 0 {
+                    d += 2;
+                }
+                Ok(Some(d))
+            })();
+            b.unmake_move(c.mv, undo);
+            last.extend(r?.map(|d| (d, c.mv)));
+        }
+        last.sort_by_key(|x| x.0);
+        let mut d = base;
+        for (w, m) in last {
+            if w <= d {
+                continue;
+            }
+            let r = self.taken(b, m, d)?;
+            if r.pn == 0 {
+                continue;
+            }
+            rep = rep.min(r.rep);
+            d = w;
+            let r = self.taken(b, kids[j].mv, d)?;
+            if r.pn == 0 {
+                return Ok(r);
+            }
+            rep = rep.min(r.rep);
+        }
+        Ok(Res {
+            rep,
+            mono: false,
+            ..LOST
+        })
+    }
+
+    // Board follows from after by taking the block m. The test repeats on
+    // every visit, so it is kept in the table.
+    fn goes_back(
+        &mut self,
+        after: &Board,
+        board: &Board,
+        m: Move,
+        limit: u16,
+        undo: MoveUndo,
+    ) -> Step<bool> {
+        if limit < 2 {
+            return Ok(false);
+        }
+        let mut node = after.clone();
+        node.unmake_move(m, undo);
+        let left = limit.min(RETURN);
+        if !near(board, &node, self.attacker, left) {
+            return Ok(false);
+        }
+        let k = self.key(board);
+        let k = Key(
+            k.0 ^ node.board_hash.rotate_left(23),
+            k.1 ^ 0x5bd1_e995,
+            k.2,
+        );
+        let k = k.salted(u64::from(limit));
+        if let Some(r) = self.look(k, limit).filter(|r| r.pn == 0 || r.dn == 0) {
+            return Ok(r.pn == 0);
+        }
+        let before = self.nodes;
+        let r = self.returns(board, &node, &mut vec![], limit, left)?;
+        let r0 = Res {
+            mono: false,
+            ..if r { WON } else { LOST }
+        };
+        self.store(k, limit, r0, self.nodes - before);
+        Ok(r)
+    }
+
+    // MidV3: can the attacker force the position before the block within
+    // left plies, or a mate within limit against some of the replies?
+    fn returns(
+        &mut self,
+        b: &Board,
+        node: &Board,
+        seen: &mut Vec<Board>,
+        limit: u16,
+        left: u16,
+    ) -> Step<bool> {
+        if !near(b, node, self.attacker, left) {
+            return Ok(false);
+        }
+        self.tick()?;
+        if b == node {
+            return Ok(true);
+        }
+        if left < 2 || seen.contains(b) {
+            return Ok(false);
+        }
+        seen.push(b.clone());
+        let r = self.returns_from(b, node, seen, limit, left);
+        seen.pop();
+        r
+    }
+
+    fn returns_from(
+        &mut self,
+        b: &Board,
+        node: &Board,
+        seen: &mut Vec<Board>,
+        limit: u16,
+        left: u16,
+    ) -> Step<bool> {
+        let (mut moves, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut moves, &mut blocks);
+        let first_block = moves.len();
+        moves.extend(blocks);
+        let mut rest = vec![];
+        let mut any = false;
+        for (i, m) in moves.into_iter().enumerate() {
+            let next = b.apply(m);
+            let mut found = false;
+            if quiet(b, m) && &next != node && !seen.contains(&next) {
+                seen.push(next.clone());
+                let mut checks = vec![];
+                checking_moves_into(&next, &mut checks);
+                for c in checks {
+                    if quiet(&next, c)
+                        && self.returns(&next.apply(c), node, seen, limit - 2, left - 2)?
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                seen.pop();
+            }
+            any |= found;
+            if !found {
+                rest.push((next, m, i >= first_block));
+            }
+        }
+        if !any {
+            return Ok(false);
+        }
+        for (mut next, m, block) in rest {
+            if self.prove(&mut next, limit - 1)?.pn != 0
+                && !(block && self.taken(&mut b.clone(), m, limit - 2)?.pn == 0)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+fn quiet(b: &Board, m: Move) -> bool {
+    m.from.is_some() && b.squares[m.to as usize].is_none()
+}
+
+// Quiet moves keep both hands, and each puts at most one piece in place.
+fn near(b: &Board, a: &Board, attacker: Color, left: u16) -> bool {
+    let mut off = [0; 2];
+    a.turn == b.turn
+        && a.hand_black == b.hand_black
+        && a.hand_white == b.hand_white
+        && a.squares.iter().zip(&b.squares).all(|(x, y)| match x {
+            Some(p) if x != y => {
+                let side = &mut off[usize::from(p.color == attacker)];
+                *side += 1;
+                *side <= left / 2
+            }
+            _ => true,
+        })
+}

@@ -371,6 +371,71 @@ pub fn review(
     })
 }
 
+/// [`review`] and [`judge`] with every reply decided by the exact search,
+/// which keeps its table between the replies.
+pub fn review_exact(
+    root: &Board,
+    seed: &str,
+    exact: &mut crate::exact::Exact,
+    budget: u64,
+) -> Result<(Review, Vec<Judged>), String> {
+    use crate::exact::Reply;
+    let line = Seed::replay(root, seed)?;
+    exact.allow(u64::MAX, None);
+    let found = exact.variations(root, &line.moves, budget);
+    let plies = line.set.plies;
+    let mut reductions = vec![];
+    let mut judged = vec![];
+    let mut longer = vec![];
+    for &(i, reply, kind) in &found.replies {
+        match kind {
+            Reply::Equal => {}
+            Reply::Shorter(n) => {
+                reductions.push((i + 1, reply.to_usi(), (i + 1) as u16 + n));
+            }
+            Reply::Futile => judged.push(Judged {
+                fork: (i, reply),
+                outlasts: Some(false),
+                longer: None,
+                visits: 0,
+            }),
+            Reply::Longer => longer.push((i, reply)),
+        }
+    }
+    let spare = budget.saturating_sub(found.nodes).max(budget / 4);
+    for mut j in judge(root, seed, &longer, spare, exact.policy())? {
+        j.outlasts = Some(true);
+        judged.push(j);
+    }
+    let unfinished: Vec<_> = found
+        .open
+        .iter()
+        .map(|&(i, reply)| UnfinishedFork {
+            ply: i + 1,
+            reply: reply.to_usi(),
+            stage: "Prove",
+            total_limit: plies,
+        })
+        .collect();
+    let review = Review {
+        pvs: Pvs {
+            plies,
+            lines: found.lines,
+            complete: unfinished.is_empty(),
+            visits: found.nodes,
+        },
+        pending: BTreeSet::new(),
+        scan_complete: None,
+        rounds: found.rounds,
+        unresolved: unfinished.len(),
+        unfinished,
+        shorter: reductions.len(),
+        reductions,
+        overruns: judged.iter().map(|j| j.fork).collect(),
+    };
+    Ok((review, judged))
+}
+
 /// Does an overrun from [`review`] really prolong the line? A block does not
 /// if the profile skips it at this node. `None` means the budget ran out.
 pub fn outlasts(

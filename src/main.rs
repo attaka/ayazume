@@ -112,11 +112,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut load_proof = None;
     let mut proof_first = false;
     let mut shorten_ms = None;
+    let mut exact_ms = None;
+    let mut exact = false;
     let sfen = args.next().ok_or(usage)?;
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--exact-ms N | --exact] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -136,6 +138,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--ms" => ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
             "--from-proof" => load_proof = Some(args.next().ok_or(usage)?),
             "--shorten-ms" => shorten_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--exact-ms" => exact_ms = Some(args.next().ok_or(usage)?.parse::<u32>()?),
+            "--exact" => exact = true,
             "--proof-first" => proof_first = true,
             "--auto-nodes" => auto_nodes = true,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
@@ -194,6 +198,22 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         return Err(
             "--shorten-ms requires --proposal-only or --pvs and positive milliseconds".into(),
         );
+    }
+    if exact_ms.is_some() && (!(proposal_only || pvs) || exact_ms == Some(0)) {
+        return Err(
+            "--exact-ms requires --proposal-only or --pvs and positive milliseconds".into(),
+        );
+    }
+    if exact && !pvs && seed.is_none() {
+        return Err("--exact requires --pvs or --pvs-from".into());
+    }
+    if (exact || exact_ms.is_some()) && level > 0 {
+        return Err("--exact and --exact-ms do not take --level".into());
+    }
+    // The published solutions count blocks as MidV3 does.
+    if (exact || exact_ms.is_some()) && !mid {
+        mid_policy = Profile::MidV3;
+        mid = true;
     }
     if proof_first && !pvs && !proposal_only {
         return Err("--proof-first requires --proposal-only or --pvs".into());
@@ -259,7 +279,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || why.is_some()
             || verify.is_some()
             || price
-            || (proposal_only && !pvs && seed.is_none()))
+            || (proposal_only && !pvs && seed.is_none() && exact_ms.is_none()))
     {
         return Err("incompatible option for --mid".into());
     }
@@ -335,11 +355,25 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?;
         return Ok(());
     }
+    let table_mb = std::env::var("RT_TT_MB")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(256);
+    let mut solver =
+        (exact && seed.is_some()).then(|| ayazume::exact::Exact::new(&b, mid_policy, table_mb));
     let report_pvs = |out: &mut std::io::StdoutLock<'_>,
                       seq: &str,
-                      strategy: Option<&ayazume::pvs::StrategyLines>|
+                      strategy: Option<&ayazume::pvs::StrategyLines>,
+                      solver: Option<&mut ayazume::exact::Exact>|
      -> Result<(), Box<dyn std::error::Error>> {
-        let (overruns, visits) = if level == 0 {
+        let mut known = None;
+        let (overruns, visits) = if let Some(solver) = solver {
+            let (review, judged) = ayazume::pvs::review_exact(&b, seq, solver, budget)?;
+            let visits = review.pvs.visits;
+            print_review(out, review)?;
+            known = Some(judged);
+            (vec![], visits)
+        } else if level == 0 {
             let (set, overruns) = ayazume::pvs::enumerate_with_overruns(&b, seq, budget, policy)?;
             let visits = set.visits;
             print_pvs(out, set)?;
@@ -354,7 +388,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // The enumeration of a long line rarely finishes. Keep a share for
         // the replies already known to exceed it.
         let spare = budget.saturating_sub(visits).max(budget / 4);
-        for judged in ayazume::pvs::judge(&b, seq, &overruns, spare, policy)? {
+        let judged = match known {
+            Some(judged) => judged,
+            None => ayazume::pvs::judge(&b, seq, &overruns, spare, policy)?,
+        };
+        for judged in judged {
             let result = match judged.outlasts {
                 Some(true) => "Outlasts",
                 Some(false) => "Collapsed",
@@ -406,7 +444,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         Ok(())
     };
     if let Some(seq) = seed {
-        report_pvs(&mut out, &seq, None)?;
+        report_pvs(&mut out, &seq, None, solver.as_mut())?;
         return Ok(());
     }
     if explain_tail {
@@ -626,6 +664,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out, "spectrum=Unavailable")?;
         }
     }
+    // Only now, as the main search has released its own table.
+    if exact || exact_ms.is_some() {
+        solver = Some(ayazume::exact::Exact::new(&b, mid_policy, table_mb));
+    }
     let fact = match full.as_ref() {
         Some(mate) => Strict::Upper(mate.upper),
         None if proof_first && diag.as_ref().is_some_and(|d| d.search == "NoMate") => {
@@ -643,17 +685,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(out, "proof=Verified strict_upper={bound}")?;
     }
     if !strict_only && after.is_none() {
-        if let Some(mut p) = full.as_mut().and_then(|m| m.proposal.take()) {
-            if let Some(limit) = refine_ms {
-                let state = if p.surplus == 0 {
-                    "Unneeded"
-                } else if compose::refine_surplus(&b, &mut p, limit, check) {
-                    "Replaced"
-                } else {
-                    "Kept"
-                };
-                writeln!(out, "refinement={state}")?;
-            }
+        let mut found = full.as_mut().and_then(|m| m.proposal.take());
+        if let (Some(p), Some(limit)) = (found.as_mut(), refine_ms) {
+            let state = if p.surplus == 0 {
+                "Unneeded"
+            } else if compose::refine_surplus(&b, p, limit, check) {
+                "Replaced"
+            } else {
+                "Kept"
+            };
+            writeln!(out, "refinement={state}")?;
+        }
+        if let (Some(solver), Some(limit), true) =
+            (solver.as_mut(), exact_ms, fact != Strict::NoMate)
+        {
+            let strict = full.as_ref().map(|m| &*m.strategy);
+            let s = compose::settle(&b, solver, &mut found, strict, limit, check);
+            writeln!(
+                out,
+                "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={}",
+                s.length.map_or("Unknown".into(), |n| n.to_string()),
+                match (s.length, s.exact) {
+                    (Some(_), true) => "Exact",
+                    (Some(_), false) => "Upper",
+                    (None, _) => "Unknown",
+                },
+                s.nodes,
+                if s.replaced { "Replaced" } else { "Kept" }
+            )?;
+        }
+        if let Some(mut p) = found {
             let mut strategy = None;
             if let Some(mate) = full
                 .as_ref()
@@ -749,7 +810,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 if p.line.len() > ayazume::pvs::MAX_PLIES {
                     writeln!(out, "pvs=Unknown reason=Length")?;
                 } else {
-                    report_pvs(&mut out, &seq, strategy.as_ref())?;
+                    report_pvs(&mut out, &seq, strategy.as_ref(), solver.as_mut())?;
                 }
             }
             if let Some(r) = p.check {

@@ -15,7 +15,7 @@ from collections import Counter
 from works import APP
 
 
-def attempt(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms=0):
+def attempt(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms=0, exact_ms=0):
     cmd = [binary, sfen, '--proposal-only', '--auto-nodes', '--proof-first',
            '--nodes', str(nodes), '--ms', str(ms)]
     if eager:
@@ -24,8 +24,10 @@ def attempt(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms=0):
         cmd.extend(['--shorten-ms', str(shorten_ms)])
     if refine_ms:
         cmd.extend(['--refine-ms', str(refine_ms)])
+    if exact_ms:
+        cmd.extend(['--exact-ms', str(exact_ms)])
     started = time.monotonic()
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=(3 * ms + refine_ms + 2 * shorten_ms) / 1000 + 15,
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=(3 * (ms + exact_ms) + refine_ms + 2 * shorten_ms) / 1000 + 15,
                           env=dict(os.environ, RT_TT_MB=str(tt_mb)))
     elapsed = round(1000 * (time.monotonic() - started))
     if proc.returncode:
@@ -35,7 +37,9 @@ def attempt(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms=0):
     pv = moves[1].split() if moves else []
     if len(pv) != int(fields.get('plies', 0)) or bool(pv) != (fields['proposal'] != 'Unknown'):
         raise ValueError('inconsistent proposal')
-    return dict(shorten_ms=shorten_ms, shortened=fields.get('shortened'),
+    extra = dict(exact_ms=exact_ms, rule_length=fields['rule_length'], rule_state=fields['rule_state'],
+                 rule_nodes=int(fields['rule_nodes']), line=fields['line']) if 'rule' in fields else {}
+    return dict(extra, shorten_ms=shorten_ms, shortened=fields.get('shortened'),
                 previous_upper=fields.get('previous_upper'), refine_ms=refine_ms, refinement=fields.get('refinement'), ms=ms, nodes=nodes, eager=eager, tt_mb=tt_mb, wall_ms=elapsed,
                 stage=fields['proposal_stage'], reason=fields['proposal_reason'],
                 work=int(fields['proposal_work']), search_ms=int(fields['proposal_search_ms']),
@@ -76,12 +80,13 @@ def main():
     parser.add_argument('--only', nargs='+')
     parser.add_argument('--shorten-ms', type=int, default=0, help='extra time to tighten proof bounds')
     parser.add_argument('--refine-ms', type=int, default=0, help='extra time for surplus reduction')
+    parser.add_argument('--exact-ms', type=int, default=0, help='extra time to settle the length under MidV3')
     parser.add_argument('--diversify', action='store_true',
                         help='double TT up to 4x and alternate interposition order on retries')
     parser.add_argument('--retry-limit', type=int, help='retry at most N unresolved ids per wave')
     args = parser.parse_args()
-    if min(args.shorten_ms, args.refine_ms) < 0:
-        parser.error('shortening and refinement budgets cannot be negative')
+    if min(args.shorten_ms, args.refine_ms, args.exact_ms) < 0:
+        parser.error('shortening, refinement and exact budgets cannot be negative')
     if args.retry_limit is not None and args.retry_limit < 1:
         parser.error('retry limit must be positive')
     if min(args.workers, args.nodes, args.tt_mb, *args.ms) < 1 or args.ms != sorted(set(args.ms)):
@@ -98,12 +103,15 @@ def main():
             signature.append(args.refine_ms)
         if args.shorten_ms:
             signature.append({'shorten_ms': args.shorten_ms})
+        if args.exact_ms:
+            signature.append({'exact_ms': args.exact_ms})
         name = hashlib.sha256(json.dumps(signature).encode()).hexdigest()
         path = args.out / (name + '.json')
         if path.exists():
             result = json.loads(path.read_text())
         else:
-            result = attempt(args.binary, sfen, ms, args.nodes, eager, tt_mb, args.refine_ms, args.shorten_ms)
+            result = attempt(args.binary, sfen, ms, args.nodes, eager, tt_mb, args.refine_ms, args.shorten_ms,
+                             *([args.exact_ms] if args.exact_ms else []))
             result.update(sfen=sfen, binary=version, workers=args.workers)
             tmp = path.with_suffix(f'.{threading.get_ident()}.tmp')
             tmp.write_text(json.dumps(result))
