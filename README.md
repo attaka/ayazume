@@ -346,12 +346,12 @@ python3 bench/audit_pvs.py refs.json audit.csv results/attempts.csv --nodes 5000
 - `Collapsed` は指定した規則で省略できる合駒。
 - `Unknown` は検査未完。確定した `Outlasts` がなければ集計は `Undecided` とする。
 
-`Outlasts` の応手には、続けて `longer-fork` で延び方を表示する。
+`Outlasts` の応手には、続けて `longer-fork` で追加検査の結果を表示する。
 
 - `over=2 surplus=Forced` は2手長いが、玉方がどう応じても、攻方は最後まで延びた手順で駒を余らせられる。
 - `over=2 surplus=Avoidable` は2手長く、玉方は駒を余らせない順を選べる。
 - `over=Futile` は、2手長い変化を基準にすれば省ける合駒。
-- `over=Beyond2` は、2手を超えて長い。`over=Unknown` は検査未完。
+- `over=Beyond2` は、指定手数に2手足しても詰みを強制できない。さらに長い手順で詰む場合も、王手が続かない場合も含む。`over=Unknown` は検査未完。
 
 集計では、延びる応手が `surplus=Forced` と `over=Futile` だけなら `LongerWithSurplus` とし、`Outlasted` と区別する。各応手の内訳は `longer` 列に入る。
 

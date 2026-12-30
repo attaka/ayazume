@@ -384,3 +384,38 @@ fn z082_reports_the_defence_outlasting_a_saved_seven_ply_line() {
         );
     }
 }
+
+#[test]
+fn z189_escape_does_not_imply_a_longer_mate() {
+    use rust_tsume::movegen::{in_check, legal_moves};
+
+    let sfen = "+P2n+P1s+pl/+P1+p1ssP1+p/1+R1+P1+ppP1/1P1PN3N/1pg+P+P2+p+B/+Pg1L5/N4+lS2/2G+R5/3G1LkB1 b - 1";
+    let mut b = parse(sfen, false).unwrap();
+    for token in ["3g4h", "3i2i"] {
+        let mv = legal_moves(&b)
+            .into_iter()
+            .find(|m| m.to_usi() == token)
+            .unwrap();
+        b = b.apply(mv);
+    }
+    assert!(legal_moves(&b)
+        .into_iter()
+        .all(|m| !in_check(&b.apply(m), b.turn.opp())));
+
+    for profile in ["--mid2", "--mid3"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([
+                sfen,
+                profile,
+                "--pvs-from",
+                "3g4h 3i4i 6h5i",
+                "--nodes",
+                "50000",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let log = String::from_utf8(out.stdout).unwrap();
+        assert!(log.contains("longer-fork ply=2 reply=3i2i over=Beyond2　指定手数に2手足しても詰みを強制できない"), "{log}");
+    }
+}

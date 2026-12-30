@@ -378,7 +378,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "over=2 surplus=Avoidable　2手長く、玉方は駒を余らせない順を選べる"
                 }
                 Some(Longer::Futile) => "over=Futile　2手長い変化を基準にすれば省ける合駒",
-                Some(Longer::Beyond) => "over=Beyond2　2手を超えて長い",
+                Some(Longer::Beyond) => "over=Beyond2　指定手数に2手足しても詰みを強制できない",
                 None => "over=Unknown　未確定",
             };
             writeln!(out, "longer-fork ply={ply} reply={reply} {note}")?;
