@@ -92,6 +92,12 @@ z003 の公式17手手順は Strict の最短ではなく、TailV1（無駄合�
 `strict_dfpn=Upper(19)` は変更しない。z086 は25手（Surplus 4）から17手（Surplus 1）になった。
 回帰テスト `proof_dag_clean_path_shortens_tailv1_proposal` を追加した。
 
+> 注記: `29b8cc0` の代表短縮には、正しい手順まで短くする不具合があった
+> （`z082` は9手が7手、`z011` は27手が19手）。`origin/main`（50b2d6b、`b41261d`
+> 「Do not shorten a proposal past a longer defence」）では修正済みであり、
+> 本ブランチは `origin/main` をマージして main 側の実装を採用している。
+> 上の測定は `29b8cc0` 時点の記録である。
+
 ## 探索高速化（品質・意味論を維持）
 
 探索の意味論・検証条件・候補抽出条件は変えず、ホットパスの割り当てと攻撃判定を高速化した。
@@ -139,6 +145,78 @@ work が 5,470,848 → 6,783,616（+24.0%）に増えた（提案は両方 `Unkn
 `cargo fmt --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、
 `cargo test --offline --locked --release`、`python3 -m unittest discover -s bench` がすべて通過。
 既存の詰み・監査・review 回帰テストに加え、上記の攻撃判定差分テストを追加した。
+
+## 追加高速化（origin/main 50b2d6b マージ後）
+
+比較基準は `origin/main`（`50b2d6b`）。`main` は変更していない。
+未コミットだった高速化を次のコミットに分割し、`origin/main` をマージした。
+
+| コミット | 内容 |
+|---|---|
+| `e4ebb0e` | 王手生成: `discovered_check_blockers` / `pinned_lines` の圧縮、`visit_to!` の事前フィルタ |
+| `b5835d5` | 攻撃数: `count_attackers_both` で両色を1回で計算 |
+| `c6509a1` | 置換表: クラスタごとのタグ配列（16バイト/8ウェイ）。同じ MB 指定でのクラスタ数は変更しない |
+| `32bed62` | `search_inner` の `is_mated` 事前チェック削除（後段の空手番分岐と同一の終局処理） |
+| `8dbb44d` | `origin/main` をマージ。競合した `src/compose.rs`・`src/lib.rs`・`tests/engine.rs` は main 側を採用し、`29b8cc0` の短縮不具合の修正を取り込んだ |
+| `2321327` | `sort_by_key` による王手手順の並べ替え |
+| `3779af9` | 王手生成・攻撃数・置換表タグの回帰テスト追加 |
+
+### 探索結果の一致（同一ノード数）
+
+`origin/main` と変更後のバイナリを同じノード数で実行し、`*_ms` の値を除く全出力を比較した。
+時間切れで止まった実行はない。
+
+- proof-first（`--proof-first --proposal-only --nodes 2000000 --ms 60000`）:
+  `z010, z027, z038, z045, z063, z076, z086, z087, z130, z144` の10作すべて一致。
+  提案手順、`work`、置換表の hits / misses / replacements を含む。
+- review（`--mid --pvs-from <作意> --level 3 --nodes 2000000`）:
+  `z003, z032, z056, z061, z070, z086, z123, z130, z162, z186` の10作すべて一致。
+  `pvs=`、`review_rounds=`、フォーク数を含む。
+
+### 速度（同じ作品、変更前後を交互に各5回、中央値）
+
+proof-first（2Mノード、60秒上限。全実行が上限前に完了）:
+
+| 作品 | 変更前 | 変更後 | 倍率 |
+|---|---:|---:|---:|
+| z010 | 0.0175s | 0.0169s | 1.04x |
+| z027 | 0.1568s | 0.1295s | 1.21x |
+| z038 | 0.5248s | 0.4541s | 1.16x |
+| z045 | 2.1885s | 1.9146s | 1.14x |
+| z063 | 2.4393s | 2.2828s | 1.07x |
+| z076 | 0.0093s | 0.0093s | 1.00x |
+| z086 | 0.8351s | 0.8083s | 1.03x |
+| z087 | 1.2218s | 0.9979s | 1.22x |
+| z130 | 1.9722s | 1.5811s | 1.25x |
+| z144 | 1.7826s | 1.5101s | 1.18x |
+
+review（2Mノード）:
+
+| 作品 | 変更前 | 変更後 | 倍率 |
+|---|---:|---:|---:|
+| z003 | 0.1508s | 0.1416s | 1.07x |
+| z032 | 0.7669s | 0.7306s | 1.05x |
+| z056 | 0.0203s | 0.0195s | 1.04x |
+| z061 | 0.8387s | 0.7821s | 1.07x |
+| z070 | 0.0552s | 0.0517s | 1.07x |
+| z086 | 0.7238s | 0.6422s | 1.13x |
+| z123 | 0.0367s | 0.0348s | 1.06x |
+| z130 | 0.9302s | 0.8794s | 1.06x |
+| z162 | 0.9198s | 0.8464s | 1.09x |
+| z186 | 0.3446s | 0.3306s | 1.04x |
+
+`z076` は9ms程度で起動時間の影響が大きく、変更の効果は見えなかった（1.00x）。
+その他の作品では 1.03〜1.25x の短縮が見られた。個別コミットごとの寄与は分離していない。
+234作の再測定はまだ行っていない。
+
+### 検証
+
+- vendor テスト（`vendor/rust-tsume` の一時コピー、指定の skip 付き）:
+  **117 passed, 0 failed, 3 ignored**（main の113件 + 追加4件、4 filtered out）。
+  追加テストは、王手生成の集合一致・重複なし・40万局面の順序ハッシュ一致、両色攻撃数の一致、
+  置換表タグの同期と全走査 lookup の一致（格納・上書き・優越置換・追い出し・GC・clear）。
+- ルートの受入検査: `cargo fmt --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、
+  `cargo test --offline --locked --release`、`python3 -m unittest discover -s bench` がすべて通過。
 
 ## 再現用ファイル（測定作業ディレクトリ）
 
