@@ -58,3 +58,13 @@ fn rejects_unmerged_early_promotion() {
     let pv="5h4g 3f4g 5e6e 4g3f 6a7b P*6c 7b6c P*5d 6c5d 3f4f 6e5e 4f4g 5d6e 4g3f P*3g 2e3g+ 6e5d 3f2e 4c3d 2e3d 5d4e 3d2e P*2f 2e1e 5e3c G*2d P*1f 1e1d 3c2d 1d2d 2f2e 2d2e G*1e";
     assert!(promotion_seeds(&b, pv).unwrap().is_empty());
 }
+
+#[test]
+fn follows_early_promoted_rook_through_later_moves() {
+    let b = parse("9/6S2/8k/9/9/9/9/9/K3R4 b - 1", true).unwrap();
+    let pv = "5i5c 1c2b 5c2c 2b1a 2c1c+";
+    let lines = promotion_seeds(&b, pv).unwrap();
+    // The rook moves at plies 1, 3 and 5; the lines meet after 2c1c.
+    let expected = "5i5c+ 1c2b 5c2c 2b1a 2c1c";
+    assert!(lines.iter().any(|l| l.join(" ") == expected));
+}
