@@ -324,21 +324,22 @@ fn attackers_stack(board: &Board, target: Square, by: Color) -> ([Square; 24], u
     (out, len)
 }
 
-/// Number of `by` pieces attacking `target` (same geometric semantics as
-/// `attackers_stack`, without collecting or sorting the squares).
+/// Number of Black and White pieces attacking `target` (same geometric
+/// semantics as `attackers_stack`). Computes both colours in one pass.
 #[inline]
-pub(crate) fn count_attackers_on(board: &Board, target: Square, by: Color) -> u32 {
+pub(crate) fn count_attackers_both(board: &Board, target: Square) -> [u32; 2] {
     let t = bb_tables();
     let occ_all = board.occ(Color::Black) | board.occ(Color::White);
-    let occ_by = board.occ(by);
-    let mut count = 0u32;
-    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & occ_by;
-    while cand != 0 {
-        let sq = cand.trailing_zeros() as Square;
-        cand &= cand - 1;
-        let p = board.squares[sq as usize].unwrap();
-        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
-            count += 1;
+    let mut counts = [0u32; 2];
+    for by in [Color::Black, Color::White] {
+        let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & board.occ(by);
+        while cand != 0 {
+            let sq = cand.trailing_zeros() as Square;
+            cand &= cand - 1;
+            let p = board.squares[sq as usize].unwrap();
+            if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+                counts[by as usize] += 1;
+            }
         }
     }
     for dir in 0..8 {
@@ -354,22 +355,19 @@ pub(crate) fn count_attackers_on(board: &Board, target: Square, by: Color) -> u3
         let Some(p) = board.squares[sq as usize] else {
             continue;
         };
-        if p.color != by {
-            continue;
-        }
         let hit = if dir < 4 {
             matches!(p.kind, PieceKind::Bishop | PieceKind::Horse)
         } else {
             matches!(p.kind, PieceKind::Rook | PieceKind::Dragon)
                 || (p.kind == PieceKind::Lance
                     && DIR_DF[dir] == 0
-                    && -DIR_DR[dir] == by.forward())
+                    && -DIR_DR[dir] == p.color.forward())
         };
         if hit {
-            count += 1;
+            counts[p.color as usize] += 1;
         }
     }
-    count
+    counts
 }
 
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {

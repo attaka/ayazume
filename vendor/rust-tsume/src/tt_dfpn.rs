@@ -7,12 +7,10 @@
 
 use crate::board::{file_of, make_sq, rank_of, Board, Move, Square};
 use crate::control::{Control, StopReason};
-use crate::dfpn::{
-    build_delayed_evasions, count_attackers_on, gen_moves, order_checking_moves, sat_add, INF,
-};
+use crate::dfpn::{build_delayed_evasions, gen_moves, order_checking_moves, sat_add, INF};
 use crate::movegen::{
     any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves,
-    evasion_moves, is_mated, piece_attacks_square,
+    count_attackers_both, evasion_moves, is_mated, piece_attacks_square,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{
@@ -856,8 +854,9 @@ pub(crate) fn static_eval_and_post(
     let mut pn = UNIT;
     let mut dn = UNIT;
     let to = mv.to;
-    let atk_sup = count_attackers_on(child, to, atk_color) + 1;
-    let def_sup = count_attackers_on(child, to, def_color);
+    let counts = count_attackers_both(child, to);
+    let atk_sup = counts[atk_color as usize] + 1;
+    let def_sup = counts[def_color as usize];
     if def_sup >= 2 {
         pn += UNIT;
     }
@@ -962,8 +961,9 @@ pub(crate) fn static_eval_or_post(
             (2, 2)
         };
     }
-    let atk_sup = count_attackers_on(child, mv.to, atk_color);
-    let def_sup = count_attackers_on(child, mv.to, def_color) + 1;
+    let counts = count_attackers_both(child, mv.to);
+    let atk_sup = counts[atk_color as usize];
+    let def_sup = counts[def_color as usize] + 1;
     if atk_sup < def_sup {
         (4, 2)
     } else {
