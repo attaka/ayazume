@@ -213,7 +213,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // The published solutions count blocks as MidV3 does.
     if (exact || exact_ms.is_some()) && !mid {
         mid_policy = Profile::MidV3;
-        mid = !proposal_only;
+        mid = true;
     }
     if proof_first && !pvs && !proposal_only {
         return Err("--proof-first requires --proposal-only or --pvs".into());
@@ -279,7 +279,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             || why.is_some()
             || verify.is_some()
             || price
-            || (proposal_only && !pvs && seed.is_none()))
+            || (proposal_only && !pvs && seed.is_none() && exact_ms.is_none()))
     {
         return Err("incompatible option for --mid".into());
     }

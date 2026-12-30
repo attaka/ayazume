@@ -197,6 +197,25 @@ z063 は MidV3 でも、作意の初手を指した局面で2手長い（初形�
 
 z139・z150 の変化と z063 の最長の手順は、`--pvs-from` の `longer-fork` で作意と区別して表示する。
 
+### 規則どおりの手数を直接求める
+
+`--shorten-ms` までの短縮は無駄合も手数に数える厳密な詰みを対象にするため、合駒の多い作品では表示手順が作意より長く残る。`--exact-ms N` と `--exact` は、合駒の規則を最初から適用する深さ制限付きの探索（`src/exact.rs`）を使う。規則は既定で MidV3、`--mid`・`--mid2` で変えられる。
+
+~~~sh
+target/release/ayazume "$sfen" --proof-first --proposal-only --auto-nodes --ms 12000 --exact-ms 10000
+target/release/ayazume "$sfen" --pvs-from "$pv" --exact --nodes 4000000
+target/release/ayazume "$sfen" --proof-first --pvs --auto-nodes --ms 12000 --exact-ms 10000 --exact --nodes 4000000
+~~~
+
+- `--exact-ms N` は N ミリ秒まで手数を詰め、その手数で駒の余らない手順があれば代表と差し替える。手順の取り出しと再検証には、それぞれ別に最大 N ミリ秒を使う。元の候補がない作品でも単独で探す。
+- `rule_state=Exact` はその手数が規則上の最短であること、`Upper` はその手数以内で詰むことだけを示す。`Unknown` は時間内に決まらなかったことを示す。`line=Replaced` は代表を差し替えたこと、`Kept` は元のまま残したことを示す。
+- `Exact` でも、その手数の手順がすべて駒余りなら代表は差し替えない（z063 など）。
+- 攻方の手は、成っても手数が変わらないと証明できれば成を選ぶ。
+- `--exact` は PVs の列挙を同じ探索で行い、出力の形式は `--level 3` と変わらない。表を応手の間で共有するので少ないノードで終わる。1回のコマンドで候補取得と列挙を行えば、手数を求めたときの表もそのまま使う。`--level` とは併用しない。
+- 表の大きさは `RT_TT_MB`（既定256MB）。
+
+`tests/exact.rs` は、合駒の生じやすい小局面400個と5規則で、手数・全手順・PVs が従来の列挙と一致することを調べる。
+
 ### 作意が集合に入らない理由の検査
 
 `bench/diagnose.py` は `bench/survey.py --moves` の JSONL を受け取り、保存済みの基準候補から探索する。照合用 JSON は作品 ID をキー、値を初形 SFEN と USI 配列の２要素の配列とする。参照手順は探索後に照合し、探索には渡さない。
@@ -319,13 +338,13 @@ cargo test --release --locked --offline --test review --test engine -- --nocaptu
 
 ### 段階測定の手順を作意と照合する
 
-`bench/staged.py` に `--shorten-ms 20000` を渡すと、候補の取得時に初形から詰み上界の短縮も試す。短縮時間の設定が異なる結果は別のキャッシュに保存する。
+`bench/staged.py` に `--shorten-ms 20000` を渡すと、候補の取得時に初形から詰み上界の短縮も試す。`--exact-ms` は MidV3 で手数を確定させる。これらの設定が異なる結果は別のキャッシュに保存する。
 
 ~~~sh
 python3 bench/audit_pvs.py refs.json audit.csv results/attempts.csv --nodes 50000
 ~~~
 
-初形と保存済み代表を照合し、各代表から MidV1、レベル3で変同を列挙する。作意手順はエンジンに渡さない。複数の attempts.csv がある場合は左から読み、各作品の最後の取得済み候補を使う。証明木を使わない再列挙なので、証明木を渡した場合と予算配分は異なる。
+初形と保存済み代表を照合し、各代表から MidV1、レベル3で変同を列挙する。`--exact` を付けると MidV3 の探索で列挙する。作意手順はエンジンに渡さない。複数の attempts.csv がある場合は左から読み、各作品の最後の取得済み候補を使う。証明木を使わない再列挙なので、証明木を渡した場合と予算配分は異なる。
 
 - Included は列挙された集合に作意が存在する。列挙途中でも照合可能。
 - Undecided は手数が一致して列挙未完。Absent は同手数で列挙完了後も集合にない。
