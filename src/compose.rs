@@ -542,44 +542,60 @@ pub struct Settled {
     pub nodes: u64,
 }
 
-/// Look for the length under a block rule, at most upper plies, and put a
-/// line of that length in place of the proposal. Without such a line only
-/// moves that could promote are changed. The strict proof stays as it is.
+/// Look for the length under a block rule and put a line of that length in
+/// place of the proposal. A strict mate, which stays as it is, bounds the
+/// length and lends its lengths to the search. Without a shorter line only
+/// the choice among equal checks is changed.
 pub fn settle(
     root: &Board,
     exact: &mut crate::exact::Exact,
     proposal: &mut Option<Proposal>,
-    upper: usize,
+    strict: Option<&ProofDag>,
     ms: u32,
     check: u64,
 ) -> Settled {
-    const LINE_NODES: u64 = 5_000_000;
+    const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
     exact.allow(u64::MAX, Some(Instant::now() + time));
-    let upper = upper.clamp(1, crate::pvs::MAX_PLIES - 1) as u16;
-    let (length, done) = exact.minimize(root, upper - (upper + 1) % 2, old.len() as u16);
+    const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
+    let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
+    let (length, done) = exact.minimize(root, upper, old.len() as u16);
     exact.allow(u64::MAX, Some(Instant::now() + time));
     // Without surplus and with nothing shorter known, keep the attack of the
     // old line unless a reply is seen to outlast it.
     let clean = proposal.as_ref().is_some_and(|p| p.surplus == 0);
-    let mut stands = |n: usize| {
-        clean
-            && (n == old.len() || n > old.len() && !done)
-            && !exact
-                .variations(root, &old, OUTLAST_NODES)
-                .replies
-                .iter()
-                .any(|r| r.2 == crate::exact::Reply::Longer)
+    let outlasted = |exact: &mut crate::exact::Exact, line: &[Move]| {
+        exact
+            .variations(root, line, OUTLAST_NODES)
+            .replies
+            .iter()
+            .any(|r| r.2 == crate::exact::Reply::Longer)
     };
+    let stands = length.is_some_and(|n| {
+        let n = usize::from(n);
+        clean && (n == old.len() || n > old.len() && !done) && !outlasted(exact, &old)
+    });
     let line = length
-        .filter(|&n| !stands(n.into()))
-        .and_then(|n| exact.line(root, n, &old, LINE_NODES))
+        .filter(|_| !stands)
+        .and_then(|n| {
+            exact
+                .line(root, n, &old, LINE_NODES)
+                .or_else(|| exact.conceded(root, n, &old, LINE_NODES))
+        })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
-        .map(|line| exact.promoted(root, &line, PROMOTE_NODES));
+        .map(|line| {
+            let usual = exact.usual(root, &line, PROMOTE_NODES);
+            // Not every promotion is proven there.
+            if usual != line && outlasted(exact, &usual) && !outlasted(exact, &line) {
+                line
+            } else {
+                usual
+            }
+        });
     let mut replaced = false;
     if let Some(line) = line.filter(|l| *l != old) {
         let mut ctl = Control::new(None, Some(Instant::now() + time), None);

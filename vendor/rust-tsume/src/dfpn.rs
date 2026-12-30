@@ -4652,7 +4652,7 @@ mod tests {
         // retained, in `amount`-descending order, and they are the
         // top-`cap` of the uncapped retention on the same position
         // (the search is deterministic under a fixed configuration).
-        let b = Board::from_sfen("9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1").unwrap();
+        let b = Board::from_sfen("2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1").unwrap();
 
         let mut uncapped = DfpnSolver::new(10_000_000);
         uncapped.set_use_tt_engine(true);

@@ -360,7 +360,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|v| v.parse().ok())
         .unwrap_or(256);
     let mut solver =
-        (exact || exact_ms.is_some()).then(|| ayazume::exact::Exact::new(&b, mid_policy, table_mb));
+        (exact && seed.is_some()).then(|| ayazume::exact::Exact::new(&b, mid_policy, table_mb));
     let report_pvs = |out: &mut std::io::StdoutLock<'_>,
                       seq: &str,
                       strategy: Option<&ayazume::pvs::StrategyLines>,
@@ -664,6 +664,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             writeln!(out, "spectrum=Unavailable")?;
         }
     }
+    // Only now, as the main search has released its own table.
+    if exact || exact_ms.is_some() {
+        solver = Some(ayazume::exact::Exact::new(&b, mid_policy, table_mb));
+    }
     let fact = match full.as_ref() {
         Some(mate) => Strict::Upper(mate.upper),
         None if proof_first && diag.as_ref().is_some_and(|d| d.search == "NoMate") => {
@@ -695,9 +699,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let (Some(solver), Some(limit), true) =
             (solver.as_mut(), exact_ms, fact != Strict::NoMate)
         {
-            // The rule never lengthens a strict mate.
-            let upper = full.as_ref().map_or(127, |m| m.upper);
-            let s = compose::settle(&b, solver, &mut found, upper, limit, check);
+            let strict = full.as_ref().map(|m| &*m.strategy);
+            let s = compose::settle(&b, solver, &mut found, strict, limit, check);
             writeln!(
                 out,
                 "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={}",

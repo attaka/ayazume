@@ -10,8 +10,8 @@ use crate::control::{Control, StopReason};
 use crate::dfpn::{append_delayed_evasions, order_checking_moves, sat_add, INF};
 use crate::movegen::{
     adjacent_squares, any_evasion, attack_set, can_drop_interposition_of_kind, check_drop_kinds,
-    checking_moves, checking_moves_into, count_attackers_both, evasion_moves, evasion_moves_into,
-    interposition_drop_kinds, is_mated,
+    checking_moves, checking_moves_into, count_attackers_both, count_evasions, evasion_moves,
+    evasion_moves_into, interposition_drop_kinds, is_mated,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{
@@ -2011,13 +2011,13 @@ impl TtSolver {
                 debug_assert_eq!(atk_bits, pack_hand(board.hand(self.attacker_color)));
                 debug_assert_eq!(def_bits, pack_hand(board.hand(self.attacker_color.opp())));
                 debug_assert!(child_is_or || !any_evasion(board) == is_mated(board));
-                if !child_is_or && !any_evasion(board) {
+                let evasions = (!child_is_or).then(|| count_evasions(board));
+                if evasions == Some((0, 0)) {
                     child.pn = 0;
                     child.dn = INF;
                     child.ph = Some(self.store_mated(board, atk_bits, def_bits));
                 } else {
-                    let (pn, dn) =
-                        self.static_eval(board, mv, captured, child_is_or, was_king_move);
+                    let (pn, dn) = self.static_eval(board, mv, captured, evasions, was_king_move);
                     child.pn = pn.min(EST_CLAMP);
                     child.dn = dn.min(EST_CLAMP);
                 }
@@ -2028,21 +2028,24 @@ impl TtSolver {
     }
 
     /// Static `(pn, dn)` of the unseen position `child` reached by `mv`.
+    /// `evasions` counts the replies to a check. A check with few of them
+    /// is the cheaper one to prove, so they weigh on its pn.
     #[inline]
     fn static_eval(
         &mut self,
         child: &Board,
         mv: Move,
         captured: Option<Piece>,
-        child_is_or: bool,
+        evasions: Option<(u32, u32)>,
         was_king_move: bool,
     ) -> (u32, u32) {
         let def_color = self.attacker_color.opp();
         let t_est = self.profile_est.then(Instant::now);
-        let estimate = if child_is_or {
-            static_eval_or_post(child, mv, captured, was_king_move, def_color)
+        let estimate = if let Some((moves, squares)) = evasions {
+            let (pn, dn) = static_eval_and_post(child, mv, captured, def_color);
+            (pn + 2 * moves + squares.min(2), dn)
         } else {
-            static_eval_and_post(child, mv, captured, def_color)
+            static_eval_or_post(child, mv, captured, was_king_move, def_color)
         };
         if let Some(t0) = t_est {
             self.est_calls += 1;

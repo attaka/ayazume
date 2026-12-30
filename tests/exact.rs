@@ -11,7 +11,10 @@ use rust_tsume::{
     board::{Board, Move},
     movegen::legal_moves,
 };
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 
 const RULES: [Profile; 5] = [
     Profile::Strict,
@@ -22,6 +25,9 @@ const RULES: [Profile; 5] = [
 ];
 const Z205: &str = "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1";
 const Z217: &str = "4+R1l2/9/4lk1p+B/6N2/8+P/3+B5/4N4/9/9 b r4g4s2n2l16p 1";
+
+/// Positions where every longest line leaves a piece but a shorter one does not.
+static CONCEDED: AtomicU32 = AtomicU32::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -132,9 +138,31 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     assert_eq!(e.all(b, n), Some(clean.clone()), "{policy:?} {sfen}");
     let line = e.line(b, n, &[], 1_000_000);
     assert_eq!(line.is_some(), !clean.is_empty(), "{policy:?} {sfen}");
-    let Some(line) = line else { return true };
+    let Some(line) = line else {
+        // The convention asks for a line two plies shorter, if there is one.
+        if let Some(line) = e.conceded(b, n, &[], 1_000_000) {
+            assert_eq!(line.len() + 2, usize::from(n), "{policy:?} {sfen}");
+            let mut end = b.clone();
+            for (i, &m) in line.iter().enumerate() {
+                end = end.try_apply(m).unwrap();
+                let left = n - 1 - i as u16;
+                assert_eq!(e.within(&end, left).ok(), Some(true), "{policy:?} {sfen}");
+            }
+            assert_eq!(end.hand(b.turn), &[0; 7], "{policy:?} {sfen}");
+            assert_eq!(e.within(&end, 0).ok(), Some(true), "{policy:?} {sfen}");
+            CONCEDED.fetch_add(1, Relaxed);
+        }
+        return true;
+    };
     let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
     assert!(clean.contains(&seed), "{policy:?} {sfen}");
+    // The usual choice among equal checks is one of the enumerated lines.
+    let usual: Vec<_> = e
+        .usual(b, &line, 1_000_000)
+        .iter()
+        .map(Move::to_usi)
+        .collect();
+    assert!(clean.contains(&usual), "{policy:?} {sfen} {usual:?}");
     // Only the defender may leave the line first.
     let first = |l: &Vec<String>| l.iter().zip(&seed).position(|(a, b)| a != b);
     let want: BTreeSet<_> = clean
@@ -159,7 +187,7 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
             let Some(true) = end(&line).as_ref().map(mated) else {
                 continue;
             };
-            let after = e.promoted(b, &line, 0);
+            let after = e.usual(b, &line, 0);
             assert_eq!(after.len(), line.len());
             assert!(end(&after).as_ref().is_some_and(mated), "{sfen}");
         }
@@ -184,6 +212,36 @@ fn small_positions_agree_with_the_enumeration() {
         mates += RULES.iter().filter(|&&p| compare(&b, p, max)).count();
     }
     assert!(2 * mates > count, "{mates}");
+    if !cfg!(debug_assertions) {
+        assert!(CONCEDED.load(Relaxed) > 0);
+    }
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn a_strict_mate_lends_its_lengths() {
+    let b = parse(Z217, false).unwrap();
+    let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, 60_000, 0, true);
+    let mate = mate.unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 32);
+    let upper = e.learn(&b, &mate.strategy);
+    assert_eq!(usize::from(upper), mate.upper);
+    // The strict mate counts futile blocks and is known without a search.
+    assert!(upper > 13);
+    e.allow(1, None);
+    assert_eq!(e.within(&b, upper).ok(), Some(true));
+    e.allow(u64::MAX, None);
+    assert_eq!(e.minimize(&b, upper, 0), (Some(13), true));
+}
+
+#[test]
+fn equal_drops_are_made_next_to_the_king() {
+    let b = parse("8k/6G2/9/9/9/9/9/9/9 b R 1", true).unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 1);
+    let far = [Move::from_usi("R*1i").unwrap()];
+    // On 1b the king takes the rook.
+    let near = e.usual(&b, &far, 100_000);
+    assert_eq!(near, [Move::from_usi("R*1c").unwrap()]);
 }
 
 #[test]
@@ -200,7 +258,7 @@ fn published_lengths_follow_from_the_third_rule() {
         let b = parse(sfen, false).unwrap();
         let mut e = Exact::new(&b, Profile::MidV3, 32);
         let mut found = None;
-        let s = compose::settle(&b, &mut e, &mut found, 31, 60_000, 0);
+        let s = compose::settle(&b, &mut e, &mut found, None, 60_000, 0);
         assert_eq!((s.length, s.exact, s.replaced), (Some(n), true, true));
         let line = found.unwrap().line;
         let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
