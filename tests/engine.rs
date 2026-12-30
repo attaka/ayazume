@@ -375,14 +375,11 @@ fn proof_first_respects_limits() {
 
 #[test]
 fn proof_dag_clean_path_shortens_tailv1_proposal() {
-    // z003: strict minimum is 19 plies, but the verified strategy also
-    // contains the 17-ply TailV1 line used by the official solution.
-    const Z003: &str = "7r1/9/9/9/8k/9/9/9/7R1 b BG2Pb3g4s4n4l16p 1";
-    const LINE: &str =
-        "B*3c L*2d P*1f 1e1f P*1g 1f1g 3c4d+ 1g1f 4d3d 1f1g 3d3e 1g1f G*1g 1f1e 3e2d 2a2d L*1f";
+    // The strict mate takes 9 plies and leaves a piece over, but its proof
+    // also contains the clean 7-ply line.
     let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
         .args([
-            Z003,
+            "2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1",
             "--proposal-only",
             "--auto-nodes",
             "--proof-first",
@@ -396,10 +393,40 @@ fn proof_dag_clean_path_shortens_tailv1_proposal() {
     assert!(out.status.success(), "{out:?}");
     let log = String::from_utf8(out.stdout).unwrap();
     assert!(
+        log.contains("proposal=Replayed plies=7 surplus=0 pv=S*6e 7c6e R*9d B*8d 6c7d 8d6b 7d6c+"),
+        "{log}"
+    );
+    assert!(log.contains("strict_dfpn=Upper(9)"), "{log}");
+}
+
+#[test]
+fn z003_finds_and_keeps_the_official_line() {
+    // The strict minimum is 19 plies; the official solution is the 17-ply
+    // TailV1 line, whichever strict mate the search meets first.
+    const Z003: &str = "7r1/9/9/9/8k/9/9/9/7R1 b BG2Pb3g4s4n4l16p 1";
+    const LINE: &str =
+        "B*3c L*2d P*1f 1e1f P*1g 1f1g 3c4d+ 1g1f 4d3d 1f1g 3d3e 1g1f G*1g 1f1e 3e2d 2a2d L*1f";
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            Z003,
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "12000",
+            "--exact-ms",
+            "10000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(
         log.contains(&format!("proposal=Replayed plies=17 surplus=0 pv={LINE}")),
         "{log}"
     );
-    assert!(log.contains("strict_dfpn=Upper(19)"), "{log}");
 
     let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
         .args([

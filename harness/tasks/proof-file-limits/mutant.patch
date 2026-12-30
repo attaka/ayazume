@@ -1,0 +1,13 @@
+diff --git a/src/evidence.rs b/src/evidence.rs
+index be2e0a2..6d3f4a9 100644
+--- a/src/evidence.rs
++++ b/src/evidence.rs
+@@ -24,7 +24,7 @@ pub fn encode(root: &Board, dag: &ProofDag, mut limit: u64) -> Option<String> {
+         left: &mut u64,
+         d: usize,
+     ) -> Option<()> {
+-        if d > MAX_DEPTH || out.len() > MAX_BYTES {
++        if d > MAX_DEPTH && out.len() > MAX_BYTES {
+             return None;
+         }
+         *left = left.checked_sub(1)?;

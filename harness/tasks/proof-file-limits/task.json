@@ -1,0 +1,5 @@
+{
+  "kind": "mutant",
+  "allow": ["tests/evidence.rs"],
+  "tests": ["evidence"]
+}
