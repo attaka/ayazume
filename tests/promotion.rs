@@ -68,3 +68,21 @@ fn follows_early_promoted_rook_through_later_moves() {
     let expected = "5i5c+ 1c2b 5c2c 2b1a 2c1c";
     assert!(lines.iter().any(|l| l.join(" ") == expected));
 }
+
+#[test]
+fn promotion_removing_a_defender_reply_keeps_seed() {
+    // The horse on 2c also guards 1c. Promoting early only takes the reply 1d1c
+    // away, so the line still holds. All seeds end in the same mate.
+    let b = parse("7r1/9/6B2/5g1Pk/5+R1l1/8l/5P3/8S/9 b B3g3s4n2l15p 1", false).unwrap();
+    let pv="B*3b 2a2c 3b2c 1d1e 2c1d+ 1e1d R*1e 1d1e 2d2c+ 1e2f 4e4f R*3f 3c4d 2f1e 4d3c+ 3f3c 4f1f 1e1f G*1g 1f1e L*1f";
+    let lines = promotion_seeds(&b, pv).unwrap();
+    let want: std::collections::BTreeSet<Vec<String>> = [
+        "B*3b 2a2c 3b2c 1d1e 2c1d+ 1e1d R*1e 1d1e 2d2c+ 1e2f 4e4f R*3f 3c4d+ 2f1e 4d3c 3f3c 4f1f 1e1f G*1g 1f1e L*1f",
+        "B*3b 2a2c 3b2c+ 1d1e 2c1d 1e1d R*1e 1d1e 2d2c+ 1e2f 4e4f R*3f 3c4d 2f1e 4d3c+ 3f3c 4f1f 1e1f G*1g 1f1e L*1f",
+        "B*3b 2a2c 3b2c+ 1d1e 2c1d 1e1d R*1e 1d1e 2d2c+ 1e2f 4e4f R*3f 3c4d+ 2f1e 4d3c 3f3c 4f1f 1e1f G*1g 1f1e L*1f",
+    ]
+    .into_iter()
+    .map(|line| line.split_whitespace().map(str::to_owned).collect())
+    .collect();
+    assert_eq!(lines, want);
+}
