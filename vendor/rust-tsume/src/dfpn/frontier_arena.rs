@@ -722,6 +722,9 @@ mod tests {
         let root = Board::from_sfen(sfen).unwrap();
         let mut solver = DfpnSolver::new(visit_budget);
         solver.set_use_tt_engine(false);
+        // Only the proof arena is used. Without a deadline, PV selection
+        // may spend its own 500M-node budget (about 13 minutes on Z027).
+        solver.set_pv_select(false);
         let _ = solver.solve(&root);
         solver
             .arena

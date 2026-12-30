@@ -7,9 +7,6 @@
 # One test is skipped:
 #   - sibling_witnesses_match_independent_legal_move_list:
 #     requires the real bench/problems_core.tsv corpus, which is not vendored.
-# The copy also drops the Z027 search from harvest_all() in frontier_arena.rs:
-# the legacy graph solver does not return within 40 s on Z027 even with a
-# 1,000-node budget. The Z076 and Z147 searches and all playouts still run.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -28,19 +25,6 @@ path = Path(sys.argv[1])
 text = path.read_text()
 text = re.sub(r"\n\[\[example\]\][^\[]*", "\n", text)
 path.write_text(text)
-PY
-
-# Drop the Z027 search; fail if the line has changed.
-python3 - "$tmp/src/dfpn/frontier_arena.rs" <<'PY'
-import sys
-from pathlib import Path
-
-path = Path(sys.argv[1])
-text = path.read_text()
-line = "        boards.extend(harvest_solver_nodes(Z027, 60_000));\n"
-if text.count(line) != 1:
-    sys.exit("vendor_test.sh: expected exactly one Z027 search in harvest_all()")
-path.write_text(text.replace(line, ""))
 PY
 
 mkdir -p "$tmp/bench"
