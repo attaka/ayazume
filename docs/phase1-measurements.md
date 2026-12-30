@@ -63,3 +63,55 @@
 - `python3 -m unittest discover -s bench`: 15 tests OK
 - vendor `rust-tsume` tests（一時コピー、既知の4テスト除外）: **115 passed, 0 failed, 3 ignored, 4 filtered out**
   - 追加した bounded shortest テスト2件を含む。ベース `50b2d6b` の113件 + 追加2件。
+
+## 全234作の同一条件比較（12秒）
+
+条件は代表比較と同じ。
+
+- `--proposal-only --auto-nodes --proof-first --nodes 2000000 --ms 12000`
+- 6並列、各作品は変更前バイナリ→変更後バイナリの順に実行
+- 変更前: `origin/main` `50b2d6b`、変更後: `deepseek-phase1-bounded` `e7ed9b4`
+- 出力: `bounded_all_234_12s.csv`, `bounded_all_234_12s_summary.txt`
+
+### 結果サマリ
+
+| 項目 | 変更前 | 変更後 | 差 |
+|---|---:|---:|---:|
+| 提案あり | 144 / 234 | 144 / 234 | 0 |
+| タイムアウト | 0 | 0 | 0 |
+| 厳密上界 短縮 | - | 44作 | 44作で短縮、悪化0作、同値190作 |
+| 提案手数 短縮 | - | 31作 | 短縮31、悪化0、喪失0、新規獲得0 |
+| surplus 減少 | - | 17作 | 増加3作（z034, z045, z168） |
+| 公式手順と完全一致 | 34作 | 41作 | +7（9作で一致、2作で不一致へ） |
+| wall time 中央値 | 3787.5 ms | 7623.5 ms | 約2.01倍 |
+| wall time 平均 | 6014.3 ms | 7474.5 ms | +1460.2 ms（+24.3%） |
+| wall time 合計 | 1,407,336 ms | 1,749,022 ms | +341,686 ms（+24.3%） |
+| `proposal_search_ms` 中央値 | 2650 ms | 6547 ms | +3897 ms |
+| `proposal_search_ms` 合計 | 1,324,565 ms | 1,645,870 ms | +24.3% |
+
+- 短縮44作: z010, z019, z034, z037, z045, z048, z049, z061, z063, z068, z073, z077, z080, z084, z086, z087, z090, z093, z094, z100, z104, z105, z109, z119, z127, z135, z137, z140, z152, z157, z161, z162, z168, z171, z172, z183, z185, z186, z188, z190, z195, z205, z217, z221。
+- 提案の成否・stage/reason は全234作で変更前後一致（Complete 144、Search/Deadline 89、Proposal/Rejected 1 = z201）。
+- 公式手順一致の内訳: 新たに一致 z068, z077, z093, z100, z119, z127, z137, z152, z183 の9作、不一致へ z073, z188 の2作。
+- 提案ありの144作に限った wall time 中央値は 1081.0 ms → 4499.5 ms（+2356 ms）。追加探索を全提案作品で行うため。
+- 悪化として観測されたのは、surplus 増加3作（z034, z045, z168）と公式手順一致の喪失2作（z073, z188）のみ。厳密上界・提案手数の悪化、提案喪失は0。
+- 時間が100ms超増えた作品は131作、100ms超速くなった作品は0作。改善44作の wall delta 中央値は +1262 ms、未改善190作では +48.5 ms（ただし未改善のうち62作は+3000ms超で、追加探索の上限4秒が効いている）。
+
+### z045 の surplus 2→4 の原因
+
+- 変更前: `strict_dfpn=Upper(31)`、提案31手、surplus=2。
+- 変更後: bounded iterative deepening が `Upper(23)` の厳密証明を発見。その strict PV は23手だが、`propose_inner` の `filter_and_truncate_pv_controlled` が末尾の無駄合い（futile interposition）2手を除去し、21手の modulo-mate 提案になった。
+- 21手の提案は攻方の駒を B*1g の1回しか使わず、詰み時に手駒が4枚残るため surplus=4。変更前の31手提案は L*8c, B*9d, N*6c, L*8c など複数の攻方 drop を使っており、手駒2枚残り（surplus=2）だった。
+- 提案選択は既存どおり「より短い手数を優先」し、同じ手数の場合のみ surplus を比較する。今回の変更後提案は21手（変更前31手）なので、surplus が大きくても短い方を採用した。surplus の計算ミスではなく、より短い厳密証明・modulo 提案へ移った結果。同種の surplus 増加は z034（21→15手, 0→1）と z168（53→47手, 0→1）でも発生している。
+
+## 除外していた vendor テスト4件の実行結果
+
+通常の `vendor_test.sh` が除外していた4件を一時コピーで個別に実行した。
+
+- `dfpn::frontier_arena::tests::round_trip_harvested_positions`
+- `dfpn::frontier_arena::tests::distinct_positions_have_distinct_encodings`
+- `dfpn::frontier_arena::tests::move_round_trip_on_harvested_positions`
+  - 理由: `harvest_all()` が `Z076` を2,000,000ノードの旧グラフソルバで走査するため、CIの通常時間枠では終わらない。
+  - 実行結果: 3件まとめて **3 passed, 0 failed**（693.68秒、約11分34秒）。
+- `dfpn::frontier_witness::tests::sibling_witnesses_match_independent_legal_move_list`
+  - 理由: `vendor/rust-tsume/bench/problems_core.tsv` は外部の非ベンダーコーパスで、リポジトリには空のプレースホルダしかない。
+  - 実行結果: 本来のコーパスは入手できないため、`refs.json` の234 SFEN を3列目に置いた一時 `problems_core.tsv` で実行し、**1 passed, 0 failed**（0.10秒）。公式コーパスそのものではない点に注意。
