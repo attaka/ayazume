@@ -26,8 +26,8 @@ struct Calc {
     // Lowest path index a repetition has hit in the subtree being searched.
     touched: usize,
     price_memo: HashMap<PriceKey, bool>,
-    values: HashMap<(PosKey, PathKey), u32>,
-    pairs: HashMap<(PosKey, PathKey), Vec<(Move, Move)>>,
+    values: HashMap<(PosKey, PathKey, u16), u32>,
+    pairs: HashMap<(PosKey, PathKey, u16), Vec<(Move, Move)>>,
 }
 
 impl Calc {
@@ -136,13 +136,14 @@ impl Calc {
         result
     }
 
-    fn strict_value(&mut self, b: &Board, path: &mut Vec<Board>) -> u32 {
-        let key = (b.position_key(), self.path_key(path));
+    // INF means no mate within max plies.
+    fn strict_value(&mut self, b: &Board, path: &mut Vec<Board>, max: u16) -> u32 {
+        let key = (b.position_key(), self.path_key(path), max);
         if let Some(&v) = self.values.get(&key) {
             return v;
         }
         let mut value = INF;
-        for h in 0..=MAX_H {
+        for h in 0..=max {
             if self.can_mate(b, h, path) {
                 value = u32::from(h);
                 break;
@@ -234,12 +235,12 @@ impl Calc {
         p.squares[m.to as usize].is_none() && m.from != p.king_sq(p.turn)
     }
 
-    fn discounted(&mut self, p: &Board, path: &mut Vec<Board>) -> Vec<(Move, Move)> {
-        let key = (p.position_key(), self.path_key(path));
+    fn discounted(&mut self, p: &Board, path: &mut Vec<Board>, max: u16) -> Vec<(Move, Move)> {
+        let key = (p.position_key(), self.path_key(path), max);
         if let Some(pairs) = self.pairs.get(&key) {
             return pairs.clone();
         }
-        let d = self.strict_value(p, path);
+        let d = self.strict_value(p, path, max);
         let mut out = Vec::new();
         if d < INF {
             for a in self.legal_for(p) {
@@ -254,7 +255,7 @@ impl Calc {
                     let r = q.apply(c);
                     path.push(p.clone());
                     path.push(q.clone());
-                    let after = self.strict_value(&r, path);
+                    let after = self.strict_value(&r, path, max);
                     path.pop();
                     path.pop();
                     if after == INF {
@@ -300,7 +301,9 @@ impl Calc {
             } else if h == 0 {
                 false
             } else {
-                let pairs = self.discounted(b, path);
+                // A discounted round still costs one unit, so a position
+                // that is priced within h is mated within 2h plies.
+                let pairs = self.discounted(b, path, 2 * h);
                 path.push(b.clone());
                 let mut all = true;
                 for m in moves {
@@ -352,7 +355,7 @@ fn bounds_match_the_independent_price() {
     for (sfen, explicit, strict, price) in POSITIONS {
         let root = parse(sfen, explicit).unwrap();
         let mut calc = Calc::new(&root);
-        let d = calc.strict_value(&root, &mut Vec::new());
+        let d = calc.strict_value(&root, &mut Vec::new(), MAX_H);
         let p = calc.price_of(&root);
         assert_eq!(d, strict, "{sfen}: strict distance");
         assert_eq!(p, price, "{sfen}: price");
