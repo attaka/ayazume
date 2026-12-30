@@ -654,20 +654,43 @@ pub(crate) fn order_checking_moves(board: &Board, moves: &mut [Move]) {
     };
     let kf = file_of(ksq);
     let kr = rank_of(ksq);
-    moves.sort_by_cached_key(|&mv| {
+    sort_by_small_key(moves, |mv| {
         let df = (file_of(mv.to) - kf).abs();
         let dr = (rank_of(mv.to) - kr).abs();
         let dist = df.max(dr);
-        let not_capture = i32::from(board.squares[mv.to as usize].is_none());
-        let not_prom = i32::from(!mv.promote);
+        let not_capture = u32::from(board.squares[mv.to as usize].is_none());
+        let not_prom = u32::from(!mv.promote);
         let drop_pen = match mv.drop_kind {
             None => 0,
             Some(PieceKind::Gold | PieceKind::Silver) => 1,
             Some(PieceKind::Rook | PieceKind::Bishop) => 2,
             Some(_) => 3,
         };
-        (dist > 1, not_capture, dist, not_prom, drop_pen)
+        // Compares like `(dist > 1, not_capture, dist, not_prom, drop_pen)`.
+        u32::from(dist > 1) << 8 | not_capture << 7 | (dist as u32) << 3 | not_prom << 2 | drop_pen
     });
+}
+
+/// Stable sort by a key evaluated once per move.
+fn sort_by_small_key(moves: &mut [Move], key: impl Fn(Move) -> u32) {
+    const SMALL: usize = 48;
+    if moves.len() > SMALL {
+        moves.sort_by_cached_key(|&mv| key(mv));
+        return;
+    }
+    let mut keys = [0u32; SMALL];
+    for i in 0..moves.len() {
+        let mv = moves[i];
+        let k = key(mv);
+        let mut at = i;
+        while at > 0 && keys[at - 1] > k {
+            keys[at] = keys[at - 1];
+            moves[at] = moves[at - 1];
+            at -= 1;
+        }
+        keys[at] = k;
+        moves[at] = mv;
+    }
 }
 
 fn interposition_piece_rank(mv: Move) -> u8 {
@@ -691,50 +714,58 @@ pub(crate) fn build_delayed_evasions(
     mut real: Vec<Move>,
     mut inter: Vec<Move>,
 ) -> (Vec<Move>, usize) {
+    let defer_start = append_delayed_evasions(board, &mut real, &mut inter);
+    (real, defer_start)
+}
+
+/// [`build_delayed_evasions`] in place: moves `inter` to the end of `real`
+/// and returns `defer_start`.
+pub(crate) fn append_delayed_evasions(
+    board: &Board,
+    real: &mut Vec<Move>,
+    inter: &mut Vec<Move>,
+) -> usize {
     if inter.len() <= 1 {
-        real.extend(inter);
-        let len = real.len();
-        return (real, len);
+        real.append(inter);
+        return real.len();
     }
     let ksq = board.king_sq(board.turn);
-    inter.sort_by_cached_key(|&mv| {
+    sort_by_small_key(inter, |mv| {
         let dist = ksq.map_or(0, |k| {
             (file_of(mv.to) - file_of(k))
                 .abs()
                 .max((rank_of(mv.to) - rank_of(k)).abs())
         });
-        (
-            mv.from.is_none(), // board interpositions before drop interpositions
-            dist,
-            mv.to,
-            interposition_piece_rank(mv),
-            u8::from(!mv.promote),
-        )
+        // Board interpositions before drop interpositions, then by
+        // `(dist, to, piece rank, !promote)`.
+        u32::from(mv.from.is_none()) << 15
+            | (dist as u32) << 11
+            | u32::from(mv.to) << 4
+            | u32::from(interposition_piece_rank(mv)) << 1
+            | u32::from(!mv.promote)
     });
-    let mut reps = Vec::with_capacity(inter.len());
-    let mut deferred = Vec::new();
-    let mut seen_drop_sq = [false; 81];
-    let mut seen_board_pair: Vec<(u8, u8)> = Vec::new();
-    for mv in inter {
-        if let Some(from) = mv.from {
-            let pair = (from, mv.to);
-            if seen_board_pair.contains(&pair) {
-                deferred.push(mv);
-            } else {
-                seen_board_pair.push(pair);
-                reps.push(mv);
-            }
-        } else if !seen_drop_sq[mv.to as usize] {
-            seen_drop_sq[mv.to as usize] = true;
-            reps.push(mv);
+    // One drop per square and one board move per (from, to) stay awake.
+    let awake_start = real.len();
+    let mut seen_drops = 0u128;
+    inter.retain(|&mv| {
+        let first = if mv.from.is_none() {
+            let bit = 1u128 << mv.to;
+            let first = seen_drops & bit == 0;
+            seen_drops |= bit;
+            first
         } else {
-            deferred.push(mv);
+            !real[awake_start..]
+                .iter()
+                .any(|m| m.from == mv.from && m.to == mv.to)
+        };
+        if first {
+            real.push(mv);
         }
-    }
-    real.extend(reps);
+        !first
+    });
     let defer_start = real.len();
-    real.extend(deferred);
-    (real, defer_start)
+    real.append(inter);
+    defer_start
 }
 
 /// Board-only key (squares + turn, hands excluded) for the dominance

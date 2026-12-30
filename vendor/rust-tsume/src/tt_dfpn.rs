@@ -5,12 +5,13 @@
 //! zero-clone `make_move`/`unmake_move` search, O(1) static df-pn+ + 1-ply
 //! mate detection, and delayed interposition chains (Phase T-3 + T-4).
 
-use crate::board::{file_of, make_sq, rank_of, Board, Move, Square};
+use crate::board::{Board, Move, Square};
 use crate::control::{Control, StopReason};
-use crate::dfpn::{build_delayed_evasions, gen_moves, order_checking_moves, sat_add, INF};
+use crate::dfpn::{append_delayed_evasions, order_checking_moves, sat_add, INF};
 use crate::movegen::{
-    any_evasion, can_drop_check_of_kind, can_drop_interposition_of_kind, checking_moves,
-    count_attackers_both, evasion_moves, is_mated, piece_attacks_square,
+    adjacent_squares, any_evasion, attack_set, can_drop_interposition_of_kind, check_drop_kinds,
+    checking_moves, checking_moves_into, count_attackers_both, evasion_moves, evasion_moves_into,
+    interposition_drop_kinds, is_mated,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{
@@ -101,6 +102,86 @@ pub fn unpack_hand(v: u32) -> [u8; 7] {
 #[inline]
 pub fn hand_geq(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) & HAND_BORROW_MASK) == 0
+}
+
+/// Attacker and defender hand bounds, both packed.
+type HandPair = (u32, u32);
+
+const PACKED_NO_HAND: u32 = 0;
+/// `pack_hand(&MAX_HAND)`.
+const PACKED_MAX_HAND: u32 = {
+    let mut v = 0;
+    let mut k = 0;
+    while k < 7 {
+        v |= (MAX_HAND[k] as u32) << HAND_SHIFTS[k];
+        k += 1;
+    }
+    v
+};
+
+/// All bits of the fields in which `a` is at least `b`.
+#[inline]
+fn packed_geq_fields(a: u32, b: u32) -> u32 {
+    const FIVE: u32 = 1 << 5;
+    const THREE: u32 = (1 << 9) | (1 << 13) | (1 << 17) | (1 << 21);
+    const TWO: u32 = (1 << 24) | (1 << 27);
+    // The guard bit above a field survives the subtraction iff a >= b
+    // there. Subtracting the field's lowest bit from it fills the field.
+    let guard = ((a | HAND_BORROW_MASK) - b) & HAND_BORROW_MASK;
+    guard - (((guard & FIVE) >> 5) | ((guard & THREE) >> 3) | ((guard & TWO) >> 2))
+}
+
+/// Componentwise maximum.
+#[inline]
+fn packed_max(a: u32, b: u32) -> u32 {
+    let ge = packed_geq_fields(a, b);
+    (a & ge) | (b & !ge)
+}
+
+/// Componentwise minimum.
+#[inline]
+fn packed_min(a: u32, b: u32) -> u32 {
+    let ge = packed_geq_fields(a, b);
+    (b & ge) | (a & !ge)
+}
+
+/// `bits`, with `if_open` in each field that is empty in `cur` and whose
+/// kind is in `kinds` (bit `hk as usize`).
+#[inline]
+fn packed_set_open(bits: u32, cur: u32, kinds: u8, if_open: u32) -> u32 {
+    let mut open = 0;
+    for k in 0..7 {
+        let field = u32::from(HAND_MASKS[k]) << HAND_SHIFTS[k];
+        if kinds >> k & 1 != 0 && cur & field == 0 {
+            open |= field;
+        }
+    }
+    (bits & !open) | (if_open & open)
+}
+
+/// Packed form of [`adjust_atk_hand_back_or`] and
+/// [`adjust_def_hand_back_and`], which are the same function.
+#[inline]
+fn adjust_packed_hand_back(bits: u32, mv: Move, captured: Option<Piece>) -> u32 {
+    let kind = if mv.from.is_none() {
+        mv.drop_kind
+    } else {
+        captured.map(|p| p.kind)
+    };
+    let Some(hk) = kind.and_then(PieceKind::as_hand_kind) else {
+        return bits;
+    };
+    let k = hk as usize;
+    let have = (bits >> HAND_SHIFTS[k]) & u32::from(HAND_MASKS[k]);
+    let one = 1 << HAND_SHIFTS[k];
+    if mv.from.is_none() {
+        if have < u32::from(MAX_HAND[k]) {
+            return bits + one;
+        }
+    } else if have > 0 {
+        return bits - one;
+    }
+    bits
 }
 
 #[inline]
@@ -277,13 +358,13 @@ impl TtEntry {
 
 enum LookupHit {
     Proven {
-        proof_hand: ([u8; 7], [u8; 7]),
+        proof_hand: HandPair,
         best_mv: Option<Move>,
         via_dom: bool,
     },
     Disproven {
-        atk_cap: [u8; 7],
-        def_need: [u8; 7],
+        atk_cap: u32,
+        def_need: u32,
         via_dom: bool,
     },
     Exact {
@@ -311,6 +392,16 @@ const TAG_IS_OR: u16 = 1 << 14;
 fn cluster_tag(key_lo: u64, key_hi: u64, is_or: bool) -> u16 {
     let fp = ((key_lo >> 32) ^ (key_hi >> 32) ^ (key_hi >> 16)) as u16 & 0x3FFF;
     TAG_VALID | if is_or { TAG_IS_OR } else { 0 } | fp
+}
+
+/// Bit `i` is set when way `i` holds `tag`.
+#[inline(always)]
+fn matching_ways(tags: &[u16; CLUSTER_WAYS], tag: u16) -> u8 {
+    let mut ways = 0u8;
+    for (i, &t) in tags.iter().enumerate() {
+        ways |= u8::from(t == tag) << i;
+    }
+    ways
 }
 
 /// Fixed-memory transposition table of the unbounded TT engine.
@@ -462,10 +553,12 @@ impl TtTable {
         (key_lo as usize) & self.mask
     }
 
+    /// Hint the tags `key_lo` maps to into the cache. A lookup reads them
+    /// first, and most lookups end there.
     #[inline(always)]
     fn prefetch(&self, key_lo: u64) {
-        let idx = self.cluster_idx(key_lo);
-        let ptr = (&self.clusters[idx] as *const Cluster).cast::<u8>();
+        let ptr: *const [u16; CLUSTER_WAYS] = &self.tags[self.cluster_idx(key_lo)];
+        // SAFETY: a prefetch is only a hint; it reads and writes nothing.
         #[cfg(target_arch = "aarch64")]
         unsafe {
             std::arch::asm!(
@@ -474,7 +567,15 @@ impl TtTable {
                 options(nostack, readonly, preserves_flags),
             );
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            std::arch::asm!(
+                "prefetcht0 [{p}]",
+                p = in(reg) ptr,
+                options(nostack, readonly, preserves_flags),
+            );
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let _ = ptr;
     }
 
@@ -526,12 +627,7 @@ impl TtTable {
         let idx = self.cluster_idx(key_lo);
         let want = cluster_tag(key_lo, key_hi, is_or);
         let tags = &self.tags[idx];
-        let mut cand: u8 = 0;
-        for (i, &tag) in tags.iter().enumerate() {
-            if tag == want {
-                cand |= 1u8 << i;
-            }
-        }
+        let mut cand = matching_ways(tags, want);
         if cand == 0 {
             return LookupHit::Miss;
         }
@@ -547,15 +643,15 @@ impl TtTable {
             if use_dominance {
                 if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
                     return LookupHit::Proven {
-                        proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                        proof_hand: (e.hand_atk, e.hand_def),
                         best_mv: e.best_mv(),
                         via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
                     };
                 }
                 if e.dn == 0 && hand_geq(e.hand_atk, cur_atk) && hand_geq(cur_def, e.hand_def) {
                     return LookupHit::Disproven {
-                        atk_cap: unpack_hand(e.hand_atk),
-                        def_need: unpack_hand(e.hand_def),
+                        atk_cap: e.hand_atk,
+                        def_need: e.hand_def,
                         via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
                     };
                 }
@@ -568,15 +664,15 @@ impl TtTable {
         if let Some(e) = exact_slot {
             if e.pn == 0 {
                 return LookupHit::Proven {
-                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                    proof_hand: (e.hand_atk, e.hand_def),
                     best_mv: e.best_mv(),
                     via_dom: false,
                 };
             }
             if e.dn == 0 {
                 return LookupHit::Disproven {
-                    atk_cap: unpack_hand(e.hand_atk),
-                    def_need: unpack_hand(e.hand_def),
+                    atk_cap: e.hand_atk,
+                    def_need: e.hand_def,
                     via_dom: false,
                 };
             }
@@ -648,19 +744,16 @@ impl TtTable {
         self.stores.set(self.stores.get() + 1);
         let gen = self.generation;
         let idx = self.cluster_idx(key_lo);
+        let tag = cluster_tag(key_lo, key_hi, is_or);
+        let tags = &self.tags[idx];
         let cluster = &mut self.clusters[idx];
 
-        let mut empty_slot: Option<usize> = None;
-        let mut worst_slot: usize = 0;
-        let mut worst_prio: u64 = u64::MAX;
-
-        for (i, e) in cluster.iter_mut().enumerate() {
-            if !e.valid() {
-                if empty_slot.is_none() {
-                    empty_slot = Some(i);
-                }
-                continue;
-            }
+        // An entry for the same position always carries the same tag, so
+        // only the matching ways can absorb the new value.
+        let mut same = matching_ways(tags, tag);
+        while same != 0 {
+            let e = &mut cluster[same.trailing_zeros() as usize];
+            same &= same - 1;
             if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
                 if e.hand_atk == hand_atk && e.hand_def == hand_def {
                     if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
@@ -731,30 +824,28 @@ impl TtTable {
                     }
                 }
             }
-            let is_term = u64::from(e.pn == 0 || e.dn == 0);
-            let same_gen = u64::from(e.generation() == gen);
-            let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount_val());
-            if prio < worst_prio {
-                worst_prio = prio;
-                worst_slot = i;
-            }
         }
 
-        let target = if let Some(slot) = empty_slot {
+        // Take the first empty way, or evict the entry of least priority.
+        let empty = matching_ways(tags, 0);
+        let target = if empty != 0 {
             self.stored_entries += 1;
-            slot
+            empty.trailing_zeros() as usize
         } else {
+            self.replacements.set(self.replacements.get() + 1);
+            let mut worst_slot = 0;
+            let mut worst_prio = u64::MAX;
+            for (i, e) in cluster.iter().enumerate() {
+                let is_term = u64::from(e.pn == 0 || e.dn == 0);
+                let same_gen = u64::from(e.generation() == gen);
+                let prio = (is_term << 40) | (same_gen << 39) | u64::from(e.amount_val());
+                if prio < worst_prio {
+                    worst_prio = prio;
+                    worst_slot = i;
+                }
+            }
             worst_slot
         };
-        let replaced = cluster[target].valid()
-            && !(cluster[target].key_lo == key_lo
-                && cluster[target].key_hi == key_hi
-                && cluster[target].is_or() == is_or
-                && cluster[target].hand_atk == hand_atk
-                && cluster[target].hand_def == hand_def);
-        if replaced {
-            self.replacements.set(self.replacements.get() + 1);
-        }
         cluster[target] = TtEntry {
             key_lo,
             key_hi,
@@ -765,7 +856,7 @@ impl TtTable {
             amount: TtEntry::pack_amount_dist(amount, min_dist),
             meta: TtEntry::pack_meta(is_or, gen, best_mv, hd),
         };
-        self.tags[idx][target] = cluster_tag(key_lo, key_hi, is_or);
+        self.tags[idx][target] = tag;
     }
 }
 
@@ -876,6 +967,13 @@ pub(crate) fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7
     cap
 }
 
+/// Packed form of [`proof_def_cap_at_mated`].
+#[inline]
+fn packed_def_cap_at_mated(board: &Board, cur_def: u32) -> u32 {
+    let kinds = interposition_drop_kinds(board);
+    packed_set_open(PACKED_MAX_HAND, cur_def, kinds, PACKED_NO_HAND)
+}
+
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created AND child
 /// (`child` is post-move; `captured` is `undo.captured`) without cloning `parent`.
 pub(crate) fn static_eval_and_post(
@@ -919,38 +1017,15 @@ pub(crate) fn static_eval_and_post(
         pn += UNIT;
     }
     if let Some(ksq) = child.king_sq(def_color) {
-        let kf = file_of(ksq);
-        let kr = rank_of(ksq);
-        let moved_pc = child.squares[to as usize];
-        let mut escapes = 0u32;
-        for df in -1..=1 {
-            for dr in -1..=1 {
-                if df == 0 && dr == 0 {
-                    continue;
-                }
-                let Some(nsq) = make_sq(kf + df, kr + dr) else {
-                    continue;
-                };
-                if child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
-                    continue;
-                }
-                if moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, nsq)) {
-                    continue;
-                }
-                escapes += 1;
-            }
-        }
+        let attacked = attack_set(child, to);
+        let adjacent = adjacent_squares(ksq);
+        let escapes = (adjacent & !child.occ(def_color) & !attacked).count_ones();
         if escapes <= 1 {
             dn += UNIT;
         } else if escapes >= 4 {
             pn += UNIT;
         }
-        let tf = file_of(to);
-        let tr = rank_of(to);
-        if ((tf - kf).abs() > 1 || (tr - kr).abs() > 1)
-            && (mv.from.is_none()
-                || moved_pc.is_some_and(|mp| piece_attacks_square(child, to, mp, ksq)))
-        {
+        if adjacent >> to & 1 == 0 && (mv.from.is_none() || attacked >> ksq & 1 != 0) {
             pn += UNIT;
         }
     }
@@ -972,22 +1047,7 @@ pub(crate) fn static_eval_or_post(
         return (4, 2);
     }
     if was_king_move {
-        let tf = file_of(mv.to);
-        let tr = rank_of(mv.to);
-        let mut escapes = 0u32;
-        for df in -1..=1 {
-            for dr in -1..=1 {
-                if df == 0 && dr == 0 {
-                    continue;
-                }
-                let Some(nsq) = make_sq(tf + df, tr + dr) else {
-                    continue;
-                };
-                if !child.squares[nsq as usize].is_some_and(|p| p.color == def_color) {
-                    escapes += 1;
-                }
-            }
-        }
+        let escapes = (adjacent_squares(mv.to) & !child.occ(def_color)).count_ones();
         return if escapes >= 4 {
             (4, 2)
         } else if escapes <= 1 {
@@ -1018,19 +1078,13 @@ struct ChildState {
     pn: u32,
     dn: u32,
     hd: bool,
-    ph: Option<([u8; 7], [u8; 7])>,
-    dh: Option<([u8; 7], [u8; 7])>,
+    ph: Option<HandPair>,
+    dh: Option<HandPair>,
     min_dist: u16,
     reprove_blocked: bool,
 }
 
-type SearchNodeOut = (
-    u32,
-    u32,
-    bool,
-    Option<([u8; 7], [u8; 7])>,
-    Option<([u8; 7], [u8; 7])>,
-);
+type SearchNodeOut = (u32, u32, bool, Option<HandPair>, Option<HandPair>);
 
 /// Raw outcome of the TT search, **unverified**. A raw `Mate` / `NoMate`
 /// rests on TT entries and hand-dominance transfers whose internal
@@ -1291,6 +1345,10 @@ pub struct TtSolver {
     path: Vec<u64>,
     path_counts: [u16; 256],
     child_arena: Vec<ChildState>,
+    /// Emptied move lists of finished nodes, kept for their allocations.
+    move_buffers: Vec<Vec<Move>>,
+    /// Scratch for generating a defender node's interpositions.
+    interpositions: Vec<Move>,
     depth_visits: Vec<u64>,
     est_calls: u64,
     est_ns: u64,
@@ -1326,6 +1384,8 @@ impl TtSolver {
             path: Vec::with_capacity(256),
             path_counts: [0u16; 256],
             child_arena: Vec::with_capacity(2048),
+            move_buffers: Vec::new(),
+            interpositions: Vec::new(),
             depth_visits: vec![0; 256],
             est_calls: 0,
             est_ns: 0,
@@ -1807,64 +1867,95 @@ impl TtSolver {
         self.path_counts[(hash & 255) as usize] != 0 && self.path.contains(&hash)
     }
 
+    /// Append the children for `moves` to the arena.
     #[allow(clippy::too_many_arguments)]
-    fn init_child(
+    #[inline(never)]
+    fn init_children(
         &mut self,
         board: &mut Board,
-        mv: Move,
+        moves: &[Move],
         child_is_or: bool,
         parent_atk_bits: u32,
         parent_def_bits: u32,
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
-    ) -> ChildState {
-        let (child_hash, bh1, bh2, parent_captured) = board.peek_move_hashes(mv);
-        let atk_bits = if !child_is_or {
-            adjust_packed_hand_forward(parent_atk_bits, mv, parent_captured)
-        } else {
-            parent_atk_bits
-        };
-        let def_bits = if child_is_or {
-            adjust_packed_hand_forward(parent_def_bits, mv, parent_captured)
-        } else {
-            parent_def_bits
-        };
-
-        let was_king_move = mv.from == board.king_sq(board.turn);
-        let mut undo_opt = None;
-        let reprove_blocked = if let Some(avoid) = reprove_avoid {
-            let undo = board.make_move(mv);
-            let blocked = avoid.contains(&ExactBoardKey::from_board(board));
-            undo_opt = Some(undo);
-            blocked
-        } else {
-            false
-        };
-
-        if self.is_on_path(child_hash) || reprove_blocked {
-            if let Some(undo) = undo_opt {
-                board.unmake_move(mv, undo);
+    ) {
+        // Hash a block of children first, so that every lookup finds its
+        // tags already on their way into the cache.
+        for block in moves.chunks(16) {
+            let mut peeks = [(0, 0, 0, None); 16];
+            for (peek, &mv) in peeks.iter_mut().zip(block) {
+                *peek = board.peek_move_hashes(mv);
+                self.tt.prefetch(peek.1);
             }
-            return ChildState {
-                mv,
-                captured: parent_captured,
-                hash: child_hash,
-                board_hash: bh1,
-                board_hash2: bh2,
-                atk_bits,
-                def_bits,
-                pn: INF,
-                dn: 0,
-                hd: true,
-                ph: None,
-                dh: None,
-                min_dist: MIN_DIST_MAX,
-                reprove_blocked,
-            };
+            for (&peek, &mv) in peeks.iter().zip(block) {
+                self.push_child(
+                    board,
+                    mv,
+                    peek,
+                    child_is_or,
+                    parent_atk_bits,
+                    parent_def_bits,
+                    reprove_avoid,
+                );
+            }
         }
+    }
 
+    /// Append the child after `mv`, for which `board.peek_move_hashes`
+    /// returned the given tuple, to the arena.
+    #[allow(clippy::too_many_arguments)]
+    fn push_child(
+        &mut self,
+        board: &mut Board,
+        mv: Move,
+        (hash, board_hash, board_hash2, captured): (u64, u64, u64, Option<Piece>),
+        child_is_or: bool,
+        parent_atk_bits: u32,
+        parent_def_bits: u32,
+        reprove_avoid: Option<&HashSet<ExactBoardKey>>,
+    ) {
+        let hashes = [hash, board_hash, board_hash2];
+        let (atk_bits, def_bits) = if child_is_or {
+            (
+                parent_atk_bits,
+                adjust_packed_hand_forward(parent_def_bits, mv, captured),
+            )
+        } else {
+            (
+                adjust_packed_hand_forward(parent_atk_bits, mv, captured),
+                parent_def_bits,
+            )
+        };
+        let reprove_blocked = reprove_avoid.is_some_and(|avoid| {
+            let undo = board.make_move_hashed(mv, hashes);
+            let blocked = avoid.contains(&ExactBoardKey::from_board(board));
+            board.unmake_move(mv, undo);
+            blocked
+        });
+        let mut child = ChildState {
+            mv,
+            captured,
+            hash,
+            board_hash,
+            board_hash2,
+            atk_bits,
+            def_bits,
+            pn: INF,
+            dn: 0,
+            hd: false,
+            ph: None,
+            dh: None,
+            min_dist: MIN_DIST_MAX,
+            reprove_blocked,
+        };
+        if reprove_blocked || self.is_on_path(hash) {
+            child.hd = true;
+            self.child_arena.push(child);
+            return;
+        }
         match self.tt.lookup_keys(
-            bh1,
-            bh2,
+            board_hash,
+            board_hash2,
             atk_bits,
             def_bits,
             child_is_or,
@@ -1878,25 +1969,9 @@ impl TtSolver {
                 if via_dom {
                     self.dom_proof_hits += 1;
                 }
-                if let Some(undo) = undo_opt {
-                    board.unmake_move(mv, undo);
-                }
-                return ChildState {
-                    mv,
-                    captured: parent_captured,
-                    hash: child_hash,
-                    board_hash: bh1,
-                    board_hash2: bh2,
-                    atk_bits,
-                    def_bits,
-                    pn: 0,
-                    dn: INF,
-                    hd: false,
-                    ph: Some(proof_hand),
-                    dh: None,
-                    min_dist: MIN_DIST_MAX,
-                    reprove_blocked,
-                };
+                child.pn = 0;
+                child.dn = INF;
+                child.ph = Some(proof_hand);
             }
             LookupHit::Disproven {
                 atk_cap,
@@ -1906,25 +1981,7 @@ impl TtSolver {
                 if via_dom {
                     self.dom_disproof_hits += 1;
                 }
-                if let Some(undo) = undo_opt {
-                    board.unmake_move(mv, undo);
-                }
-                return ChildState {
-                    mv,
-                    captured: parent_captured,
-                    hash: child_hash,
-                    board_hash: bh1,
-                    board_hash2: bh2,
-                    atk_bits,
-                    def_bits,
-                    pn: INF,
-                    dn: 0,
-                    hd: false,
-                    ph: None,
-                    dh: Some((atk_cap, def_need)),
-                    min_dist: MIN_DIST_MAX,
-                    reprove_blocked,
-                };
+                child.dh = Some((atk_cap, def_need));
             }
             LookupHit::Exact {
                 pn,
@@ -1933,100 +1990,54 @@ impl TtSolver {
                 min_dist,
                 ..
             } => {
-                if let Some(undo) = undo_opt {
-                    board.unmake_move(mv, undo);
-                }
-                return ChildState {
-                    mv,
-                    captured: parent_captured,
-                    hash: child_hash,
-                    board_hash: bh1,
-                    board_hash2: bh2,
-                    atk_bits,
-                    def_bits,
-                    pn: pn.min(EST_CLAMP),
-                    dn: dn.min(EST_CLAMP),
-                    // Propagate the recorded history-dependence taint: an
-                    // aggregate computed with repetition leaves on another
-                    // path must not re-enter this path as path-independent.
-                    hd,
-                    ph: None,
-                    dh: None,
-                    min_dist,
-                    reprove_blocked,
-                };
+                child.pn = pn.min(EST_CLAMP);
+                child.dn = dn.min(EST_CLAMP);
+                // Propagate the recorded history-dependence taint: an
+                // aggregate computed with repetition leaves on another
+                // path must not re-enter this path as path-independent.
+                child.hd = hd;
+                child.min_dist = min_dist;
             }
-            LookupHit::Miss => {}
+            LookupHit::Miss => {
+                let was_king_move = mv.from == board.king_sq(board.turn);
+                let undo = board.make_move_hashed(mv, hashes);
+                debug_assert_eq!(hash, board.compute_hash());
+                debug_assert_eq!((board_hash, board_hash2), board.compute_board_hashes());
+                debug_assert_eq!(atk_bits, pack_hand(board.hand(self.attacker_color)));
+                debug_assert_eq!(def_bits, pack_hand(board.hand(self.attacker_color.opp())));
+                debug_assert!(child_is_or || !any_evasion(board) == is_mated(board));
+                if !child_is_or && !any_evasion(board) {
+                    child.pn = 0;
+                    child.dn = INF;
+                    child.ph = Some(self.store_mated(board, atk_bits, def_bits));
+                } else {
+                    let (pn, dn) =
+                        self.static_eval(board, mv, captured, child_is_or, was_king_move);
+                    child.pn = pn.min(EST_CLAMP);
+                    child.dn = dn.min(EST_CLAMP);
+                }
+                board.unmake_move(mv, undo);
+            }
         }
+        self.child_arena.push(child);
+    }
 
-        let undo = match undo_opt {
-            Some(u) => u,
-            None => board.make_move(mv),
-        };
-        debug_assert_eq!(child_hash, board.hash);
-        debug_assert_eq!(bh1, board.board_hash);
-        debug_assert_eq!(bh2, board.board_hash2);
-        debug_assert_eq!(atk_bits, pack_hand(board.hand(self.attacker_color)));
-        debug_assert_eq!(def_bits, pack_hand(board.hand(self.attacker_color.opp())));
-
-        if !child_is_or {
-            debug_assert_eq!(!any_evasion(board), is_mated(board));
-        }
-        if !child_is_or && !any_evasion(board) {
-            let cur_def = *board.hand(self.attacker_color.opp());
-            let atk_need = [0u8; 7];
-            let def_cap = if self.use_dominance {
-                proof_def_cap_at_mated(board, &cur_def)
-            } else {
-                cur_def
-            };
-            let (ha, hd) = if self.use_dominance {
-                (pack_hand(&atk_need), pack_hand(&def_cap))
-            } else {
-                (atk_bits, def_bits)
-            };
-            self.tt.store(
-                bh1,
-                bh2,
-                false,
-                ha,
-                hd,
-                0,
-                INF,
-                1,
-                None,
-                self.use_dominance,
-                false,
-            );
-            board.unmake_move(mv, undo);
-            return ChildState {
-                mv,
-                captured: parent_captured,
-                hash: child_hash,
-                board_hash: bh1,
-                board_hash2: bh2,
-                atk_bits,
-                def_bits,
-                pn: 0,
-                dn: INF,
-                hd: false,
-                ph: Some((atk_need, def_cap)),
-                dh: None,
-                min_dist: MIN_DIST_MAX,
-                reprove_blocked,
-            };
-        }
-
+    /// Static `(pn, dn)` of the unseen position `child` reached by `mv`.
+    #[inline]
+    fn static_eval(
+        &mut self,
+        child: &Board,
+        mv: Move,
+        captured: Option<Piece>,
+        child_is_or: bool,
+        was_king_move: bool,
+    ) -> (u32, u32) {
         let def_color = self.attacker_color.opp();
-        let t_est = if self.profile_est {
-            Some(Instant::now())
+        let t_est = self.profile_est.then(Instant::now);
+        let estimate = if child_is_or {
+            static_eval_or_post(child, mv, captured, was_king_move, def_color)
         } else {
-            None
-        };
-        let (pn, dn) = if child_is_or {
-            static_eval_or_post(board, mv, parent_captured, was_king_move, def_color)
-        } else {
-            static_eval_and_post(board, mv, parent_captured, def_color)
+            static_eval_and_post(child, mv, captured, def_color)
         };
         if let Some(t0) = t_est {
             self.est_calls += 1;
@@ -2036,23 +2047,7 @@ impl TtSolver {
             self.est_calls_by_depth[est_depth] += 1;
             self.est_ns_by_depth[est_depth] += est_elapsed;
         }
-        board.unmake_move(mv, undo);
-        ChildState {
-            mv,
-            captured: parent_captured,
-            hash: child_hash,
-            board_hash: bh1,
-            board_hash2: bh2,
-            atk_bits,
-            def_bits,
-            pn: pn.min(EST_CLAMP),
-            dn: dn.min(EST_CLAMP),
-            hd: false,
-            ph: None,
-            dh: None,
-            min_dist: MIN_DIST_MAX,
-            reprove_blocked,
-        }
+        estimate
     }
 
     fn search_node(
@@ -2092,6 +2087,31 @@ impl TtSolver {
         res
     }
 
+    /// Record the checkmated defender node `board` and return its proof
+    /// hands.
+    fn store_mated(&mut self, board: &Board, atk_bits: u32, def_bits: u32) -> HandPair {
+        let (stored, proof_hand) = if self.use_dominance {
+            let cap = packed_def_cap_at_mated(board, def_bits);
+            ((PACKED_NO_HAND, cap), (PACKED_NO_HAND, cap))
+        } else {
+            ((atk_bits, def_bits), (PACKED_NO_HAND, def_bits))
+        };
+        self.tt.store(
+            board.board_hash,
+            board.board_hash2,
+            false,
+            stored.0,
+            stored.1,
+            0,
+            INF,
+            1,
+            None,
+            self.use_dominance,
+            false,
+        );
+        proof_hand
+    }
+
     fn search_inner(
         &mut self,
         board: &mut Board,
@@ -2102,16 +2122,18 @@ impl TtSolver {
         ext_stop: Option<&AtomicBool>,
     ) -> SearchNodeOut {
         let visits_at_entry = self.visits;
-        let cur_atk = *board.hand(self.attacker_color);
-        let cur_def = *board.hand(self.attacker_color.opp());
-        let cur_atk_bits = pack_hand(&cur_atk);
-        let cur_def_bits = pack_hand(&cur_def);
+        let cur_atk_bits = pack_hand(board.hand(self.attacker_color));
+        let cur_def_bits = pack_hand(board.hand(self.attacker_color.opp()));
 
         let hint_mv = if reprove_avoid.is_none() {
-            match self
-                .tt
-                .lookup(board, self.attacker_color, is_or, self.use_dominance)
-            {
+            match self.tt.lookup_keys(
+                board.board_hash,
+                board.board_hash2,
+                cur_atk_bits,
+                cur_def_bits,
+                is_or,
+                self.use_dominance,
+            ) {
                 LookupHit::Proven {
                     proof_hand,
                     via_dom,
@@ -2139,144 +2161,102 @@ impl TtSolver {
             None
         };
 
-        let (mut moves, defer_start) = if is_or {
-            let mut mvs = checking_moves(board);
-            if mvs.is_empty() {
-                let mut atk_cap = [0u8; 7];
-                for (k, &hk) in HandKind::ALL.iter().enumerate() {
-                    atk_cap[k] = if !self.use_dominance {
-                        cur_atk[k]
-                    } else if cur_atk[k] > 0 || !can_drop_check_of_kind(board, hk) {
-                        MAX_HAND[k]
-                    } else {
-                        0
-                    };
-                }
-                let def_need = [0u8; 7];
-                let (ha, hd) = if self.use_dominance {
-                    (pack_hand(&atk_cap), pack_hand(&def_need))
-                } else {
-                    (cur_atk_bits, cur_def_bits)
-                };
-                self.tt.store(
-                    board.board_hash,
-                    board.board_hash2,
-                    true,
-                    ha,
-                    hd,
-                    INF,
-                    0,
-                    1,
-                    None,
-                    self.use_dominance,
-                    false,
-                );
-                return (INF, 0, false, None, Some((atk_cap, def_need)));
+        let mut moves = self.move_buffers.pop().unwrap_or_default();
+        let awake = self.generate_moves(board, is_or, reprove_avoid.is_none(), &mut moves);
+        let res = if moves.is_empty() {
+            if is_or {
+                self.store_no_check(board, cur_atk_bits, cur_def_bits)
+            } else {
+                let proof_hand = self.store_mated(board, cur_atk_bits, cur_def_bits);
+                (0, INF, false, Some(proof_hand), None)
             }
-            if reprove_avoid.is_none() && is_horizontally_symmetric(board) {
-                mvs = filter_mirror_duplicate_checks(mvs);
-            }
-            order_checking_moves(board, &mut mvs);
-            let ds = mvs.len();
-            (mvs, ds)
-        } else if self.delayed_interpositions {
-            let (real, inter) = evasion_moves(board);
-            if real.is_empty() && inter.is_empty() {
-                let atk_need = [0u8; 7];
-                let def_cap = if self.use_dominance {
-                    proof_def_cap_at_mated(board, &cur_def)
-                } else {
-                    cur_def
-                };
-                let (ha, hd) = if self.use_dominance {
-                    (pack_hand(&atk_need), pack_hand(&def_cap))
-                } else {
-                    (cur_atk_bits, cur_def_bits)
-                };
-                self.tt.store(
-                    board.board_hash,
-                    board.board_hash2,
-                    false,
-                    ha,
-                    hd,
-                    0,
-                    INF,
-                    1,
-                    None,
-                    self.use_dominance,
-                    false,
-                );
-                return (0, INF, false, Some((atk_need, def_cap)), None);
-            }
-            build_delayed_evasions(board, real, inter)
         } else {
-            let mvs = gen_moves(board, false);
-            if mvs.is_empty() {
-                let atk_need = [0u8; 7];
-                let def_cap = if self.use_dominance {
-                    proof_def_cap_at_mated(board, &cur_def)
-                } else {
-                    cur_def
-                };
-                let (ha, hd) = if self.use_dominance {
-                    (pack_hand(&atk_need), pack_hand(&def_cap))
-                } else {
-                    (cur_atk_bits, cur_def_bits)
-                };
-                self.tt.store(
-                    board.board_hash,
-                    board.board_hash2,
-                    false,
-                    ha,
-                    hd,
-                    0,
-                    INF,
-                    1,
-                    None,
-                    self.use_dominance,
-                    false,
-                );
-                return (0, INF, false, Some((atk_need, def_cap)), None);
+            if let Some(hmv) = hint_mv {
+                if let Some(pos) = moves[..awake].iter().position(|&m| m == hmv) {
+                    moves.swap(0, pos);
+                }
             }
-            let ds = mvs.len();
-            (mvs, ds)
+            let child_start = self.child_arena.len();
+            self.init_children(
+                board,
+                &moves[..awake],
+                !is_or,
+                cur_atk_bits,
+                cur_def_bits,
+                reprove_avoid,
+            );
+            let res = self.search_inner_loop(
+                board,
+                is_or,
+                thpn,
+                thdn,
+                reprove_avoid,
+                ext_stop,
+                visits_at_entry,
+                cur_atk_bits,
+                cur_def_bits,
+                hint_mv,
+                &moves,
+                child_start,
+            );
+            self.child_arena.truncate(child_start);
+            res
         };
-
-        if let Some(hmv) = hint_mv {
-            if let Some(pos) = moves[..defer_start].iter().position(|&m| m == hmv) {
-                moves.swap(0, pos);
-            }
-        }
-
-        let initial_awake = defer_start.min(moves.len());
-        if reprove_avoid.is_none() {
-            for &mv in &moves[..initial_awake.min(16)] {
-                self.tt.prefetch(board.peek_board_hash(mv));
-            }
-        }
-        let child_start = self.child_arena.len();
-        for &mv in &moves[..initial_awake] {
-            let cs = self.init_child(board, mv, !is_or, cur_atk_bits, cur_def_bits, reprove_avoid);
-            self.child_arena.push(cs);
-        }
-        let res = self.search_inner_loop(
-            board,
-            is_or,
-            thpn,
-            thdn,
-            reprove_avoid,
-            ext_stop,
-            visits_at_entry,
-            cur_atk,
-            cur_def,
-            cur_atk_bits,
-            cur_def_bits,
-            hint_mv,
-            &moves,
-            child_start,
-        );
-        self.child_arena.truncate(child_start);
+        self.move_buffers.push(moves);
         res
+    }
+
+    /// Fill `moves` in search order and return how many of them start
+    /// awake; the rest are redundant interpositions that wait until the
+    /// awake ones cannot decide the node.
+    #[inline(never)]
+    fn generate_moves(
+        &mut self,
+        board: &Board,
+        is_or: bool,
+        drop_mirrored: bool,
+        moves: &mut Vec<Move>,
+    ) -> usize {
+        if is_or {
+            checking_moves_into(board, moves);
+            if drop_mirrored && !moves.is_empty() && is_horizontally_symmetric(board) {
+                *moves = filter_mirror_duplicate_checks(std::mem::take(moves));
+            }
+            order_checking_moves(board, moves);
+            return moves.len();
+        }
+        evasion_moves_into(board, moves, &mut self.interpositions);
+        if self.delayed_interpositions {
+            append_delayed_evasions(board, moves, &mut self.interpositions)
+        } else {
+            moves.append(&mut self.interpositions);
+            moves.len()
+        }
+    }
+
+    /// Record the attacker node `board`, which has no check, as disproven.
+    fn store_no_check(&mut self, board: &Board, atk_bits: u32, def_bits: u32) -> SearchNodeOut {
+        let (stored, bound) = if self.use_dominance {
+            let kinds = check_drop_kinds(board);
+            let cap = packed_set_open(PACKED_MAX_HAND, atk_bits, kinds, PACKED_NO_HAND);
+            ((cap, PACKED_NO_HAND), (cap, PACKED_NO_HAND))
+        } else {
+            ((atk_bits, def_bits), (atk_bits, PACKED_NO_HAND))
+        };
+        self.tt.store(
+            board.board_hash,
+            board.board_hash2,
+            true,
+            stored.0,
+            stored.1,
+            INF,
+            0,
+            1,
+            None,
+            self.use_dominance,
+            false,
+        );
+        (INF, 0, false, None, Some(bound))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2289,8 +2269,6 @@ impl TtSolver {
         reprove_avoid: Option<&HashSet<ExactBoardKey>>,
         ext_stop: Option<&AtomicBool>,
         visits_at_entry: u64,
-        cur_atk: [u8; 7],
-        cur_def: [u8; 7],
         cur_atk_bits: u32,
         cur_def_bits: u32,
         hint_mv: Option<Move>,
@@ -2466,43 +2444,35 @@ impl TtSolver {
             };
 
             if pn_n == 0 {
+                let cur = (cur_atk_bits, cur_def_bits);
                 let (atk_need, def_cap, win_mv) = if is_or {
                     let wi = settled_idx.expect("OR pn==0 must have winning child");
                     let c = &self.child_arena[child_start + wi];
-                    let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
+                    let (c_atk, c_def) = c.ph.unwrap_or(cur);
                     (
-                        adjust_atk_hand_back_or(c.mv, c.captured, c_atk),
+                        adjust_packed_hand_back(c_atk, c.mv, c.captured),
                         c_def,
                         Some(c.mv),
                     )
                 } else {
                     debug_assert_eq!(self.child_arena.len() - child_start, moves.len());
-                    let mut atk_need = [0u8; 7];
-                    let mut def_cap = MAX_HAND;
+                    let mut atk_need = PACKED_NO_HAND;
+                    let mut def_cap = PACKED_MAX_HAND;
                     for c in &self.child_arena[child_start..] {
-                        let (c_atk, c_def) = c.ph.unwrap_or((cur_atk, cur_def));
-                        for (dst, src) in atk_need.iter_mut().zip(c_atk.iter()) {
-                            if *src > *dst {
-                                *dst = *src;
-                            }
-                        }
-                        let adj_def = adjust_def_hand_back_and(c.mv, c.captured, c_def);
-                        for (dst, src) in def_cap.iter_mut().zip(adj_def.iter()) {
-                            if *src < *dst {
-                                *dst = *src;
-                            }
-                        }
+                        let (c_atk, c_def) = c.ph.unwrap_or(cur);
+                        atk_need = packed_max(atk_need, c_atk);
+                        def_cap =
+                            packed_min(def_cap, adjust_packed_hand_back(c_def, c.mv, c.captured));
                     }
                     if self.use_dominance {
-                        for (k, &hk) in HandKind::ALL.iter().enumerate() {
-                            if cur_def[k] == 0 && can_drop_interposition_of_kind(board, hk) {
-                                def_cap[k] = 0;
-                            } else {
-                                def_cap[k] = def_cap[k].max(cur_def[k]);
-                            }
-                        }
+                        def_cap = packed_set_open(
+                            packed_max(def_cap, cur_def_bits),
+                            cur_def_bits,
+                            interposition_drop_kinds(board),
+                            PACKED_NO_HAND,
+                        );
                     } else {
-                        def_cap = cur_def;
+                        def_cap = cur_def_bits;
                     }
                     (atk_need, def_cap, None)
                 };
@@ -2511,7 +2481,7 @@ impl TtSolver {
                     .saturating_sub(visits_at_entry)
                     .clamp(1, u64::from(u32::MAX)) as u32;
                 let (ha, hd) = if self.use_dominance {
-                    (pack_hand(&atk_need), pack_hand(&def_cap))
+                    (atk_need, def_cap)
                 } else {
                     (cur_atk_bits, cur_def_bits)
                 };
@@ -2540,32 +2510,25 @@ impl TtSolver {
             if dn_n == 0 {
                 if is_or {
                     if all_clear_or {
-                        let mut def_need = [0u8; 7];
-                        let mut atk_cap = MAX_HAND;
+                        let mut def_need = PACKED_NO_HAND;
+                        let mut atk_cap = PACKED_MAX_HAND;
                         for c in &self.child_arena[child_start..] {
                             let (c_cap, c_need) = c.dh.unwrap();
-                            for (dst, src) in def_need.iter_mut().zip(c_need.iter()) {
-                                if *src > *dst {
-                                    *dst = *src;
-                                }
-                            }
-                            let adj = adjust_atk_hand_back_or(c.mv, c.captured, c_cap);
-                            for (dst, src) in atk_cap.iter_mut().zip(adj.iter()) {
-                                if *src < *dst {
-                                    *dst = *src;
-                                }
-                            }
+                            def_need = packed_max(def_need, c_need);
+                            atk_cap = packed_min(
+                                atk_cap,
+                                adjust_packed_hand_back(c_cap, c.mv, c.captured),
+                            );
                         }
                         if self.use_dominance {
-                            for (k, &hk) in HandKind::ALL.iter().enumerate() {
-                                if cur_atk[k] == 0 && can_drop_check_of_kind(board, hk) {
-                                    atk_cap[k] = 0;
-                                } else {
-                                    atk_cap[k] = atk_cap[k].max(cur_atk[k]);
-                                }
-                            }
+                            atk_cap = packed_set_open(
+                                packed_max(atk_cap, cur_atk_bits),
+                                cur_atk_bits,
+                                check_drop_kinds(board),
+                                PACKED_NO_HAND,
+                            );
                         } else {
-                            atk_cap = cur_atk;
+                            atk_cap = cur_atk_bits;
                         }
                         let amount =
                             self.visits
@@ -2573,7 +2536,7 @@ impl TtSolver {
                                 .clamp(1, u64::from(u32::MAX)) as u32;
                         if reprove_avoid.is_none() {
                             let (ha, hd) = if self.use_dominance {
-                                (pack_hand(&atk_cap), pack_hand(&def_need))
+                                (atk_cap, def_need)
                             } else {
                                 (cur_atk_bits, cur_def_bits)
                             };
@@ -2602,7 +2565,7 @@ impl TtSolver {
                     };
                     if !c_hd {
                         if let Some((c_cap, c_need)) = c_dh {
-                            let def_need = adjust_def_hand_back_and(c_mv, c_cap_piece, c_need);
+                            let def_need = adjust_packed_hand_back(c_need, c_mv, c_cap_piece);
                             let amount = self
                                 .visits
                                 .saturating_sub(visits_at_entry)
@@ -2610,7 +2573,7 @@ impl TtSolver {
                                 as u32;
                             if reprove_avoid.is_none() {
                                 let (ha, hd) = if self.use_dominance {
-                                    (pack_hand(&c_cap), pack_hand(&def_need))
+                                    (c_cap, def_need)
                                 } else {
                                     (cur_atk_bits, cur_def_bits)
                                 };
@@ -2678,16 +2641,14 @@ impl TtSolver {
 
             let Some(best_i) = best_i else {
                 if !is_or && deferred_remaining > 0 {
-                    let next_mv = moves[children_len];
-                    let cs = self.init_child(
+                    self.init_children(
                         board,
-                        next_mv,
+                        &moves[children_len..=children_len],
                         !is_or,
                         cur_atk_bits,
                         cur_def_bits,
                         reprove_avoid,
                     );
-                    self.child_arena.push(cs);
                     continue;
                 }
                 return (pn_n, dn_n, true, None, None);
@@ -2700,9 +2661,9 @@ impl TtSolver {
             };
 
             let best_slot = child_start + best_i;
-            let (bpn, bdn, mv) = {
+            let (bpn, bdn, mv, hashes) = {
                 let b = &self.child_arena[best_slot];
-                (b.pn, b.dn, b.mv)
+                (b.pn, b.dn, b.mv, [b.hash, b.board_hash, b.board_hash2])
             };
             // Under max+count aggregation (`agg = max(live) + (#live - 1)`),
             // the exact threshold at which `best_i` pushes the parent aggregate
@@ -2740,16 +2701,14 @@ impl TtSolver {
 
             if bpn >= thpn_c || bdn >= thdn_c {
                 if !is_or && deferred_remaining > 0 {
-                    let next_mv = moves[children_len];
-                    let cs = self.init_child(
+                    self.init_children(
                         board,
-                        next_mv,
+                        &moves[children_len..=children_len],
                         !is_or,
                         cur_atk_bits,
                         cur_def_bits,
                         reprove_avoid,
                     );
-                    self.child_arena.push(cs);
                     continue;
                 }
                 return (pn_n, dn_n, loop_hd || any_child_hd, None, None);
@@ -2758,7 +2717,7 @@ impl TtSolver {
             expanded_any = true;
             last_best_mv = Some(mv);
             let prev = (bpn, bdn);
-            let undo = board.make_move(mv);
+            let undo = board.make_move_hashed(mv, hashes);
             let (cpn, cdn, chd, cph, cdh) =
                 self.search_node(board, !is_or, thpn_c, thdn_c, reprove_avoid, ext_stop);
             board.unmake_move(mv, undo);
@@ -3195,6 +3154,65 @@ mod tests {
                 let pb = pack_hand(&b);
                 let expected = a.iter().zip(b.iter()).all(|(x, y)| x >= y);
                 assert_eq!(hand_geq(pa, pb), expected, "a={a:?}, b={b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn packed_hand_operations_match_componentwise() {
+        let zip = |a: [u8; 7], b: [u8; 7], f: fn(u8, u8) -> u8| {
+            std::array::from_fn::<u8, 7, _>(|k| f(a[k], b[k]))
+        };
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut hand = || {
+            std::array::from_fn::<u8, 7, _>(|k| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % (u64::from(MAX_HAND[k]) + 1)) as u8
+            })
+        };
+        assert_eq!(PACKED_MAX_HAND, pack_hand(&MAX_HAND));
+        for round in 0..20_000 {
+            let (a, b) = (hand(), hand());
+            let (pa, pb) = (pack_hand(&a), pack_hand(&b));
+            assert_eq!(unpack_hand(packed_max(pa, pb)), zip(a, b, u8::max));
+            assert_eq!(unpack_hand(packed_min(pa, pb)), zip(a, b, u8::min));
+
+            let kinds = (round % 128) as u8;
+            let open = std::array::from_fn(|k| {
+                if kinds >> k & 1 != 0 && b[k] == 0 {
+                    0
+                } else {
+                    a[k]
+                }
+            });
+            assert_eq!(unpack_hand(packed_set_open(pa, pb, kinds, 0)), open);
+
+            for kind in [
+                PieceKind::Pawn,
+                PieceKind::Dragon,
+                PieceKind::PromotedSilver,
+            ] {
+                let captured = Some(Piece {
+                    kind,
+                    color: Color::White,
+                });
+                for (from, drop_kind, captured) in [
+                    (Some(0), None, captured),
+                    (Some(0), None, None),
+                    (None, kind.as_hand_kind().map(HandKind::to_piece_kind), None),
+                ] {
+                    let mv = Move {
+                        from,
+                        to: 1,
+                        promote: false,
+                        drop_kind,
+                    };
+                    let got = unpack_hand(adjust_packed_hand_back(pa, mv, captured));
+                    assert_eq!(got, adjust_atk_hand_back_or(mv, captured, a));
+                    assert_eq!(got, adjust_def_hand_back_and(mv, captured, a));
+                }
             }
         }
     }
@@ -4429,13 +4447,13 @@ mod tag_tests {
     #[derive(Debug, PartialEq, Eq)]
     enum HitView {
         Proven {
-            proof_hand: ([u8; 7], [u8; 7]),
+            proof_hand: HandPair,
             best_mv: Option<Move>,
             via_dom: bool,
         },
         Disproven {
-            atk_cap: [u8; 7],
-            def_need: [u8; 7],
+            atk_cap: u32,
+            def_need: u32,
             via_dom: bool,
         },
         Exact {
@@ -4503,15 +4521,15 @@ mod tag_tests {
             if use_dominance {
                 if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
                     return LookupHit::Proven {
-                        proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                        proof_hand: (e.hand_atk, e.hand_def),
                         best_mv: e.best_mv(),
                         via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
                     };
                 }
                 if e.dn == 0 && hand_geq(e.hand_atk, cur_atk) && hand_geq(cur_def, e.hand_def) {
                     return LookupHit::Disproven {
-                        atk_cap: unpack_hand(e.hand_atk),
-                        def_need: unpack_hand(e.hand_def),
+                        atk_cap: e.hand_atk,
+                        def_need: e.hand_def,
                         via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
                     };
                 }
@@ -4523,15 +4541,15 @@ mod tag_tests {
         if let Some(e) = exact_slot {
             if e.pn == 0 {
                 return LookupHit::Proven {
-                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                    proof_hand: (e.hand_atk, e.hand_def),
                     best_mv: e.best_mv(),
                     via_dom: false,
                 };
             }
             if e.dn == 0 {
                 return LookupHit::Disproven {
-                    atk_cap: unpack_hand(e.hand_atk),
-                    def_need: unpack_hand(e.hand_def),
+                    atk_cap: e.hand_atk,
+                    def_need: e.hand_def,
                     via_dom: false,
                 };
             }
@@ -4555,7 +4573,10 @@ mod tag_tests {
                 } else {
                     0
                 };
-                assert_eq!(tt.tags[ci][wi], want, "tag mismatch at cluster {ci} way {wi}");
+                assert_eq!(
+                    tt.tags[ci][wi], want,
+                    "tag mismatch at cluster {ci} way {wi}"
+                );
                 if e.valid() {
                     assert_ne!(tt.tags[ci][wi], 0, "valid entry must never have tag 0");
                 } else {

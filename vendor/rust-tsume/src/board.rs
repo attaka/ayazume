@@ -131,6 +131,23 @@ pub static Z_SQ: [[u64; 81]; 28] = build_sq_table_seeded(0x12345678ABCDEF01u64);
 pub static Z_SQ2: [[u64; 81]; 28] = build_sq_table_seeded(0x9E3779B97F4A7C15u64);
 pub static Z_HAND: [[[u64; 20]; 7]; 2] = build_hand_table_seeded(0x0FEDCBA987654321u64);
 pub static Z_HAND2: [[[u64; 20]; 7]; 2] = build_hand_table_seeded(0x517CC1B727220A95u64);
+/// `Z_SQ` and `Z_SQ2` interleaved, so updating both board hashes for one
+/// piece touches a single cache line.
+static Z_SQ_PAIR: [[[u64; 2]; 81]; 28] = {
+    let a = build_sq_table_seeded(0x12345678ABCDEF01u64);
+    let b = build_sq_table_seeded(0x9E3779B97F4A7C15u64);
+    let mut out = [[[0u64; 2]; 81]; 28];
+    let mut i = 0;
+    while i < 28 {
+        let mut j = 0;
+        while j < 81 {
+            out[i][j] = [a[i][j], b[i][j]];
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+};
 pub const Z_TURN: u64 = 0xA0761D6478BD642F;
 pub const Z_TURN2: u64 = 0xE7037ED1A0B428DB;
 
@@ -141,6 +158,12 @@ fn piece_key(piece: Piece, sq: Square) -> u64 {
 fn piece_key2(piece: Piece, sq: Square) -> u64 {
     let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
     Z_SQ2[idx][sq as usize]
+}
+/// `(piece_key, piece_key2)` from the interleaved table.
+#[inline]
+fn piece_keys(piece: Piece, sq: Square) -> [u64; 2] {
+    let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
+    Z_SQ_PAIR[idx][sq as usize]
 }
 fn hand_key(color: Color, hk: HandKind, count: u8) -> u64 {
     Z_HAND[(color == Color::White) as usize][hk as usize][count as usize]
@@ -188,6 +211,31 @@ pub struct Board {
     pub board_hash2: u64,
     king_sq_cache: [Option<Square>; 2],
     occ: [u128; 2],
+    /// Occupancy by [`piece_class`], both colours together. Derived from
+    /// `squares`, like `occ`.
+    class: [u128; 5],
+}
+
+const CLASS_DIAG: usize = 0;
+const CLASS_ORTHO: usize = 1;
+const CLASS_LANCE: usize = 2;
+const CLASS_PAWN: usize = 3;
+const CLASS_OTHER: usize = 4;
+
+/// Which `Board::class` bitboard holds a piece of `kind`.
+#[inline]
+fn piece_class(kind: PieceKind) -> usize {
+    const CLASS: [u8; 14] = {
+        let mut c = [CLASS_OTHER as u8; 14];
+        c[PieceKind::Pawn as usize] = CLASS_PAWN as u8;
+        c[PieceKind::Lance as usize] = CLASS_LANCE as u8;
+        c[PieceKind::Bishop as usize] = CLASS_DIAG as u8;
+        c[PieceKind::Horse as usize] = CLASS_DIAG as u8;
+        c[PieceKind::Rook as usize] = CLASS_ORTHO as u8;
+        c[PieceKind::Dragon as usize] = CLASS_ORTHO as u8;
+        c
+    };
+    CLASS[kind as usize] as usize
 }
 
 impl PartialEq for Board {
@@ -416,6 +464,30 @@ impl Board {
         self.occ[0] | self.occ[1]
     }
 
+    /// Bishops and horses of both colours.
+    #[inline]
+    pub(crate) fn diag_sliders(&self) -> u128 {
+        self.class[CLASS_DIAG]
+    }
+
+    /// Rooks and dragons of both colours.
+    #[inline]
+    pub(crate) fn ortho_sliders(&self) -> u128 {
+        self.class[CLASS_ORTHO]
+    }
+
+    /// Unpromoted lances of both colours.
+    #[inline]
+    pub(crate) fn lances(&self) -> u128 {
+        self.class[CLASS_LANCE]
+    }
+
+    /// Unpromoted pawns of both colours.
+    #[inline]
+    pub(crate) fn pawns(&self) -> u128 {
+        self.class[CLASS_PAWN]
+    }
+
     /// On-board piece counts `B_count(s)` with promoted pieces counted as their
     /// unpromoted base kinds, in [`HandKind`] order (Pawn..Rook). Kings are
     /// excluded.
@@ -551,6 +623,7 @@ impl Board {
         turn: Color,
     ) -> Board {
         let mut occ = [0u128; 2];
+        let mut class = [0u128; 5];
         let mut king_sq_cache = [None; 2];
         let mut h = 0u64;
         let mut bh1 = 0u64;
@@ -559,6 +632,7 @@ impl Board {
             if let Some(p) = squares[sq as usize] {
                 let c_idx = (p.color == Color::White) as usize;
                 occ[c_idx] |= 1u128 << sq;
+                class[piece_class(p.kind)] |= 1u128 << sq;
                 if p.kind == PieceKind::King && king_sq_cache[c_idx].is_none() {
                     king_sq_cache[c_idx] = Some(sq);
                 }
@@ -588,6 +662,7 @@ impl Board {
             board_hash2: bh2,
             king_sq_cache,
             occ,
+            class,
         }
     }
 
@@ -644,6 +719,7 @@ impl Board {
             board_hash2: 0,
             king_sq_cache: [None; 2],
             occ: [0; 2],
+            class: [0; 5],
         };
         let rows: Vec<&str> = parts[0].split('/').collect();
         if rows.len() != 9 {
@@ -678,6 +754,7 @@ impl Board {
                 let sq = make_sq(file, rank as i32).ok_or("square out of range")?;
                 board.squares[sq as usize] = Some(Piece { kind, color });
                 board.occ[(color == Color::White) as usize] |= 1u128 << sq;
+                board.class[piece_class(kind)] |= 1u128 << sq;
                 if kind == PieceKind::King
                     && board.king_sq_cache[(color == Color::White) as usize].is_none()
                 {
@@ -858,84 +935,60 @@ impl Board {
     /// untrusted input.
     #[inline]
     pub fn make_move(&mut self, mv: Move) -> MoveUndo {
-        let prev_hash = self.hash;
-        let prev_board_hash = self.board_hash;
-        let prev_board_hash2 = self.board_hash2;
-        let prev_king_sq = self.king_sq_cache;
-        let mover = self.turn;
-        let m_idx = (mover == Color::White) as usize;
-        let mut h = prev_hash;
-        let mut bh1 = prev_board_hash;
-        let mut bh2 = prev_board_hash2;
-        let mut captured = None;
+        let (hash, board_hash, board_hash2, _) = self.peek_move_hashes(mv);
+        self.make_move_hashed(mv, [hash, board_hash, board_hash2])
+    }
 
-        match mv.from {
+    /// [`Board::make_move`] for a caller that already holds the hashes
+    /// [`Board::peek_move_hashes`] returned for `mv`, in the same order.
+    #[inline]
+    pub(crate) fn make_move_hashed(&mut self, mv: Move, hashes: [u64; 3]) -> MoveUndo {
+        let undo = MoveUndo {
+            prev_hash: self.hash,
+            prev_board_hash: self.board_hash,
+            prev_board_hash2: self.board_hash2,
+            captured: mv.from.and(self.squares[mv.to as usize]),
+            prev_king_sq: self.king_sq_cache,
+        };
+        let mover = self.turn;
+        let to_bit = 1u128 << mv.to;
+        let piece = match mv.from {
             None => {
                 let kind = mv.drop_kind.unwrap();
                 let hk = kind.as_hand_kind().unwrap();
-                let before = self.hand(mover)[hk as usize];
-                h ^= hand_key(mover, hk, before);
                 self.hand_mut(mover)[hk as usize] -= 1;
-                h ^= hand_key(mover, hk, before - 1);
-                let piece = Piece { kind, color: mover };
-                self.squares[mv.to as usize] = Some(piece);
-                self.occ[m_idx] |= 1u128 << mv.to;
-                h ^= piece_key(piece, mv.to);
-                bh1 ^= piece_key(piece, mv.to);
-                bh2 ^= piece_key2(piece, mv.to);
-                if piece.kind == PieceKind::King {
-                    self.king_sq_cache[m_idx] = Some(mv.to);
-                }
+                Piece { kind, color: mover }
             }
             Some(from) => {
                 let mut piece = self.squares[from as usize].take().unwrap();
-                self.occ[(piece.color == Color::White) as usize] &= !(1u128 << from);
-                h ^= piece_key(piece, from);
-                bh1 ^= piece_key(piece, from);
-                bh2 ^= piece_key2(piece, from);
-                captured = self.squares[mv.to as usize];
-                if let Some(cap) = captured {
-                    self.occ[(cap.color == Color::White) as usize] &= !(1u128 << mv.to);
-                    h ^= piece_key(cap, mv.to);
-                    bh1 ^= piece_key(cap, mv.to);
-                    bh2 ^= piece_key2(cap, mv.to);
-                    if cap.kind == PieceKind::King {
-                        self.king_sq_cache[(cap.color == Color::White) as usize] = None;
-                    }
+                let from_bit = 1u128 << from;
+                self.occ[(piece.color == Color::White) as usize] &= !from_bit;
+                self.class[piece_class(piece.kind)] &= !from_bit;
+                if let Some(cap) = undo.captured {
+                    self.occ[(cap.color == Color::White) as usize] &= !to_bit;
+                    self.class[piece_class(cap.kind)] &= !to_bit;
                     if let Some(hk) = cap.kind.as_hand_kind() {
-                        let before = self.hand(mover)[hk as usize];
-                        h ^= hand_key(mover, hk, before);
                         self.hand_mut(mover)[hk as usize] += 1;
-                        h ^= hand_key(mover, hk, before + 1);
+                    } else {
+                        self.king_sq_cache[(cap.color == Color::White) as usize] = None;
                     }
                 }
                 if mv.promote {
                     piece.kind = piece.kind.promoted().unwrap();
                 }
-                if piece.kind == PieceKind::King {
-                    self.king_sq_cache[(piece.color == Color::White) as usize] = Some(mv.to);
-                }
-                self.squares[mv.to as usize] = Some(piece);
-                self.occ[(piece.color == Color::White) as usize] |= 1u128 << mv.to;
-                h ^= piece_key(piece, mv.to);
-                bh1 ^= piece_key(piece, mv.to);
-                bh2 ^= piece_key2(piece, mv.to);
+                piece
             }
+        };
+        let c_idx = (piece.color == Color::White) as usize;
+        if piece.kind == PieceKind::King {
+            self.king_sq_cache[c_idx] = Some(mv.to);
         }
+        self.squares[mv.to as usize] = Some(piece);
+        self.occ[c_idx] |= to_bit;
+        self.class[piece_class(piece.kind)] |= to_bit;
         self.turn = mover.opp();
-        h ^= Z_TURN;
-        bh1 ^= Z_TURN;
-        bh2 ^= Z_TURN2;
-        self.hash = h;
-        self.board_hash = bh1;
-        self.board_hash2 = bh2;
-        MoveUndo {
-            prev_hash,
-            prev_board_hash,
-            prev_board_hash2,
-            captured,
-            prev_king_sq,
-        }
+        [self.hash, self.board_hash, self.board_hash2] = hashes;
+        undo
     }
 
     /// Compute the hashes the board *would* have after `mv`, plus the piece
@@ -946,50 +999,48 @@ impl Board {
     /// board API for the BoundedTtDfpn transposition table.
     pub fn peek_move_hashes(&self, mv: Move) -> (u64, u64, u64, Option<Piece>) {
         let mover = self.turn;
-        let mut h = self.hash;
-        let mut bh1 = self.board_hash;
-        let mut bh2 = self.board_hash2;
+        // Board keys enter `hash` and `board_hash` alike; hand keys only
+        // enter `hash`.
+        let mut hand = 0u64;
         let mut captured = None;
+        let (mut b1, mut b2);
         match mv.from {
             None => {
                 let kind = mv.drop_kind.unwrap();
                 let hk = kind.as_hand_kind().unwrap();
                 let before = self.hand(mover)[hk as usize];
-                h ^= hand_key(mover, hk, before);
-                h ^= hand_key(mover, hk, before - 1);
-                let piece = Piece { kind, color: mover };
-                h ^= piece_key(piece, mv.to);
-                bh1 ^= piece_key(piece, mv.to);
-                bh2 ^= piece_key2(piece, mv.to);
+                hand ^= hand_key(mover, hk, before) ^ hand_key(mover, hk, before - 1);
+                [b1, b2] = piece_keys(Piece { kind, color: mover }, mv.to);
             }
             Some(from) => {
                 let mut piece = self.squares[from as usize].unwrap();
-                h ^= piece_key(piece, from);
-                bh1 ^= piece_key(piece, from);
-                bh2 ^= piece_key2(piece, from);
+                [b1, b2] = piece_keys(piece, from);
                 captured = self.squares[mv.to as usize];
                 if let Some(cap) = captured {
-                    h ^= piece_key(cap, mv.to);
-                    bh1 ^= piece_key(cap, mv.to);
-                    bh2 ^= piece_key2(cap, mv.to);
+                    let [c1, c2] = piece_keys(cap, mv.to);
+                    b1 ^= c1;
+                    b2 ^= c2;
                     if let Some(hk) = cap.kind.as_hand_kind() {
                         let before = self.hand(mover)[hk as usize];
-                        h ^= hand_key(mover, hk, before);
-                        h ^= hand_key(mover, hk, before + 1);
+                        hand ^= hand_key(mover, hk, before) ^ hand_key(mover, hk, before + 1);
                     }
                 }
                 if mv.promote {
                     piece.kind = piece.kind.promoted().unwrap();
                 }
-                h ^= piece_key(piece, mv.to);
-                bh1 ^= piece_key(piece, mv.to);
-                bh2 ^= piece_key2(piece, mv.to);
+                let [p1, p2] = piece_keys(piece, mv.to);
+                b1 ^= p1;
+                b2 ^= p2;
             }
         }
-        h ^= Z_TURN;
-        bh1 ^= Z_TURN;
-        bh2 ^= Z_TURN2;
-        (h, bh1, bh2, captured)
+        b1 ^= Z_TURN;
+        b2 ^= Z_TURN2;
+        (
+            self.hash ^ b1 ^ hand,
+            self.board_hash ^ b1,
+            self.board_hash2 ^ b2,
+            captured,
+        )
     }
 
     /// The `board_hash` the board would have after `mv` (see
@@ -1007,14 +1058,17 @@ impl Board {
         let m_idx = (mover == Color::White) as usize;
         match mv.from {
             None => {
+                let kind = mv.drop_kind.unwrap();
                 self.squares[mv.to as usize] = None;
                 self.occ[m_idx] &= !(1u128 << mv.to);
-                let hk = mv.drop_kind.unwrap().as_hand_kind().unwrap();
+                self.class[piece_class(kind)] &= !(1u128 << mv.to);
+                let hk = kind.as_hand_kind().unwrap();
                 self.hand_mut(mover)[hk as usize] += 1;
             }
             Some(from) => {
                 let mut piece = self.squares[mv.to as usize].take().unwrap();
                 self.occ[(piece.color == Color::White) as usize] &= !(1u128 << mv.to);
+                self.class[piece_class(piece.kind)] &= !(1u128 << mv.to);
                 if mv.promote {
                     piece.kind = piece
                         .kind
@@ -1024,12 +1078,14 @@ impl Board {
                 if let Some(cap) = undo.captured {
                     self.squares[mv.to as usize] = Some(cap);
                     self.occ[(cap.color == Color::White) as usize] |= 1u128 << mv.to;
+                    self.class[piece_class(cap.kind)] |= 1u128 << mv.to;
                     if let Some(hk) = cap.kind.as_hand_kind() {
                         self.hand_mut(mover)[hk as usize] -= 1;
                     }
                 }
                 self.squares[from as usize] = Some(piece);
                 self.occ[(piece.color == Color::White) as usize] |= 1u128 << from;
+                self.class[piece_class(piece.kind)] |= 1u128 << from;
             }
         }
         self.hash = undo.prev_hash;
@@ -1097,5 +1153,52 @@ mod position_key_tests {
         let b2 = Board::from_sfen("4k4/9/4G4/9/9/9/9/9/4K4 b 2P 1").unwrap();
         assert_eq!(b1.board_hash2, b2.board_hash2);
         assert_ne!(b1.position_key().1, b2.position_key().1);
+    }
+}
+
+#[cfg(test)]
+mod derived_state_tests {
+    use super::*;
+    use crate::movegen::legal_moves;
+
+    /// Everything a move updates incrementally, rebuilt from the squares.
+    fn assert_derived(board: &Board) {
+        let fresh = Board::from_parts(
+            board.squares,
+            board.hand_black,
+            board.hand_white,
+            board.turn,
+        );
+        assert_eq!(*board, fresh);
+        assert_eq!(board.class, fresh.class, "{board:?}");
+    }
+
+    #[test]
+    fn make_and_unmake_keep_derived_state_exact() {
+        for sfen in [
+            "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+            "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+            "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+        ] {
+            let mut board = Board::from_sfen(sfen).unwrap();
+            assert_derived(&board);
+            let mut pick = 0x2545_f491_4f6c_dd1du64;
+            for _ in 0..200 {
+                let legal = legal_moves(&board);
+                if legal.is_empty() {
+                    break;
+                }
+                for &mv in &legal {
+                    let before = board.clone();
+                    let undo = board.make_move(mv);
+                    assert_derived(&board);
+                    board.unmake_move(mv, undo);
+                    assert_eq!(board, before);
+                    assert_eq!(board.class, before.class);
+                }
+                pick = pick.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+                board.make_move(legal[(pick >> 33) as usize % legal.len()]);
+            }
+        }
     }
 }
