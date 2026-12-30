@@ -1669,11 +1669,14 @@ impl Exact {
         Ok(res)
     }
 
+    // Two blocks on different squares may lead to the same board, and only
+    // one of them may be futile.
     fn block_salt(m: Move, limit: u16) -> u64 {
         let from = m
             .from
             .map_or(81 + m.drop_kind.map_or(0, |k| k as u64), u64::from);
-        (from * 2 + u64::from(m.promote)) * 4096 + u64::from(limit) + 1
+        let way = (from * 2 + u64::from(m.promote)) * 81 + u64::from(m.to);
+        way * 4096 + u64::from(limit) + 1
     }
 
     fn block_look(&self, c: &mut Child, h: u16, limit: u16) -> Res {
