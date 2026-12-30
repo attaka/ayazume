@@ -349,3 +349,17 @@ fn a_block_is_judged_by_its_own_square() {
         }
     }
 }
+
+#[test]
+fn running_out_of_checks_refutes_every_length() {
+    // The king can only take the gold, and nothing is left to check with.
+    let b = parse("8k/7pp/9/9/9/9/9/9/9 b G 1", true).unwrap();
+    for policy in RULES {
+        let mut e = Exact::new(&b, policy, 1);
+        assert!(!e.within(&b, 1).unwrap());
+        assert!(!e.within(&b, 3).unwrap());
+        let nodes = e.nodes;
+        assert!(!e.within(&b, 99).unwrap());
+        assert_eq!(e.nodes, nodes, "{policy:?}");
+    }
+}
