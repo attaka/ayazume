@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Let DeepSeek work on a copy of the repository and judge the result here.
 
-  harness.py run <task> [-n 1..3] [--attempts 2] [--timeout 600] [--base HEAD]
+  harness.py run <task> [-n 1..3] [--effort high|max] [--attempts 2] [--timeout SECONDS]
   harness.py gate <task> --dir <copy> [--base-dir <export>] [--quick]
 
 A task is a directory in harness/tasks with task.md and task.json. See README.md.
@@ -26,6 +26,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 SKIP_DIRS = {".git", "target", "__pycache__"}
 KINDS = {"mutant", "same-output", "search", "plain"}
+# Seconds for one attempt at each reasoning effort.
+EFFORTS = {"high": 600, "max": 1800}
 # USD per million tokens. A RouterPlus Pass counts usage at this list price.
 PRICE = {"input": 0.30, "cached": 0.006, "output": 1.20}
 MODEL = "routerplus/deepseek/deepseek-v4.1-flash-1214"
@@ -42,6 +44,8 @@ def load_task(name):
     task = json.loads((path / "task.json").read_text())
     if task["kind"] not in KINDS or not task["allow"]:
         raise SystemExit(f"{name}: unknown kind or empty allow list")
+    if task.setdefault("effort", "high") not in EFFORTS:
+        raise SystemExit(f"{name}: effort must be one of {list(EFFORTS)}")
     task.update(name=name, path=path)
     return task
 
@@ -266,11 +270,14 @@ def gate(task, work, base, quick=False):
 
 # --- worker -----------------------------------------------------------------
 
-def opencode(prompt, work, home, log, timeout, session):
-    cmd = [os.environ.get("OPENCODE_BIN", "opencode"), "run", "--format", "json", "-m", MODEL]
+def opencode(prompt, work, home, log, effort, timeout, session):
+    cmd = [os.environ.get("OPENCODE_BIN", "opencode"), "run", "--format", "json", "-m", MODEL,
+           "--variant", effort]
     cmd += (["-s", session] if session else []) + [prompt]
     env = clean_env(home, OPENCODE_CONFIG=str(HERE / "opencode.json"),
                     OPENCODE_DISABLE_MODELS_FETCH="1",
+                    # The default of 32000 can cut an answer off while it is still thinking.
+                    OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX="128000",
                     # The cloud proxy replaces this placeholder with the saved key.
                     TM_API_KEY=os.environ.get("TM_API_KEY", "proxy-injected"))
     with log.open("ab") as f:
@@ -345,8 +352,10 @@ def candidate(task, base_rev, out, i, args):
     if task["kind"] == "mutant":
         prompt += "\n```diff\n" + (task["path"] / "mutant.patch").read_text() + "```\n"
     log, start, session, status = out / f"{i}" / "opencode.jsonl", time.time(), None, "error"
+    effort = args.effort or task["effort"]
+    timeout = args.timeout or EFFORTS[effort]
     for attempt in range(1, args.attempts + 1):
-        code = opencode(prompt, work, home, log, args.timeout, session)
+        code = opencode(prompt, work, home, log, effort, timeout, session)
         use, report, session, errors = read_log(log)
         # Judge against a fresh export, out of reach of the worker.
         fresh = out / f"{i}" / f"fresh{attempt}"
@@ -359,7 +368,7 @@ def candidate(task, base_rev, out, i, args):
     patch = out / f"{i}.patch"
     write_patch(work, base_rev, changed(tree(fresh), tree(work)), patch)
     usd = sum(use[k] * PRICE[k] for k in PRICE) / 1e6
-    return {"candidate": i, "status": status, "attempts": attempt, "gate": message,
+    return {"candidate": i, "status": status, "effort": effort, "attempts": attempt, "gate": message,
             "seconds": round(time.time() - start), "tokens": use, "usd_list_price": round(usd, 4),
             "patch": str(patch), "log": str(log), "errors": errors, "report": report}
 
@@ -402,7 +411,8 @@ def main():
     p.add_argument("task")
     p.add_argument("-n", type=int, default=1, help="candidates to run side by side")
     p.add_argument("--attempts", type=int, default=2)
-    p.add_argument("--timeout", type=int, default=600, help="seconds for each attempt")
+    p.add_argument("--effort", choices=EFFORTS, help="override the effort set in task.json")
+    p.add_argument("--timeout", type=int, help="seconds for each attempt (high 600, max 1800)")
     p.add_argument("--base", default="HEAD")
     p.add_argument("--out", help="parent directory for the copies")
     p = sub.add_parser("gate")

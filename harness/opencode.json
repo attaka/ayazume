@@ -10,7 +10,12 @@
       "models": {
         "deepseek/deepseek-v4.1-flash-1214": {
           "name": "DeepSeek V4.1 Flash 1214",
-          "limit": { "context": 1048576, "output": 393216 }
+          "reasoning": true,
+          "limit": { "context": 1048576, "output": 393216 },
+          "variants": {
+            "high": { "reasoningEffort": "high" },
+            "max": { "reasoningEffort": "max" }
+          }
         }
       }
     }
