@@ -169,8 +169,8 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         .into_iter()
         .filter(|l| first(l).is_none_or(|i| i % 2 == 1))
         .collect();
-    e.allow(3_000_000, None);
-    let found = e.variations(b, &line, 3_000_000);
+    // With an empty table, so that replies take more than one round.
+    let found = Exact::new(b, policy, 1).variations(b, &line, 3_000_000);
     assert!(found.open.is_empty());
     assert_eq!(found.lines, want, "{policy:?} {sfen}");
     assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
@@ -232,6 +232,38 @@ fn a_strict_mate_lends_its_lengths() {
     assert_eq!(e.within(&b, upper).ok(), Some(true));
     e.allow(u64::MAX, None);
     assert_eq!(e.minimize(&b, upper, 0), (Some(13), true));
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn lines_of_an_interrupted_round_do_not_hide_others() {
+    let sfen = "9/4R4/1Nk6/7L1/1+P1l5/9/9/9/9 b LB17pl3n4s4gbr 1";
+    let b = parse(sfen, true).unwrap();
+    let seed = "B*6b 7c8b 6b7a+ 8b7c 5b6b+ 7c8c L*8d";
+    let seed: Vec<_> = seed.split(' ').map(str::to_string).collect();
+    let line: Vec<_> = seed.iter().map(|m| Move::from_usi(m).unwrap()).collect();
+    for (policy, count) in [(Profile::Strict, 293), (Profile::MidV3, 1704)] {
+        let outcome = Search::new(&b, policy, Generator::Staged, 30_000_000)
+            .with_memo(true)
+            .solve(&b, 7)
+            .0;
+        let Outcome::Found(solution) = outcome else {
+            panic!("{policy:?}");
+        };
+        let want: BTreeSet<_> = solution
+            .lines
+            .into_iter()
+            .filter(|l| l.surplus == 0)
+            .map(|l| l.moves)
+            .filter(|l| {
+                let first = l.iter().zip(&seed).position(|(a, b)| a != b);
+                first.is_none_or(|i| i % 2 == 1)
+            })
+            .collect();
+        assert_eq!(want.len(), count);
+        let found = Exact::new(&b, policy, 16).variations(&b, &line, 4_000_000);
+        assert!(found.open.is_empty() && found.lines == want, "{policy:?}");
+    }
 }
 
 #[test]

@@ -949,18 +949,20 @@ impl Exact {
         prefix: &mut Vec<Move>,
         barren: &mut std::collections::HashSet<(u64, u16)>,
         out: &mut std::collections::BTreeSet<Vec<String>>,
-    ) -> Step<()> {
+    ) -> Step<bool> {
         self.tick()?;
         if h == 0 {
             if b.hand(self.attacker).iter().all(|&n| n == 0) {
                 out.insert(prefix.iter().map(Move::to_usi).collect());
+                return Ok(true);
             }
-            return Ok(());
+            return Ok(false);
         }
         if barren.contains(&(b.hash, h)) {
-            return Ok(());
+            return Ok(false);
         }
-        let (count, attack) = (out.len(), b.turn == self.attacker);
+        // The size of out does not tell: an earlier try may have left lines.
+        let (mut any, attack) = (false, b.turn == self.attacker);
         let mut moves = vec![];
         if attack {
             checking_moves_into(b, &mut moves);
@@ -975,14 +977,14 @@ impl Exact {
             })?;
             if kept {
                 prefix.push(m);
-                self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, out))?;
+                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, out))?;
                 prefix.pop();
             }
         }
-        if out.len() == count {
+        if !any {
             barren.insert((b.hash, h));
         }
-        Ok(())
+        Ok(any)
     }
 
     /// Every clean line of exactly h plies, or None if the limits run out.
