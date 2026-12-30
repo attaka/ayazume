@@ -280,7 +280,7 @@ impl Search {
                 if let Some(ksq) = b.king_sq(b.turn.opp()) {
                     let kf = (ksq % 9) as i32;
                     let kr = (ksq / 9) as i32;
-                    out.sort_by_cached_key(|&m| {
+                    out.sort_by_key(|&m| {
                         let dist = ((m.to % 9) as i32 - kf)
                             .abs()
                             .max(((m.to / 9) as i32 - kr).abs());
@@ -358,7 +358,7 @@ impl Search {
                 if let Some(ksq) = b.king_sq(b.turn.opp()) {
                     let kf = (ksq % 9) as i32;
                     let kr = (ksq / 9) as i32;
-                    moves.sort_by_cached_key(|&m| {
+                    moves.sort_by_key(|&m| {
                         let dist = ((m.to % 9) as i32 - kf)
                             .abs()
                             .max(((m.to / 9) as i32 - kr).abs());
