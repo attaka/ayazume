@@ -7,7 +7,10 @@
 use crate::{Board, Color, FastMap, Move, Profile};
 use rust_tsume::{
     board::{file_of, make_sq, rank_of, MoveUndo, Square},
-    movegen::{captures_on, checking_moves_into, count_evasions, evasion_moves_into, in_check},
+    movegen::{
+        attackers_of, captures_on, checking_moves_into, count_evasions, evasion_moves_into,
+        in_check, is_attacked,
+    },
     piece::PieceKind,
     proof::{ProofDag, ProofDagNode, ProofId},
     tt_dfpn::{hand_geq, pack_hand},
@@ -17,7 +20,10 @@ use std::time::Instant;
 const INF: u32 = 1 << 30;
 /// No repetition: larger than any index into the path.
 const FREE: usize = usize::MAX;
-const WAYS: usize = 8;
+/// All hands on one board share a set, and blocks make many of them.
+const WAYS: usize = 16;
+/// Refuted at every horizon.
+const FAR: i16 = 30_000;
 /// Weight of an entry taken over from a strict mate, in nodes.
 const LEARNED: u64 = 100_000;
 /// Plies after a recapture within which the position before the block must
@@ -65,6 +71,22 @@ impl Key {
     fn salted(self, salt: u64) -> Self {
         let s = (salt + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Key(self.0 ^ s, self.1 ^ (s >> 29) as u32, self.2)
+    }
+}
+
+/// The tags of a set fill one cache line.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Tags([u32; WAYS]);
+
+/// Ways of a set, the first in the lowest bit.
+struct Ways(u32);
+impl Iterator for Ways {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        let j = self.0.trailing_zeros() as usize;
+        self.0 &= self.0.wrapping_sub(1);
+        (j < WAYS).then_some(j)
     }
 }
 
@@ -136,7 +158,7 @@ pub struct Exact {
     policy: Profile,
     dominance: bool,
     // Tags alone decide most lookups, so they are kept apart. 0 is empty.
-    tags: Vec<[u32; WAYS]>,
+    tags: Vec<Tags>,
     table: Vec<[Slot; WAYS]>,
     mask: usize,
     budget: u64,
@@ -158,7 +180,7 @@ impl Exact {
             attacker: root.turn,
             policy,
             dominance: root.king_sq(root.turn).is_none(),
-            tags: vec![[0; WAYS]; sets],
+            tags: vec![Tags([0; WAYS]); sets],
             table: vec![[EMPTY; WAYS]; sets],
             mask: sets - 1,
             budget: u64::MAX,
@@ -472,8 +494,7 @@ impl Exact {
     // The least horizon up to h proven for a position.
     fn least(&self, k: Key, h: u16) -> Option<u16> {
         let (i, tag) = self.place(k);
-        (0..WAYS)
-            .filter(|&j| self.tags[i][j] == tag)
+        self.tagged(i, tag)
             .map(|j| &self.table[i][j])
             .filter(|s| s.key == k.0 && s.key2 == k.1)
             .filter_map(|s| {
@@ -1112,6 +1133,16 @@ impl Exact {
         ((k.0 >> 8) as usize & self.mask, (k.0 >> 32) as u32 | 1)
     }
 
+    // The ways of set i with this tag, as bits.
+    #[inline]
+    fn tagged(&self, i: usize, tag: u32) -> Ways {
+        let mut bits = 0;
+        for (j, &t) in self.tags[i].0.iter().enumerate() {
+            bits |= u32::from(t == tag) << j;
+        }
+        Ways(bits)
+    }
+
     #[inline]
     fn fetch(&self, k: Key) {
         let (i, _) = self.place(k);
@@ -1122,13 +1153,50 @@ impl Exact {
     /// Largest horizon refuted for exactly this position.
     fn refuted(&self, k: Key) -> i16 {
         let (i, tag) = self.place(k);
-        (0..WAYS)
-            .filter(|&j| self.tags[i][j] == tag)
+        self.tagged(i, tag)
             .map(|j| &self.table[i][j])
             .filter(|s| s.key == k.0 && s.key2 == k.1 && s.hand == k.2)
             .map(|s| s.refuted)
             .max()
             .unwrap_or(-1)
+    }
+
+    // One more than the largest horizon the table refutes for a position: for
+    // this very hand, and for every smaller one too.
+    fn outlasts(&self, k: Key) -> (i16, i16) {
+        let (i, tag) = self.place(k);
+        let (mut own, mut low) = (-1, -1);
+        for j in self.tagged(i, tag) {
+            let s = &self.table[i][j];
+            if s.key != k.0 || s.key2 != k.1 {
+                continue;
+            }
+            if s.hand == k.2 {
+                own = own.max(s.refuted);
+                low = low.max(s.low);
+            } else if self.dominance && hand_geq(s.hand, k.2) {
+                low = low.max(s.low);
+            }
+        }
+        (FAR.min(own.max(low) + 1), FAR.min(low + 1))
+    }
+
+    // A node refuted at h is refuted as far as the entries behind it reach.
+    fn extend(&mut self, k: Key, h: u16, (own, low): (i16, i16)) {
+        if own > h as i16 {
+            self.store(
+                k,
+                own as u16,
+                Res {
+                    mono: false,
+                    ..LOST
+                },
+                0,
+            );
+        }
+        if low > h as i16 {
+            self.store(k, low as u16, LOST, 0);
+        }
     }
 
     // Has the test for a mate at once not failed yet?
@@ -1141,10 +1209,7 @@ impl Exact {
         let (i, tag) = self.place(k);
         let mut found = None;
         let mut near = i16::MAX;
-        for j in 0..WAYS {
-            if self.tags[i][j] != tag {
-                continue;
-            }
+        for j in self.tagged(i, tag) {
             let s = &self.table[i][j];
             if s.key != k.0 || s.key2 != k.1 {
                 continue;
@@ -1190,35 +1255,36 @@ impl Exact {
         let h = h as i16;
         let work = work.min(u32::MAX as u64) as u32;
         let (i, tag) = self.place(k);
-        let set = &mut self.table[i];
         let mut same = None;
-        let mut victim = 0;
-        for j in 0..WAYS {
-            let s = &set[j];
-            if self.tags[i][j] == tag
-                && s.key == k.0
+        for j in self.tagged(i, tag) {
+            let s = &self.table[i][j];
+            if s.key == k.0
                 && s.key2 == k.1
                 && s.hand == k.2
                 && (s.h == h || same.is_none() && (r.pn == 0 || r.dn == 0))
             {
                 same = Some(j);
             }
-            let free = |j: usize| self.tags[i][j] == 0;
-            if !free(victim) && (free(j) || s.work < set[victim].work) {
-                victim = j;
-            }
         }
         let j = same.unwrap_or_else(|| {
-            self.tags[i][victim] = tag;
-            set[victim] = Slot {
+            // Looking at every way of a full set would cost too much.
+            let from = self.nodes as usize;
+            let new = self.tagged(i, 0).next().unwrap_or_else(|| {
+                (from..from + 8)
+                    .map(|j| j % WAYS)
+                    .min_by_key(|&j| self.table[i][j].work)
+                    .expect("a way")
+            });
+            self.tags[i].0[new] = tag;
+            self.table[i][new] = Slot {
                 key: k.0,
                 key2: k.1,
                 hand: k.2,
                 ..EMPTY
             };
-            victim
+            new
         });
-        let s = &mut set[j];
+        let s = &mut self.table[i][j];
         s.work = s.work.saturating_add(work);
         if r.pn == 0 {
             s.proven = s.proven.min(h);
@@ -1316,7 +1382,7 @@ impl Exact {
     fn visit(&mut self, b: &mut Board, k: Key, h: u16, tp: u32, td: u32) -> Step<Res> {
         let before = self.nodes;
         let r = if b.turn == self.attacker {
-            self.attack(b, h, tp, td)?
+            self.attack(b, k, h, tp, td)?
         } else {
             self.defend(b, k, h, tp, td)?
         };
@@ -1349,18 +1415,24 @@ impl Exact {
     }
 
     // Starting estimate for a check: the replies left to prove. All blocks
-    // count as one, since most of them fall to the same recapture.
+    // count as one, since most of them fall to the same recapture. A piece
+    // that is just taken counts as one more.
     fn guess(&mut self, b: &mut Board, m: Move, key: Key) -> Res {
+        // Before a drop its square is still empty, which is cheaper to test.
+        let safe = m.from.is_none() && is_attacked(b, m.to, self.attacker);
         let undo = b.make_move(m);
         let (real, squares) = count_evasions(b);
+        let n = real + squares.min(1);
+        let lost = n > 0
+            && !safe
+            && is_attacked(b, m.to, self.attacker.opp())
+            && (m.from.is_none() || attackers_of(b, m.to, self.attacker).is_empty());
         b.unmake_move(m, undo);
-        match real + squares.min(1) {
-            0 => {
-                self.store(key, 0, WON, 1);
-                WON
-            }
-            n => open(n, 1),
+        if n == 0 {
+            self.store(key, 0, WON, 1);
+            return WON;
         }
+        open(n + u32::from(lost), 1)
     }
 
     fn take_children(&mut self) -> Vec<Child> {
@@ -1374,13 +1446,18 @@ impl Exact {
         v
     }
 
-    fn attack(&mut self, b: &mut Board, h: u16, tp: u32, td: u32) -> Step<Res> {
+    fn attack(&mut self, b: &mut Board, k: Key, h: u16, tp: u32, td: u32) -> Step<Res> {
         self.tick()?;
         if h == 0 {
             return Ok(LOST);
         }
         let mut moves = self.take_moves();
         checking_moves_into(b, &mut moves);
+        if moves.is_empty() {
+            self.moves.push(moves);
+            self.extend(k, h, (FAR, FAR));
+            return Ok(LOST);
+        }
         if h == 1 {
             let mut res = LOST;
             for &m in &moves {
@@ -1449,14 +1526,21 @@ impl Exact {
                 most = most.max(top);
             }
             let dn = (most + count.saturating_sub(1)).min(INF);
-            let Some(j) = best else {
-                break LOST;
-            };
+            let j = best.expect("an attacker node with checks");
             let pn = kids[j].res.pn;
             if pn == 0 {
                 break kids[j].res;
             }
             if dn == 0 {
+                let mut far = (FAR, FAR);
+                for c in &kids {
+                    let (own, low) = self.outlasts(c.key);
+                    far = (far.0.min(own), far.1.min(low));
+                    if far.0 <= h as i16 {
+                        break;
+                    }
+                }
+                self.extend(k, h, far);
                 break Res { rep, mono, ..LOST };
             }
             if pn >= tp || dn >= td {
@@ -1595,7 +1679,11 @@ impl Exact {
             let j = best.expect("a defender node with replies");
             let dn = kids[j].res.dn;
             if dn == 0 {
-                if !settled || self.policy != Profile::MidV3 || !kids[j].block {
+                if !kids[j].block {
+                    self.extend(k, h, self.outlasts(kids[j].key));
+                    break kids[j].res;
+                }
+                if !settled || self.policy != Profile::MidV3 {
                     break kids[j].res;
                 }
                 // Taking this block fails at the present allowance, but a
@@ -1669,11 +1757,14 @@ impl Exact {
         Ok(res)
     }
 
+    // Two blocks on different squares may lead to the same board, and only
+    // one of them may be futile.
     fn block_salt(m: Move, limit: u16) -> u64 {
         let from = m
             .from
             .map_or(81 + m.drop_kind.map_or(0, |k| k as u64), u64::from);
-        (from * 2 + u64::from(m.promote)) * 4096 + u64::from(limit) + 1
+        let way = (from * 2 + u64::from(m.promote)) * 81 + u64::from(m.to);
+        way * 4096 + u64::from(limit) + 1
     }
 
     fn block_look(&self, c: &mut Child, h: u16, limit: u16) -> Res {

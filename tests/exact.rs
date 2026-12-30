@@ -320,3 +320,46 @@ fn a_small_budget_leaves_the_answer_open() {
     assert!(!e.variations(&b, &line[..11], 1).open.is_empty());
     assert_eq!(e.line(&b, 13, &line, 1_000_000), Some(line));
 }
+
+/// Two blocks can lead to the same board: a gold dropped on 2f with one on 4e
+/// already, or the other way round. Only the second of them can be taken.
+#[test]
+fn a_block_is_judged_by_its_own_square() {
+    let boards = [
+        (
+            "9/9/9/4+B4/4Sg2+R/9/5+pNkp/5P2+p/6S2 b NBR14p4l2n2s3g 1",
+            "1e2e",
+        ),
+        (
+            "9/9/3+B5/4n4/4S2+R1/7g1/5+pNkp/5P2+p/6S2 b BR14p4l2n2s3g 1",
+            "6c5d",
+        ),
+    ]
+    .map(|(sfen, m)| {
+        let b = parse(sfen, true).unwrap();
+        b.apply(Move::from_usi(m).unwrap())
+    });
+    let root = parse(Z205, true).unwrap();
+    for policy in RULES {
+        let answer = |e: &mut Exact, b: &Board| [2, 4].map(|h| e.within(b, h).unwrap());
+        let mut shared = Exact::new(&root, policy, 16);
+        for b in &boards {
+            let fresh = answer(&mut Exact::new(&root, policy, 16), b);
+            assert_eq!(answer(&mut shared, b), fresh, "{policy:?}");
+        }
+    }
+}
+
+#[test]
+fn running_out_of_checks_refutes_every_length() {
+    // The king can only take the gold, and nothing is left to check with.
+    let b = parse("8k/7pp/9/9/9/9/9/9/9 b G 1", true).unwrap();
+    for policy in RULES {
+        let mut e = Exact::new(&b, policy, 1);
+        assert!(!e.within(&b, 1).unwrap());
+        assert!(!e.within(&b, 3).unwrap());
+        let nodes = e.nodes;
+        assert!(!e.within(&b, 99).unwrap());
+        assert_eq!(e.nodes, nodes, "{policy:?}");
+    }
+}
