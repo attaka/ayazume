@@ -6,7 +6,7 @@
 //! it is not stored below the repeated position.
 use crate::{Board, Color, FastMap, Move, Profile};
 use rust_tsume::{
-    board::MoveUndo,
+    board::{MoveUndo, Square},
     movegen::{captures_on, checking_moves_into, count_evasions, evasion_moves_into, in_check},
     piece::PieceKind,
     tt_dfpn::{hand_geq, pack_hand},
@@ -316,14 +316,23 @@ impl Exact {
     /// nothing in hand: proven attacks, and replies that are not known to be
     /// mated sooner. Ties follow the hint.
     pub fn line(&mut self, root: &Board, h: u16, hint: &[Move], nodes: u64) -> Option<Vec<Move>> {
-        let mut line = vec![];
         let budget = self.budget;
-        self.path.clear();
-        self.budget = budget.min(self.nodes.saturating_add(nodes));
-        let mut b = root.clone();
-        let found = self.walk(&mut b, h, hint, &mut line, &mut Default::default());
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        let mut probe = 20_000;
+        let mut found = None;
+        // Moves left open by a small probe may hide the only clean line.
+        while found.is_none() && self.nodes < end && probe <= nodes {
+            let mut line = vec![];
+            self.path.clear();
+            self.budget = end;
+            let mut b = root.clone();
+            if self.walk(&mut b, h, hint, probe, &mut line, &mut Default::default()) {
+                found = Some(line);
+            }
+            probe *= 5;
+        }
         self.budget = budget;
-        found.then_some(line)
+        found
     }
 
     /// Promote wherever the line does not and the mate stays as short. The
@@ -347,15 +356,63 @@ impl Exact {
                     line.truncate(i);
                     line.push(twin);
                     line.extend(tail);
-                } else if asked.is_none() && line.get(i + 1).is_some_and(|m| m.to == twin.to) {
-                    // Taken at once, the piece is the same again. Whether
-                    // another reply lasts longer is left to the variations.
-                    line[i] = twin;
+                } else if asked.is_none() {
+                    // Taken at once, the piece is the same again. A rook,
+                    // bishop or pawn only gains moves. Whether another reply
+                    // lasts longer is left to the variations.
+                    let same = line.get(i + 1).is_some_and(|m| m.to == twin.to);
+                    let kind = twin.from.and_then(|f| b.squares[f as usize]);
+                    let gains = kind.is_some_and(|p| {
+                        matches!(
+                            p.kind,
+                            PieceKind::Rook | PieceKind::Bishop | PieceKind::Pawn
+                        )
+                    });
+                    let tail = if same || gains {
+                        self.follow(&child, twin.to, &line[i + 1..])
+                    } else {
+                        None
+                    };
+                    if let Some(tail) = tail {
+                        line[i] = twin;
+                        line.splice(i + 1.., tail);
+                    }
                 }
             }
             b.make_move(line[i]);
         }
         line
+    }
+
+    // The moves of tail from b, where the piece on at has already promoted.
+    // None unless they still end in mate with nothing left in hand.
+    fn follow(&mut self, b: &Board, mut at: Square, tail: &[Move]) -> Option<Vec<Move>> {
+        let mut b = b.clone();
+        let mut out = vec![];
+        let mut alive = true;
+        for &m in tail {
+            let mut m = m;
+            if alive && m.from == Some(at) {
+                m.promote = false;
+                at = m.to;
+            } else if m.to == at {
+                alive = false;
+            }
+            let legal = if b.turn == self.attacker {
+                self.checks(&b).contains(&m)
+            } else {
+                let (mut real, mut blocks) = (vec![], vec![]);
+                evasion_moves_into(&b, &mut real, &mut blocks);
+                real.contains(&m) || blocks.contains(&m)
+            };
+            if !legal {
+                return None;
+            }
+            b.make_move(m);
+            out.push(m);
+        }
+        let over = b.turn != self.attacker && self.finished(&b).ok()?;
+        (over && b.hand(self.attacker).iter().all(|&n| n == 0)).then_some(out)
     }
 
     fn checks(&self, b: &Board) -> Vec<Move> {
@@ -369,10 +426,10 @@ impl Exact {
         b: &mut Board,
         h: u16,
         hint: &[Move],
+        probe: u64,
         line: &mut Vec<Move>,
         dead: &mut std::collections::HashSet<(u64, u16)>,
     ) -> bool {
-        const PROBE: u64 = 20_000;
         if h == 0 {
             return b.hand(self.attacker).iter().all(|&n| n == 0);
         }
@@ -396,7 +453,7 @@ impl Exact {
             for i in 0..rated.len() {
                 let (r, m) = rated[i];
                 let twin = Move { promote: true, ..m };
-                if r == 1 && self.asked(b, twin, h - 1, 10 * PROBE) == Some(true) {
+                if r == 1 && self.asked(b, twin, h - 1, 10 * probe) == Some(true) {
                     if let Some(x) = rated.iter_mut().find(|x| x.1 == twin) {
                         x.0 = 0;
                     }
@@ -407,13 +464,13 @@ impl Exact {
             evasion_moves_into(b, &mut moves, &mut blocks);
             moves.extend(blocks);
             for m in moves {
-                if self.asked(b, m, h - 1, PROBE) != Some(true) {
+                if self.asked(b, m, h - 1, probe) != Some(true) {
                     continue;
                 }
                 let sooner = if h < 3 {
                     Some(false)
                 } else {
-                    self.asked(b, m, h - 3, PROBE)
+                    self.asked(b, m, h - 3, probe)
                 };
                 if sooner != Some(true) {
                     rated.push((u8::from(sooner.is_none()), m));
@@ -423,12 +480,12 @@ impl Exact {
         let next = hint.get(line.len());
         rated.sort_by_key(|x| (x.0, Some(&x.1) != next));
         for (r, m) in rated {
-            if b.turn == self.attacker && r > 1 && self.asked(b, m, h - 1, PROBE) != Some(true) {
+            if b.turn == self.attacker && r > 1 && self.asked(b, m, h - 1, probe) != Some(true) {
                 continue;
             }
             let undo = b.make_move(m);
             line.push(m);
-            let found = self.walk(b, h - 1, hint, line, dead);
+            let found = self.walk(b, h - 1, hint, probe, line, dead);
             b.unmake_move(m, undo);
             if found {
                 return true;
@@ -599,7 +656,8 @@ impl Exact {
             }
         }
         let start = self.nodes;
-        let end = start.saturating_add(nodes);
+        let budget = self.budget;
+        let end = budget.min(start.saturating_add(nodes));
         let mut share = 4096;
         while !todo.is_empty() && self.nodes < end {
             out.rounds = out.rounds.saturating_add(1);
@@ -636,6 +694,7 @@ impl Exact {
             share = share.saturating_mul(2);
         }
         self.path.clear();
+        self.budget = budget;
         out.open = todo;
         out.nodes = self.nodes - start;
         out

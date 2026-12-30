@@ -7,7 +7,10 @@ use ayazume::{
     pvs::review_exact,
     Generator, Outcome, Profile, Search,
 };
-use rust_tsume::board::{Board, Move};
+use rust_tsume::{
+    board::{Board, Move},
+    movegen::legal_moves,
+};
 use std::collections::BTreeSet;
 
 const RULES: [Profile; 5] = [
@@ -143,6 +146,24 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     assert!(found.open.is_empty());
     assert_eq!(found.lines, want, "{policy:?} {sfen}");
     assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
+    // Without nodes only the replay decides whether a move may promote.
+    if policy == Profile::Strict {
+        let mut plain = line.clone();
+        for (i, m) in plain.iter_mut().enumerate() {
+            m.promote &= i > 0;
+        }
+        for line in [line, plain] {
+            let mut e = Exact::new(b, policy, 1);
+            let end = |line: &[Move]| line.iter().try_fold(b.clone(), |b, &m| b.try_apply(m));
+            let mated = |b: &Board| legal_moves(b).is_empty() && b.hand(b.turn.opp()) == &[0; 7];
+            let Some(true) = end(&line).as_ref().map(mated) else {
+                continue;
+            };
+            let after = e.promoted(b, &line, 0);
+            assert_eq!(after.len(), line.len());
+            assert!(end(&after).as_ref().is_some_and(mated), "{sfen}");
+        }
+    }
     true
 }
 
@@ -199,4 +220,13 @@ fn a_small_budget_leaves_the_answer_open() {
     assert_eq!(e.minimize(&b, 31, 0), (None, false));
     e.allow(0, None);
     assert!(e.within(&b, 13).is_err());
+    // The enumeration gives back the limits it was called with.
+    e.allow(u64::MAX, None);
+    let line = e
+        .within(&b, 13)
+        .ok()
+        .and_then(|_| e.line(&b, 13, &[], 1_000_000));
+    let line = line.unwrap();
+    assert!(!e.variations(&b, &line[..11], 1).open.is_empty());
+    assert_eq!(e.line(&b, 13, &line, 1_000_000), Some(line));
 }

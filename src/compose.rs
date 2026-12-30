@@ -555,6 +555,7 @@ pub fn settle(
 ) -> Settled {
     const LINE_NODES: u64 = 1_000_000;
     const PROMOTE_NODES: u64 = 300_000;
+    const OUTLAST_NODES: u64 = 1_000_000;
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
@@ -562,10 +563,19 @@ pub fn settle(
     let upper = upper.clamp(1, crate::pvs::MAX_PLIES - 1) as u16;
     let (length, done) = exact.minimize(root, upper - (upper + 1) % 2, old.len() as u16);
     exact.allow(u64::MAX, Some(Instant::now() + time));
-    // An upper bound above a line without surplus is no reason to drop it.
+    // An upper bound above a line without surplus is no reason to drop it,
+    // unless a reply is seen to outlast that line.
     let clean = proposal.as_ref().is_some_and(|p| p.surplus == 0);
     let line = length
-        .filter(|&n| done || !clean || usize::from(n) <= old.len())
+        .filter(|&n| {
+            done || !clean
+                || usize::from(n) <= old.len()
+                || exact
+                    .variations(root, &old, OUTLAST_NODES)
+                    .replies
+                    .iter()
+                    .any(|r| r.2 == crate::exact::Reply::Longer)
+        })
         .and_then(|n| exact.line(root, n, &old, LINE_NODES))
         .or_else(|| (!old.is_empty()).then(|| exact.promoted(root, &old, PROMOTE_NODES)));
     let mut replaced = false;
