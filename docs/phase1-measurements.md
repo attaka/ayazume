@@ -211,8 +211,7 @@ review（2Mノード）:
 
 ### 検証
 
-- vendor テスト（`vendor/rust-tsume` の一時コピー、指定の skip 付き）:
-  **117 passed, 0 failed, 3 ignored**（main の113件 + 追加4件、4 filtered out）。
+- vendor テスト（`bench/vendor_test.sh`）: **120 passed, 0 failed, 3 ignored, 1 filtered out**。
   追加テストは、王手生成の集合一致・重複なし・40万局面の順序ハッシュ一致、両色攻撃数の一致、
   置換表タグの同期と全走査 lookup の一致（格納・上書き・優越置換・追い出し・GC・clear）。
 - ルートの受入検査: `cargo fmt --check`、`cargo clippy --offline --locked --all-targets -- -D warnings`、
@@ -220,7 +219,7 @@ review（2Mノード）:
 
 ## 再現用ファイル（測定作業ディレクトリ）
 
-`/Users/ataka/Documents/Codex/2026-12-27/deepseek1214` 配下:
+測定作業ディレクトリ配下（リポジトリには含めていない）:
 
 - `results/attempts.csv`, `results/summary.json`: 統一条件の全試行（411行、234作）
 - `audit300_2m.csv`, `audit300_50k.csv`: 最終監査
