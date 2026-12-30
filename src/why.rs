@@ -100,6 +100,21 @@ fn pawn_trap(b: &Board, block: Move, replies: &[Move]) -> Option<String> {
     None
 }
 
+#[derive(Clone, Copy)]
+enum Surplus {
+    Clean,
+    Only,
+    Unknown,
+}
+
+struct Row {
+    notation: String,
+    distance: Option<u16>,
+    undecided: Option<String>,
+    surplus: Surplus,
+    chosen: bool,
+}
+
 pub fn explain(
     root: &Board,
     prefix: &str,
@@ -131,6 +146,7 @@ pub fn explain(
     );
     let mut bound = None;
     let mut others = Some(0);
+    let mut rows: Vec<Row> = Vec::new();
     for &m in &replies {
         let child = b.apply(m);
         if replay.path.contains(&child) {
@@ -142,28 +158,70 @@ pub fn explain(
             )
             .unwrap();
             others = None;
+            rows.push(Row {
+                notation: notation(&b, m),
+                distance: None,
+                undecided: Some("反復".into()),
+                surplus: Surplus::Unknown,
+                chosen: m == chosen,
+            });
             continue;
         }
         let (answer, _, _) =
             search()
                 .with_cache(true)
                 .after(root, &format!("{prefix} {}", m.to_usi()), max)?;
-        let (distance, reason) = match &answer {
+        let (distance, reason, surplus, undecided) = match &answer {
             Outcome::Found(s) => {
+                let clean = s.lines.iter().filter(|l| l.surplus == 0).count();
+                let line = s
+                    .lines
+                    .iter()
+                    .find(|l| l.surplus == 0)
+                    .unwrap_or(&s.lines[0]);
                 let mut pos = child;
                 let mut example = String::new();
-                for token in &s.lines[0].moves[path.len() + 1..] {
+                for token in &line.moves[path.len() + 1..] {
                     let mv = Move::from_usi(token).unwrap();
                     example.push_str(&notation(&pos, mv));
                     pos = pos.apply(mv);
                 }
-                (Some(s.length), format!("{}手詰の一例　{example}", s.length))
+                let surplus = if clean > 0 {
+                    Surplus::Clean
+                } else {
+                    Surplus::Only
+                };
+                (
+                    Some(s.length),
+                    format!(
+                        "{}手詰の一例　{example}（駒余りなし{clean}手順、駒余り{}手順）",
+                        s.length,
+                        s.lines.len() - clean
+                    ),
+                    surplus,
+                    None,
+                )
             }
-            Outcome::Beyond(_) => (None, format!("{max}手以内には詰まない")),
+            Outcome::Beyond(_) => (
+                None,
+                format!("{max}手以内には詰まない"),
+                Surplus::Unknown,
+                Some(format!("{max}手以内には詰まない")),
+            ),
             Outcome::Interrupted {
                 exact_length: Some(n),
-            } => (Some(*n), format!("{n}手詰（手順列挙は未完）")),
-            Outcome::Interrupted { exact_length: None } => (None, "未確定（探索予算切れ）".into()),
+            } => (
+                Some(*n),
+                format!("{n}手詰（手順列挙は未完）"),
+                Surplus::Unknown,
+                None,
+            ),
+            Outcome::Interrupted { exact_length: None } => (
+                None,
+                "未確定（探索予算切れ）".into(),
+                Surplus::Unknown,
+                Some("探索予算切れ".into()),
+            ),
         };
         if m == chosen {
             bound = if matches!(answer, Outcome::Beyond(_)) {
@@ -174,7 +232,15 @@ pub fn explain(
         } else {
             others = others.zip(distance).map(|(a, b)| a.max(b));
         }
-        writeln!(out, "{} ({})　{reason}", notation(&b, m), m.to_usi()).unwrap();
+        let text = notation(&b, m);
+        writeln!(out, "{} ({})　{reason}", text, m.to_usi()).unwrap();
+        rows.push(Row {
+            notation: text,
+            distance,
+            undecided,
+            surplus,
+            chosen: m == chosen,
+        });
     }
     if replies.len() == 1 {
         out.push_str("唯一の合法応手です。\n");
@@ -185,12 +251,49 @@ pub fn explain(
                 k,
                 notation(&b, chosen)
             ),
-            std::cmp::Ordering::Equal => format!("同じ{n}手まで抵抗する別の応手があります。"),
+            std::cmp::Ordering::Equal => {
+                let named: Vec<_> = rows
+                    .iter()
+                    .filter(|r| !r.chosen && r.distance == Some(n))
+                    .map(|r| {
+                        let label = match r.surplus {
+                            Surplus::Clean => "駒余りなし",
+                            Surplus::Only => "駒余りのみ",
+                            Surplus::Unknown => "駒余り未確認",
+                        };
+                        format!("{}（{label}）", r.notation)
+                    })
+                    .collect();
+                format!(
+                    "同じ{n}手まで抵抗する別の応手があります：{}。",
+                    named.join("、")
+                )
+            }
             std::cmp::Ordering::Less => format!("別の応手なら{k}手まで抵抗できます。"),
         };
         writeln!(out, "{verdict}").unwrap();
     } else {
-        out.push_str("この探索では最長の応手が一つかどうかは未確定です。\n");
+        let named: Vec<_> = rows
+            .iter()
+            .filter(|r| r.distance.is_none() && (!r.chosen || bound.is_none()))
+            .map(|r| {
+                format!(
+                    "{}（{}）",
+                    r.notation,
+                    r.undecided.as_deref().unwrap_or("探索予算切れ")
+                )
+            })
+            .collect();
+        if named.is_empty() {
+            out.push_str("この探索では最長の応手が一つかどうかは未確定です。\n");
+        } else {
+            writeln!(
+                out,
+                "この探索では最長の応手が一つかどうかは未確定です。判定できない応手：{}。",
+                named.join("、")
+            )
+            .unwrap();
+        }
     }
     if let Some(note) = pawn_trap(&b, chosen, &replies) {
         writeln!(out, "{note}").unwrap();
