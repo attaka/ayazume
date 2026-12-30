@@ -4421,3 +4421,334 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum HitView {
+        Proven {
+            proof_hand: ([u8; 7], [u8; 7]),
+            best_mv: Option<Move>,
+            via_dom: bool,
+        },
+        Disproven {
+            atk_cap: [u8; 7],
+            def_need: [u8; 7],
+            via_dom: bool,
+        },
+        Exact {
+            pn: u32,
+            dn: u32,
+            best_mv: Option<Move>,
+            hd: bool,
+            min_dist: u16,
+        },
+        Miss,
+    }
+
+    fn view(hit: &LookupHit) -> HitView {
+        match hit {
+            LookupHit::Proven {
+                proof_hand,
+                best_mv,
+                via_dom,
+            } => HitView::Proven {
+                proof_hand: *proof_hand,
+                best_mv: *best_mv,
+                via_dom: *via_dom,
+            },
+            LookupHit::Disproven {
+                atk_cap,
+                def_need,
+                via_dom,
+            } => HitView::Disproven {
+                atk_cap: *atk_cap,
+                def_need: *def_need,
+                via_dom: *via_dom,
+            },
+            LookupHit::Exact {
+                pn,
+                dn,
+                best_mv,
+                hd,
+                min_dist,
+            } => HitView::Exact {
+                pn: *pn,
+                dn: *dn,
+                best_mv: *best_mv,
+                hd: *hd,
+                min_dist: *min_dist,
+            },
+            LookupHit::Miss => HitView::Miss,
+        }
+    }
+
+    fn full_scan_lookup(
+        tt: &TtTable,
+        key_lo: u64,
+        key_hi: u64,
+        cur_atk: u32,
+        cur_def: u32,
+        is_or: bool,
+        use_dominance: bool,
+    ) -> LookupHit {
+        let cluster = &tt.clusters[tt.cluster_idx(key_lo)];
+        let mut exact_slot: Option<TtEntry> = None;
+        for &e in cluster {
+            if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
+                continue;
+            }
+            if use_dominance {
+                if e.pn == 0 && hand_geq(cur_atk, e.hand_atk) && hand_geq(e.hand_def, cur_def) {
+                    return LookupHit::Proven {
+                        proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                        best_mv: e.best_mv(),
+                        via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
+                    };
+                }
+                if e.dn == 0 && hand_geq(e.hand_atk, cur_atk) && hand_geq(cur_def, e.hand_def) {
+                    return LookupHit::Disproven {
+                        atk_cap: unpack_hand(e.hand_atk),
+                        def_need: unpack_hand(e.hand_def),
+                        via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
+                    };
+                }
+            }
+            if e.hand_atk == cur_atk && e.hand_def == cur_def {
+                exact_slot = Some(e);
+            }
+        }
+        if let Some(e) = exact_slot {
+            if e.pn == 0 {
+                return LookupHit::Proven {
+                    proof_hand: (unpack_hand(e.hand_atk), unpack_hand(e.hand_def)),
+                    best_mv: e.best_mv(),
+                    via_dom: false,
+                };
+            }
+            if e.dn == 0 {
+                return LookupHit::Disproven {
+                    atk_cap: unpack_hand(e.hand_atk),
+                    def_need: unpack_hand(e.hand_def),
+                    via_dom: false,
+                };
+            }
+            return LookupHit::Exact {
+                pn: e.pn,
+                dn: e.dn,
+                best_mv: e.best_mv(),
+                hd: e.hd(),
+                min_dist: e.min_dist(),
+            };
+        }
+        LookupHit::Miss
+    }
+
+    fn verify_tags(tt: &TtTable) {
+        assert_eq!(tt.tags.len(), tt.clusters.len());
+        for (ci, cluster) in tt.clusters.iter().enumerate() {
+            for (wi, e) in cluster.iter().enumerate() {
+                let want = if e.valid() {
+                    cluster_tag(e.key_lo, e.key_hi, e.is_or())
+                } else {
+                    0
+                };
+                assert_eq!(tt.tags[ci][wi], want, "tag mismatch at cluster {ci} way {wi}");
+                if e.valid() {
+                    assert_ne!(tt.tags[ci][wi], 0, "valid entry must never have tag 0");
+                } else {
+                    assert_eq!(tt.tags[ci][wi], 0, "empty way must have tag 0");
+                }
+            }
+        }
+    }
+
+    fn check_lookup_matches_scan(
+        tt: &TtTable,
+        key_lo: u64,
+        key_hi: u64,
+        atk: u32,
+        def: u32,
+        is_or: bool,
+    ) {
+        for use_dominance in [false, true] {
+            let got = tt.lookup_keys_inner(key_lo, key_hi, atk, def, is_or, use_dominance);
+            let want = full_scan_lookup(tt, key_lo, key_hi, atk, def, is_or, use_dominance);
+            assert_eq!(
+                view(&got),
+                view(&want),
+                "lookup mismatch key=({key_lo},{key_hi}) atk={atk} def={def} is_or={is_or} dom={use_dominance}"
+            );
+        }
+    }
+
+    fn hand(v: [u8; 7]) -> u32 {
+        pack_hand(&v)
+    }
+
+    #[test]
+    fn tags_and_lookup_survive_store_overwrite_dominance_eviction_gc_and_clear() {
+        let mut tt = TtTable::with_clusters_for_test(1);
+        tt.use_small_tree_gc = false;
+        verify_tags(&tt);
+
+        // Empty table: empty-way tags are 0 and never match a real key.
+        let zero_key = 0u64;
+        assert_eq!(tt.tags[0], [0u16; CLUSTER_WAYS]);
+        check_lookup_matches_scan(&tt, zero_key, 0, 0, 0, false);
+        assert!(matches!(
+            tt.lookup_keys_inner(zero_key, 0, 0, 0, false, true),
+            LookupHit::Miss
+        ));
+
+        // Store entries, including a key whose fingerprint is zero. The tag
+        // still carries TAG_VALID and must not be confused with an empty way.
+        let h0 = hand([0; 7]);
+        let h1 = hand([1, 0, 0, 0, 0, 0, 0]);
+        let h2 = hand([0, 1, 0, 0, 0, 0, 0]);
+        tt.store(zero_key, 0, false, h0, h0, 5, 7, 3, None, false, false);
+        verify_tags(&tt);
+        assert!(matches!(
+            tt.lookup_keys_inner(zero_key, 0, h0, h0, false, false),
+            LookupHit::Exact { pn: 5, dn: 7, .. }
+        ));
+        for i in 1..8u64 {
+            let key_lo = i * 17 + 1;
+            let key_hi = i * 31 + 2;
+            tt.store(
+                key_lo,
+                key_hi,
+                i % 2 == 0,
+                hand([i as u8, 0, 0, 0, 0, 0, 0]),
+                hand([0, i as u8, 0, 0, 0, 0, 0]),
+                i as u32 + 1,
+                i as u32 + 2,
+                i as u32 + 3,
+                None,
+                false,
+                false,
+            );
+            verify_tags(&tt);
+        }
+        assert_eq!(tt.stored_entries(), 8);
+
+        // Overwrite an existing key/hand pair.
+        tt.store(zero_key, 0, false, h0, h0, 9, 11, 4, None, false, false);
+        verify_tags(&tt);
+        assert!(matches!(
+            tt.lookup_keys_inner(zero_key, 0, h0, h0, false, false),
+            LookupHit::Exact { pn: 9, dn: 11, .. }
+        ));
+
+        // Dominance replacement for a proven entry: the new, wider defender
+        // hand replaces the old entry in the same way.
+        let dom_key = 0x1234_5678u64;
+        tt.clear();
+        verify_tags(&tt);
+        tt.store(dom_key, 7, true, h1, h0, 0, INF, 10, None, true, false);
+        verify_tags(&tt);
+        check_lookup_matches_scan(&tt, dom_key, 7, h1, h0, true);
+        tt.store(dom_key, 7, true, h0, h1, 0, INF, 11, None, true, false);
+        verify_tags(&tt);
+        check_lookup_matches_scan(&tt, dom_key, 7, h0, h1, true);
+        check_lookup_matches_scan(&tt, dom_key, 7, h1, h0, true);
+        check_lookup_matches_scan(&tt, dom_key, 7, h0, h0, true);
+
+        // Dominance replacement for a disproven entry.
+        tt.clear();
+        verify_tags(&tt);
+        tt.store(dom_key, 8, false, h1, h0, INF, 0, 12, None, true, false);
+        verify_tags(&tt);
+        check_lookup_matches_scan(&tt, dom_key, 8, h1, h0, false);
+        tt.store(dom_key, 8, false, h0, h1, INF, 0, 13, None, true, false);
+        verify_tags(&tt);
+        check_lookup_matches_scan(&tt, dom_key, 8, h0, h1, false);
+        check_lookup_matches_scan(&tt, dom_key, 8, h1, h0, false);
+        check_lookup_matches_scan(&tt, dom_key, 8, h0, h0, false);
+
+        // Fill a cluster and force eviction with a ninth key.
+        tt.clear();
+        verify_tags(&tt);
+        for i in 0..8u64 {
+            tt.store(
+                1000 + i,
+                2000 + i,
+                i % 2 == 0,
+                h0,
+                h0,
+                1,
+                1,
+                (i as u32 + 1) * 10,
+                None,
+                false,
+                false,
+            );
+            verify_tags(&tt);
+        }
+        tt.store(9999, 8888, false, h0, h0, 3, 4, 100, None, false, false);
+        verify_tags(&tt);
+        assert_eq!(tt.stored_entries(), 8);
+        for i in 0..8u64 {
+            for atk in [h0, h1, h2] {
+                for def in [h0, h1, h2] {
+                    check_lookup_matches_scan(&tt, 1000 + i, 2000 + i, atk, def, i % 2 == 0);
+                }
+            }
+        }
+        check_lookup_matches_scan(&tt, 9999, 8888, h0, h0, false);
+
+        // gc_small_trees removes small non-terminal entries and clears their
+        // tags while preserving terminal entries.
+        tt.clear();
+        verify_tags(&tt);
+        for i in 0..4u64 {
+            tt.store(
+                2000 + i,
+                3000 + i,
+                false,
+                h0,
+                h0,
+                0,
+                INF,
+                1,
+                None,
+                false,
+                false,
+            );
+        }
+        for i in 4..8u64 {
+            tt.store(
+                2000 + i,
+                3000 + i,
+                false,
+                h0,
+                h0,
+                5,
+                6,
+                1,
+                None,
+                false,
+                false,
+            );
+        }
+        verify_tags(&tt);
+        tt.gc_small_trees();
+        verify_tags(&tt);
+        assert_eq!(tt.stored_entries(), 4);
+        for i in 0..8u64 {
+            check_lookup_matches_scan(&tt, 2000 + i, 3000 + i, h0, h0, false);
+        }
+
+        // clear resets every entry and tag.
+        tt.clear();
+        verify_tags(&tt);
+        assert_eq!(tt.stored_entries(), 0);
+        assert!(tt.tags.iter().all(|t| *t == [0u16; CLUSTER_WAYS]));
+        assert!(tt.clusters.iter().flatten().all(|e| !e.valid()));
+        for i in 0..8u64 {
+            check_lookup_matches_scan(&tt, 2000 + i, 3000 + i, h0, h0, false);
+        }
+    }
+}

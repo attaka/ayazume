@@ -2289,3 +2289,239 @@ impl KingEscapeInfo {
         *hand_mut -= 1;
     }
 }
+
+#[cfg(test)]
+mod order_hash_test {
+    use super::*;
+
+    const WORKS: [&str; 8] = [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+        "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+        "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+        "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn move_code(mv: Move) -> u64 {
+        let from = mv.from.map_or(255u64, |s| s as u64);
+        let drop = mv.drop_kind.map_or(255u64, |k| k as u64);
+        from | ((mv.to as u64) << 8) | ((mv.promote as u64) << 16) | (drop << 24)
+    }
+
+    fn order_hash(count: usize) -> (u64, u64) {
+        let mut rng = Rng::new(0x9e37_79b9_7f4a_7c15);
+        let mut idx = 0usize;
+        let mut board = Board::from_sfen(WORKS[0]).unwrap();
+        let mut ply = 0usize;
+        let mut h1 = 0xcbf2_9ce4_8422_2325u64;
+        let mut h2 = 0x8422_2325_cbf2_9ce4u64;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x100_0000_01b3);
+        };
+        for _ in 0..count {
+            let checks = checking_moves(&board);
+            mix(&mut h1, checks.len() as u64);
+            mix(&mut h2, (checks.len() as u64) ^ 0x9e37_79b9_7f4a_7c15);
+            for &mv in &checks {
+                let c = move_code(mv);
+                mix(&mut h1, c);
+                mix(&mut h2, c.rotate_left(29));
+            }
+            let legal = legal_moves(&board);
+            ply += 1;
+            if legal.is_empty() || ply >= 80 {
+                idx = (idx + 1) % WORKS.len();
+                board = Board::from_sfen(WORKS[idx]).unwrap();
+                ply = 0;
+            } else {
+                let mv = legal[rng.below(legal.len())];
+                board = board.apply(mv);
+            }
+        }
+        (h1, h2)
+    }
+
+    #[test]
+    fn checking_moves_order_matches_origin_main_on_400k_positions() {
+        let (h1, h2) = order_hash(400_000);
+        // Computed from origin/main (50b2d6b) over the same deterministic
+        // 400,000-position walk and checking_moves outputs.
+        assert_eq!(
+            (h1, h2),
+            (0xade7_a1ff_4be1_a1c9u64, 0x5755_2773_7b3e_227cu64)
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORKS: [&str; 8] = [
+        "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1",
+        "3n1kBn1/3+P1n3/4g1g1R/7s1/9/6+p2/9/9/9 b RBS2g2sn4l16p 1",
+        "5n1n1/5+B1g1/4lS3/3S2P2/4+pkp1B/2R3+p2/7r1/5N3/9 b GSN2gs3l14p 1",
+        "b1kgp4/p1p6/n4S3/1+R7/N+pS6/1N7/9/9/9 b Br3g2sn4l14p 1",
+        "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1",
+        "9/9/3pp4/+r2k1p3/2L1+p4/2+R6/B8/B8/9 b 4g4s4n3l14p 1",
+        "8+B/6l2/5p1p1/6k2/9/5PK2/9/6RLL/9 b Nrb4g4s3nl15p 1",
+        "9/9/3n5/2+bl+P1p2/1spk1S3/n4N3/2r2+r3/1+B7/P2N5 b 3G2S2Lgl14p 1",
+    ];
+
+    struct Rng(u64);
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Self(seed.max(1))
+        }
+        fn next(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    fn walk_positions(seed: u64, max_plies: usize, count: usize, mut visit: impl FnMut(&Board)) {
+        let mut rng = Rng::new(seed);
+        let mut idx = 0usize;
+        let mut board = Board::from_sfen(WORKS[0]).unwrap();
+        let mut ply = 0usize;
+        for _ in 0..count {
+            visit(&board);
+            let legal = legal_moves(&board);
+            ply += 1;
+            if legal.is_empty() || ply >= max_plies {
+                idx = (idx + 1) % WORKS.len();
+                board = Board::from_sfen(WORKS[idx]).unwrap();
+                ply = 0;
+            } else {
+                let mv = legal[rng.below(legal.len())];
+                board = board.apply(mv);
+            }
+        }
+    }
+
+    fn move_code(mv: Move) -> u64 {
+        let from = mv.from.map_or(255u64, |s| s as u64);
+        let drop = mv.drop_kind.map_or(255u64, |k| k as u64);
+        from | ((mv.to as u64) << 8) | ((mv.promote as u64) << 16) | (drop << 24)
+    }
+
+    fn brute_counts(board: &Board, target: Square) -> [u32; 2] {
+        let mut counts = [0u32; 2];
+        for sq in 0..81u8 {
+            if let Some(p) = board.squares[sq as usize] {
+                if piece_attacks_square(board, sq, p, target) {
+                    counts[p.color as usize] += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    #[test]
+    fn count_attackers_both_matches_piece_attacks_square() {
+        let mut positions = 0usize;
+        walk_positions(0x1234_5678, 80, 400, |board| {
+            positions += 1;
+            for target in 0..81u8 {
+                let got = count_attackers_both(board, target);
+                let want = brute_counts(board, target);
+                assert_eq!(got, want, "target={target} board={board:?}");
+            }
+        });
+        assert_eq!(positions, 400);
+    }
+
+    #[derive(Default)]
+    struct Flags {
+        promotion: bool,
+        discovered: bool,
+        pin: bool,
+        self_check: bool,
+    }
+
+    fn check_position(board: &Board, flags: &mut Flags) {
+        let checks = checking_moves(board);
+        let mut sorted = checks.clone();
+        sorted.sort_by_key(|m| move_code(*m));
+        let mut dedup = sorted.clone();
+        dedup.dedup();
+        assert_eq!(sorted.len(), dedup.len(), "duplicate checking moves");
+
+        let mut legal_checks = Vec::new();
+        for mv in legal_moves(board) {
+            let next = board.apply(mv);
+            if in_check(&next, next.turn) {
+                legal_checks.push(mv);
+            }
+        }
+        legal_checks.sort_by_key(|m| move_code(*m));
+        legal_checks.dedup();
+        assert_eq!(sorted, legal_checks, "checking_moves mismatch on {board:?}");
+
+        let t = bb_tables();
+        let occ_all = board.occ(Color::Black) | board.occ(Color::White);
+        flags.self_check |= in_check(board, board.turn);
+        flags.promotion |= checks.iter().any(|m| m.promote);
+        if let Some(ksq) = board.king_sq(board.turn.opp()) {
+            let (_, _, blen) = discovered_check_blockers(board, ksq, board.turn, t, occ_all);
+            flags.discovered |= blen > 0;
+        }
+        if !in_check(board, board.turn) {
+            if let Some(own_ksq) = board.king_sq(board.turn) {
+                let (_, pin_len) = pinned_lines(board, own_ksq, board.turn, t, occ_all);
+                flags.pin |= pin_len > 0;
+            }
+        }
+    }
+
+    #[test]
+    fn checking_moves_match_legal_filter_and_cover_key_cases() {
+        let crafted = [
+            "4k4/4S4/4R4/9/9/9/9/9/K8 b - 1",
+            "3k5/4P4/9/9/9/9/9/9/K8 b - 1",
+            "r8/S8/K8/9/9/9/9/9/4k4 b - 1",
+            "4r4/9/4K4/9/9/9/9/9/k8 b - 1",
+        ];
+        let mut flags = Flags::default();
+        for sfen in crafted {
+            let board = Board::from_sfen(sfen).unwrap();
+            check_position(&board, &mut flags);
+        }
+        walk_positions(0xabcd_ef01, 100, 3000, |board| {
+            check_position(board, &mut flags);
+        });
+        assert!(flags.promotion, "promotion check not covered");
+        assert!(flags.discovered, "discovered check not covered");
+        assert!(flags.pin, "pin position not covered");
+        assert!(flags.self_check, "own-king-in-check position not covered");
+    }
+}
