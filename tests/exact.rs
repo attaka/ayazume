@@ -13,7 +13,12 @@ use rust_tsume::{
 };
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        mpsc,
+    },
+    thread,
+    time::Duration,
 };
 
 const RULES: [Profile; 5] = [
@@ -23,6 +28,7 @@ const RULES: [Profile; 5] = [
     Profile::MidV2,
     Profile::MidV3,
 ];
+const Z201: &str = "3p5/3n1s3/5p+ppS/2p1PkP+p1/3K2LP1/4RP1L1/4prS2/9/9 b 2B4gs3n2l7p 1";
 const Z205: &str = "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1";
 const Z217: &str = "4+R1l2/9/4lk1p+B/6N2/8+P/3+B5/4N4/9/9 b r4g4s2n2l16p 1";
 
@@ -232,6 +238,25 @@ fn a_strict_mate_lends_its_lengths() {
     assert_eq!(e.within(&b, upper).ok(), Some(true));
     e.allow(u64::MAX, None);
     assert_eq!(e.minimize(&b, upper, 0), (Some(13), true));
+}
+
+/// Many hands share a board here, so the table keeps losing mates that were
+/// already shortened. The search has to end all the same.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn shortening_ends_when_the_table_forgets() {
+    let (done, result) = mpsc::channel();
+    // A thread of its own, so that an endless search fails the test.
+    thread::spawn(move || {
+        let b = parse(Z201, false).unwrap();
+        let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, 60_000, 0, true);
+        let mut e = Exact::new(&b, Profile::MidV3, 64);
+        let upper = e.learn(&b, &mate.unwrap().strategy);
+        e.allow(10_000_000, None);
+        done.send(e.minimize(&b, upper, 0)).unwrap();
+    });
+    let result = result.recv_timeout(Duration::from_secs(120));
+    assert_eq!(result, Ok((Some(33), true)));
 }
 
 #[test]

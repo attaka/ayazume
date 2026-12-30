@@ -325,6 +325,7 @@ impl Exact {
         const NEAR: usize = 8;
         let budget = self.budget;
         let mut failed = std::collections::HashSet::new();
+        let mut shortened = std::collections::HashSet::new();
         loop {
             let line = self.spine(root, n, share);
             let (mut misses, mut skip) = (0, 0);
@@ -348,9 +349,13 @@ impl Exact {
                     }
                 }
                 match r {
+                    // The table can lose the shorter mate again. Counting it
+                    // twice could go on forever, so look further up instead.
                     Ok(true) => {
-                        better = Some(i);
-                        break;
+                        if shortened.insert((b.hash, *h)) {
+                            better = Some(i);
+                            break;
+                        }
                     }
                     Ok(false) => {}
                     Err(Stop) => {
