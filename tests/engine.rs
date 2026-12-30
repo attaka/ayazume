@@ -488,3 +488,37 @@ fn shorter_proof_changes_both_display_and_enumeration() {
     assert!(revised.contains("strict_dfpn=Upper(1)"));
     std::fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn bounded_deepening_shortens_certified_strict_proof() {
+    // z010: the initial proof-first search finds a 21-ply strict proof, while
+    // the bounded shortest-first phase finds and independently verifies a
+    // 19-ply proof under the same deadline.
+    const Z010: &str = "9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1";
+    const LINE: &str =
+        "3h4g 4f4g 6i5h 4g4f 5g6e S*5g 6h5g 5f5g+ S*4g 5g4g 5h5e 4f5e 5i7g 7h7g R*5f 5e6e 8i7g 6e7e G*7f";
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            Z010,
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "12000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(log.contains("strict_dfpn=Upper(19)"), "{log}");
+    assert!(
+        log.contains(&format!("proposal=Replayed plies=19 surplus=0 pv={LINE}")),
+        "{log}"
+    );
+    assert!(
+        log.contains("proposal_proof=Present proposal_verify=Ok"),
+        "{log}"
+    );
+}

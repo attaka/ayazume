@@ -4449,4 +4449,93 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn prove_shortest_within_returns_first_verified_horizon() {
+        // `pos` has a 1-ply mate (G*5b) and a longer 3-ply mate. Shortest-first
+        // iterative deepening must stop at horizon 1, never later.
+        let pos = Board::from_sfen("2llkll2/9/4P4/9/9/9/9/9/9 b SG 1").unwrap();
+        let mut prover = BoundedStrictProver::new(256);
+        let mut ctl = Control::new(None, None, Some(500_000));
+        match prover.prove_shortest_within(&pos, Color::Black, 3, &mut ctl) {
+            BoundedShortestOutcome::Proven {
+                strict_plies,
+                pv,
+                proof_dag,
+                ..
+            } => {
+                assert_eq!(strict_plies, 1);
+                assert_eq!(pv, vec![Move::from_usi("G*5b").unwrap()]);
+                let vp = verify_proof_dag_covering(
+                    &pos,
+                    proof_dag.as_ref(),
+                    Color::Black,
+                    &mut Control::unlimited(),
+                )
+                .unwrap()
+                .expect("returned proof DAG must independently verify");
+                assert_eq!(vp.upper_bound, 1);
+            }
+            other => panic!("expected proven 1-ply mate, got {other:?}"),
+        }
+
+        // toybox_01 has strict minimal 3 plies. Horizon 1 is disproven first,
+        // then horizon 3 is proven and returned with a verified DAG.
+        let toybox = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut prover = BoundedStrictProver::new(256);
+        let mut ctl = Control::new(None, None, Some(500_000));
+        match prover.prove_shortest_within(&toybox, Color::Black, 5, &mut ctl) {
+            BoundedShortestOutcome::Proven {
+                strict_plies,
+                pv,
+                proof_dag,
+                stats,
+            } => {
+                assert_eq!(strict_plies, 3);
+                assert_eq!(pv.len(), 3);
+                assert!(stats.iterations >= 2, "must disprove 1 ply before 3");
+                let vp = verify_proof_dag_covering(
+                    &toybox,
+                    proof_dag.as_ref(),
+                    Color::Black,
+                    &mut Control::unlimited(),
+                )
+                .unwrap()
+                .expect("returned proof DAG must independently verify");
+                assert_eq!(vp.upper_bound, 3);
+            }
+            other => panic!("expected proven 3-ply mate, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prove_shortest_within_is_incomplete_without_a_proof() {
+        let pos = Board::from_sfen("2llkll2/9/4P4/9/9/9/9/9/9 b SG 1").unwrap();
+
+        // Insufficient horizon: the 1-ply mate exists but max_plies = 0 is
+        // rejected without certifying anything.
+        let mut prover = BoundedStrictProver::new(256);
+        let mut ctl = Control::new(None, None, Some(500_000));
+        assert!(matches!(
+            prover.prove_shortest_within(&pos, Color::Black, 0, &mut ctl),
+            BoundedShortestOutcome::Incomplete { .. }
+        ));
+
+        // Exhausted node budget: must not report Proven.
+        let mut prover = BoundedStrictProver::new(256);
+        let mut ctl = Control::new(None, None, Some(0));
+        assert!(matches!(
+            prover.prove_shortest_within(&pos, Color::Black, 3, &mut ctl),
+            BoundedShortestOutcome::Incomplete { .. }
+        ));
+
+        // No mate within the requested horizon (toybox_01 needs 3 plies).
+        let toybox = Board::from_sfen("3sks3/9/4+P4/9/9/+B8/9/9/9 b S2rb4gs4n4l17p 1").unwrap();
+        let mut prover = BoundedStrictProver::new(256);
+        let mut ctl = Control::new(None, None, Some(500_000));
+        assert!(matches!(
+            prover.prove_shortest_within(&toybox, Color::Black, 1, &mut ctl),
+            BoundedShortestOutcome::Incomplete { .. }
+        ));
+    }
+
 }

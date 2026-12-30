@@ -220,6 +220,14 @@ struct BoundedDeepening {
     visits: u64,
 }
 
+/// Cap the extra bounded-deepening phase relative to the requested budget.
+/// Proof-first already holds a certified strategy; this phase may only spend a
+/// bounded slice of the remaining time/nodes looking for a strictly shorter
+/// one, so a hard work cannot burn the whole deadline on an unreachable bound.
+fn bounded_deepening_cap_ms(ms: u32) -> u64 {
+    (u64::from(ms) / 3).clamp(100, 4_000).min(u64::from(ms))
+}
+
 /// Shortest-first bounded iterative deepening over the strict-mate space.
 /// The returned proof has already passed the prover's strict verification;
 /// callers must still verify it independently before adopting it.
@@ -406,17 +414,19 @@ fn derive_diagnosed_inner(
             // proposal source too: a longer strict strategy can contain a
             // shorter TailV1 clean path than the newly found strict proof.
             let mut alternate: Option<(Arc<ProofDag>, Vec<Move>)> = None;
+            let id_budget = if auto_nodes {
+                None
+            } else {
+                Some(budget.saturating_sub(diag.work) / 3)
+            };
             if mode == SolveMode::ProofDagOnly
                 && proof.upper_bound > 1
                 && Instant::now() < deadline
-                && (auto_nodes || diag.work < budget)
+                && id_budget != Some(0)
             {
-                let id_budget = if auto_nodes {
-                    None
-                } else {
-                    Some(budget.saturating_sub(diag.work))
-                };
-                let mut id_ctl = Control::new(None, Some(deadline), id_budget);
+                let cap_ms = bounded_deepening_cap_ms(ms);
+                let id_deadline = deadline.min(Instant::now() + Duration::from_millis(cap_ms));
+                let mut id_ctl = Control::new(None, Some(id_deadline), id_budget);
                 let id_started = Instant::now();
                 let id = bounded_deepening_shortest(root, proof.upper_bound, &mut id_ctl);
                 diag.search_ms = diag
