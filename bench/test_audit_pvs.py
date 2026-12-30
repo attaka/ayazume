@@ -66,3 +66,12 @@ class AuditTest(TestCase):
                 rows = list(csv.DictReader(f))
             self.assertEqual([r['status'] for r in rows], ['Included', 'NoProposal', 'NotRun'])
             self.assertEqual(rows[0]['proposal'], 'first')
+
+    def test_overrun_takes_precedence_over_replayed_seed(self):
+        pv = ['a', 'b', 'c']
+        output = ('pvs=Complete target_plies=3 count=1 pvs_nodes=10\n'
+                  'pvs-line a b c\nunresolved_forks=0\n')
+        for result, expected in [('Outlasts', 'Outlasted'), ('Unknown', 'Undecided'),
+                                 ('Collapsed', 'Included')]:
+            report = output + f'overrun-fork ply=2 reply=d result={result} nodes=0\n'
+            self.assertEqual(score(report, pv, pv)['status'], expected)

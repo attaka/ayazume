@@ -148,6 +148,7 @@ fn shorten_clean(
     if !paths.complete {
         return false;
     }
+    // Longest first: a shorter length often ignores a longer defence.
     let Some((&target, lines)) = paths
         .lines
         .iter()
@@ -179,12 +180,23 @@ fn shorten_clean(
         }
         let seq = line.iter().map(Move::to_usi).collect::<Vec<_>>().join(" ");
         let cap = remaining.min(trial);
-        let Ok(review) = crate::pvs::review(root, &seq, None, cap, crate::Profile::MidV1, 3) else {
+        let Ok(review) = crate::pvs::review(root, &seq, None, cap, crate::Profile::MidV2, 3) else {
             remaining = remaining.saturating_sub(cap);
             continue;
         };
         remaining = remaining.saturating_sub(review.pvs.visits.min(cap));
         if !review.pvs.complete || review.unresolved != 0 {
+            continue;
+        }
+        // A complete review can still contain a reply that lasts longer.
+        // Adopt the line only if every such reply is a futile block.
+        let refuted = review.overruns.iter().any(|&fork| {
+            let cap = remaining.min(trial);
+            let (longer, used) = crate::pvs::outlasts(root, &seq, fork, cap, crate::Profile::MidV2);
+            remaining = remaining.saturating_sub(used);
+            longer != Some(false)
+        });
+        if refuted {
             continue;
         }
         let mut ctl = Control::new(

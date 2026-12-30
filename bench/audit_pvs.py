@@ -44,7 +44,13 @@ def score(output, pv, ref):
     unresolved = int(re.search(r'\bunresolved_forks=(\d+)', output)[1])
     if len(forks) != unresolved or (header[1] == 'Complete') != (unresolved == 0):
         raise ValueError('inconsistent fork diagnostics or outdated binary')
-    if ' '.join(ref) in lines:
+    overruns = re.findall(r'^overrun-fork ply=(\d+) reply=(\S+) result=(\w+) nodes=\d+$',
+                          output, re.M)
+    if any(result == 'Outlasts' for _, _, result in overruns):
+        status = 'Outlasted'
+    elif any(result == 'Unknown' for _, _, result in overruns):
+        status = 'Undecided'
+    elif ' '.join(ref) in lines:
         status = 'Included'
     elif len(pv) != len(ref):
         status = 'LengthMismatch'
@@ -68,7 +74,8 @@ def score(output, pv, ref):
     return dict(status=status, enumeration=header[1], count=len(lines), unresolved=unresolved,
                 divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
                 divergence_side=side, pv_move=pv_move, reference_move=reference_move,
-                total_upper=upper)
+                total_upper=upper,
+                overruns=' '.join(f'{i}/{m}/{state}' for i, m, state in overruns))
 
 
 def main():

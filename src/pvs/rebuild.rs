@@ -1,6 +1,6 @@
 //! Rebuild the displayed PV from clean paths in a verified strict strategy.
 //! A shortening probe never changes the proof or certifies a nominal fork.
-use crate::{compose, Board, Move};
+use crate::{compose, Board, Move, Profile};
 use rust_tsume::{
     control::Control,
     mudaai::verify_line_modulo_controlled,
@@ -123,6 +123,7 @@ pub struct Comparison {
 /// Lines from the already verified strategy. Rebuilding changes the
 /// presentation only, never the strategy or its strict upper bound.
 pub struct StrategyLines {
+    pub(super) policy: Profile,
     pub(super) root: Board,
     pub(super) lines: Vec<Vec<Move>>,
     pub(super) complete: bool,
@@ -147,6 +148,7 @@ impl StrategyLines {
                 .visit(dag.root, &mut vec![root.clone()], &mut vec![])
                 .is_ok();
         Self {
+            policy: Profile::MidV1,
             root: root.clone(),
             lines: sweep.lines,
             complete,
@@ -155,6 +157,12 @@ impl StrategyLines {
             comparisons: vec![],
             solved: None,
         }
+    }
+
+    /// Mid-block rule for nominal searches. The default is MidV1.
+    pub fn with_policy(mut self, policy: Profile) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Revisit tied defences on the longest clean paths. Test whether
@@ -311,7 +319,7 @@ impl StrategyLines {
         budget: u64,
         check: u64,
     ) -> Option<&'static str> {
-        use crate::{Generator, Outcome, Profile, Search};
+        use crate::{Generator, Outcome, Search};
         let n = proposal.line.len();
         if !self.complete || !(3..=125).contains(&n) || proposal.surplus != 0 {
             return None;
@@ -356,7 +364,7 @@ impl StrategyLines {
             // first check. A subtotal from an interrupted collect is unusable.
             let cap = room / 2;
             let search =
-                Search::new(&self.root, Profile::MidV1, Generator::Staged, cap).with_cache(true);
+                Search::new(&self.root, self.policy, Generator::Staged, cap).with_cache(true);
             if let Ok((result, visits, _)) =
                 search.after(&self.root, &proposal.line[0].to_usi(), n as u16)
             {
@@ -375,7 +383,7 @@ impl StrategyLines {
                 } else if shorter && matches!(result, Outcome::Interrupted { .. }) {
                     // A separate clean branch outside the group just
                     // shortened is a presentation candidate, not a proof
-                    // of the optimal length under MidV1.
+                    // of the optimal length under this profile.
                     let pivot = self.comparisons.last().unwrap().ply - 1;
                     let mut sweep = Sweep {
                         dead: None,
@@ -442,9 +450,8 @@ impl StrategyLines {
                     if cap == 0 {
                         break;
                     }
-                    let mut search =
-                        Search::new(&self.root, Profile::MidV1, Generator::Staged, cap)
-                            .with_cache(true);
+                    let mut search = Search::new(&self.root, self.policy, Generator::Staged, cap)
+                        .with_cache(true);
                     let seq = l[..=i]
                         .iter()
                         .map(Move::to_usi)
@@ -516,7 +523,7 @@ impl StrategyLines {
                         let cap = ctl.remaining_budget()?.saturating_sub(1024).min(room / 2);
                         let prefix = format!("{} {}", proposal.line[0].to_usi(), reply.to_usi());
                         let (result, used, _) =
-                            Search::new(&self.root, Profile::MidV1, Generator::Staged, cap)
+                            Search::new(&self.root, self.policy, Generator::Staged, cap)
                                 .with_cache(true)
                                 .after(&self.root, &prefix, (n - 2) as u16)
                                 .ok()?;
@@ -607,7 +614,7 @@ impl StrategyLines {
         ctl: &mut Control<'static>,
         check: u64,
     ) -> Option<usize> {
-        use crate::{Generator, Outcome, Profile, Search};
+        use crate::{Generator, Outcome, Search};
         let line = &proposal.line;
         let target = line.len() - 2;
         let scan_cap = ctl.remaining_budget()? / 5;
@@ -650,7 +657,7 @@ impl StrategyLines {
             .join(" ");
         let search = Search::new(
             &self.root,
-            Profile::MidV1,
+            self.policy,
             Generator::Staged,
             ctl.remaining_budget()?.checked_sub(1024)?,
         )

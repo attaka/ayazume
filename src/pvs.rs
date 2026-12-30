@@ -101,7 +101,20 @@ pub fn enumerate_profile(
     budget: u64,
     policy: Profile,
 ) -> Result<Pvs, String> {
+    Ok(enumerate_with_overruns(root, seed, budget, policy)?.0)
+}
+
+pub type Overrun = (usize, Move);
+
+/// Return replies exceeding the target as zero-based offsets into the seed.
+pub fn enumerate_with_overruns(
+    root: &Board,
+    seed: &str,
+    budget: u64,
+    policy: Profile,
+) -> Result<(Pvs, Vec<Overrun>), String> {
     let mut seed = Seed::replay(root, seed)?;
+    let mut overruns = Vec::new();
     for f in seed.forks() {
         let (branch, child, start) = seed.branch(f, policy, budget - seed.set.visits);
         let (outcome, used, _) = branch.solve_from(&child, seed.set.plies, start);
@@ -115,6 +128,7 @@ pub fn enumerate_profile(
                         .map(|l| l.moves),
                 );
             }
+            Outcome::Beyond(_) => overruns.push((f.i, f.reply)),
             Outcome::Interrupted { .. } => {
                 seed.set.complete = false;
                 break;
@@ -122,7 +136,7 @@ pub fn enumerate_profile(
             _ => {}
         }
     }
-    Ok(seed.set)
+    Ok((seed.set, overruns))
 }
 
 /// The strict strategy can contain longer-than-necessary responses. Keep
@@ -137,6 +151,9 @@ pub struct Review {
     pub shorter: usize,
     /// (defence ply, reply, proven total upper bound including the prefix).
     pub reductions: Vec<(usize, String, u16)>,
+    /// Replies not mated within the target length, by index and move.
+    /// A futile block is listed too: see [`outlasts`].
+    pub overruns: Vec<Overrun>,
 }
 
 /// Next outstanding decision on a specific history, not a proven bound.
@@ -226,7 +243,7 @@ pub fn review(
         seed.set.visits = scan.visits;
         scan_complete = Some(scan.complete);
         if let Some((representative, lines)) = &scan.solved {
-            if policy == Profile::MidV1 && representative == &seed.moves {
+            if policy == scan.policy && representative == &seed.moves {
                 seed.set.lines.extend(
                     lines
                         .iter()
@@ -258,6 +275,7 @@ pub fn review(
     let guided: HashSet<_> = witnesses.iter().map(|(f, _)| *f).collect();
     todo.sort_by_key(|(f, _)| !guided.contains(f));
     let mut reductions = vec![];
+    let mut overruns = vec![];
     let mut rounds = 0;
     let mut histories: HashMap<Fork, crate::FastMap<u64, Move>> = HashMap::new();
     // The last round can finish later siblings cheaply after a costly
@@ -292,6 +310,7 @@ pub fn review(
                     };
                     reductions.push((f.i + 1, f.reply.to_usi(), (f.i + 1) as u16 + depth));
                 }
+                Ok(Some(sol)) if sol.lines.is_empty() => overruns.push((f.i, f.reply)),
                 Ok(Some(sol)) => seed.set.lines.extend(
                     sol.lines
                         .into_iter()
@@ -347,5 +366,39 @@ pub fn review(
         unfinished,
         shorter: reductions.len(),
         reductions,
+        overruns,
     })
+}
+
+/// Does an overrun from [`review`] really prolong the line? A block does not
+/// if the profile skips it at this node. `None` means the budget ran out.
+pub fn outlasts(
+    root: &Board,
+    line: &str,
+    (i, reply): (usize, Move),
+    budget: u64,
+    policy: Profile,
+) -> (Option<bool>, u64) {
+    let Ok(seed) = Seed::replay(root, line) else {
+        return (None, 0);
+    };
+    let mut search = Search::new(root, policy, Generator::Staged, budget).with_cache(true);
+    if i >= seed.moves.len() || i % 2 == 0 || seed.moves[i] == reply {
+        return (None, 0);
+    }
+    search.path.extend_from_slice(&seed.boards[..=i]);
+    let b = &seed.boards[i];
+    let (real, blocks) = search.defenses(b);
+    if !real.contains(&reply) && !blocks.contains(&reply) {
+        return (None, 0);
+    }
+    if !policy.is_mid() || real.is_empty() || !blocks.contains(&reply) {
+        return (Some(true), 0);
+    }
+    let left = seed.set.plies - i as u16;
+    let result = search.baseline(b, &real, left).and_then(|d| match d {
+        Some(d) => Ok(search.capture(&b.apply(reply), reply, d)?.is_none()),
+        None => Ok(true),
+    });
+    (result.ok(), search.visits)
 }

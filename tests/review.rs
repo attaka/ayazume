@@ -355,3 +355,28 @@ fn replayed_attacker_promotion_does_not_enter_defence_pvs() {
         );
     }
 }
+
+#[test]
+fn z082_reports_the_defence_outlasting_a_saved_seven_ply_line() {
+    for level in ["0", "3"] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ayazume"));
+        cmd.args([
+            "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1",
+            "--mid2",
+            "--pvs-from",
+            "R*3f 3c3f B*3d 5f4f 6g4g 4f3e G*2e",
+            "--nodes",
+            "2000000",
+        ]);
+        if level != "0" {
+            cmd.args(["--level", level]);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let log = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            log.contains("overrun-fork ply=6 reply=4f4g result=Outlasts"),
+            "{log}"
+        );
+    }
+}

@@ -1,23 +1,105 @@
 //! Small-position oracle. Only the board and legal move primitives are shared.
-//! No engine search, transposition table, history hints or tail discounts.
+//! Independent minimax with explicit interposition and recapture checks.
 use ayazume::{parse, pvs::review, Generator, Outcome, Profile, Search};
 use rust_tsume::{
     board::{Board, Move},
-    movegen::{in_check, legal_moves},
+    movegen::{captures_on, checking_moves, evasion_moves, in_check, legal_moves},
     piece::Color,
 };
 use std::collections::BTreeSet;
 
 type Lines = BTreeSet<(Vec<String>, u16)>;
 
+fn block(b: &Board, m: Move) -> bool {
+    b.squares[m.to as usize].is_none() && m.from != b.king_sq(b.turn)
+}
+
+// Test each interposition with actual hands. During a tail every pair
+// increases attacker inventory, so only ancestors before this tail can recur.
+fn terminal(
+    b: &Board,
+    ancestors: &[Board],
+    memo: &mut std::collections::HashMap<u64, (Board, bool)>,
+) -> bool {
+    if ancestors.contains(b) {
+        return false;
+    }
+    if let Some((pos, result)) = memo.get(&b.hash) {
+        if pos == b {
+            return *result;
+        }
+    }
+    let (escapes, blocks) = evasion_moves(b);
+    let result = escapes.is_empty()
+        && blocks.into_iter().all(|m| {
+            let after = b.apply(m);
+            !ancestors.contains(&after)
+                && captures_on(&after, m.to).into_iter().any(|take| {
+                    let next = after.apply(take);
+                    in_check(&next, next.turn) && terminal(&next, ancestors, memo)
+                })
+        });
+    if memo.len() < 50000 {
+        memo.insert(b.hash, (b.clone(), result));
+    }
+    result
+}
+
+// Hidden pairs are consecutive at depth two. Every capture adds a piece
+// to the attacker's inventory. Only one paid defence can take a piece
+// away, so the last pair and its parent suffice for repetition checks.
+type Hidden = std::collections::HashMap<u64, (Board, Vec<Board>, bool)>;
+
+fn hidden_win(next: &Board, path: &mut Vec<Board>, memo: &mut Hidden, profile: Profile) -> bool {
+    // Returning the captured piece keeps inventory constant. Every earlier
+    // position can be relevant to a MidV2 repetition.
+    if profile == Profile::MidV2 {
+        return minimax(next, next.turn.opp(), 2, profile, path, true, memo).is_some();
+    }
+    let start = path.len().saturating_sub(3);
+    if let Some((pos, history, won)) = memo.get(&next.hash) {
+        if pos == next && history == &path[start..] {
+            return *won;
+        }
+    }
+    let won = minimax(next, next.turn.opp(), 2, Profile::MidV1, path, true, memo).is_some();
+    if memo.len() < 50000 {
+        memo.insert(next.hash, (next.clone(), path[start..].to_vec(), won));
+    }
+    won
+}
+
 // None means no forced mate within the remaining horizon, not a global disproof.
-fn minimax(b: &Board, attacker: Color, left: usize, path: &mut Vec<Board>) -> Option<Lines> {
+fn minimax(
+    b: &Board,
+    attacker: Color,
+    left: usize,
+    profile: Profile,
+    path: &mut Vec<Board>,
+    witness_only: bool,
+    memo: &mut Hidden,
+) -> Option<Lines> {
     if path.contains(b) {
         return None;
     }
     let attack = b.turn == attacker;
-    let moves = legal_moves(b);
-    if !attack && moves.is_empty() && in_check(b, b.turn) {
+    // Enumerate displayed lines using the general legal move list.
+    // A hidden witness needs only checks and evasions.
+    let mut moves = if !witness_only {
+        legal_moves(b)
+    } else if attack {
+        checking_moves(b)
+    } else {
+        let (mut replies, blocks) = evasion_moves(b);
+        replies.extend(blocks);
+        replies
+    };
+    if !attack
+        && (moves.is_empty()
+            || (profile != Profile::Strict
+                && moves.iter().all(|&m| block(b, m))
+                && terminal(b, path, &mut Default::default())))
+    {
         let extra = b.hand(attacker).iter().map(|&n| u16::from(n)).sum();
         return Some(BTreeSet::from([(vec![], extra)]));
     }
@@ -26,18 +108,69 @@ fn minimax(b: &Board, attacker: Color, left: usize, path: &mut Vec<Board>) -> Op
     }
     path.push(b.clone());
     let mut best = Lines::new();
+    // With at most three visible plies, a non-block defence that
+    // survives the horizon always refutes the check. Otherwise its
+    // allowance is exactly two plies, including the defence.
+    let allow_pair = matches!(profile, Profile::MidV1 | Profile::MidV2)
+        && !attack
+        && moves.iter().any(|&m| !block(b, m));
+    if attack && witness_only {
+        moves.sort_by_key(|m| (m.from.is_none(), !m.promote));
+    }
+    if allow_pair {
+        moves.sort_by_key(|&m| block(b, m));
+    }
     for m in moves {
         let child = b.apply(m);
         if attack && !in_check(&child, child.turn) {
             continue;
         }
-        let Some(lines) = minimax(&child, attacker, left - 1, path) else {
+        let Some(lines) = minimax(
+            &child,
+            attacker,
+            left - 1,
+            profile,
+            path,
+            witness_only,
+            memo,
+        ) else {
             if attack {
                 continue;
+            }
+            if allow_pair && block(b, m) && !path.contains(&child) {
+                assert_eq!(left, 2);
+                path.push(child.clone());
+                let hidden = captures_on(&child, m.to).into_iter().any(|take| {
+                    let mut next = child.apply(take);
+                    if profile == Profile::MidV2 {
+                        // Identify the gain by comparing inventories, independently
+                        // of the engine's conversion of the captured piece.
+                        let gain = (0..7)
+                            .find(|&k| next.hand(attacker)[k] > child.hand(attacker)[k])
+                            .unwrap();
+                        next.hand_mut(attacker)[gain] -= 1;
+                        next.hand_mut(attacker.opp())[gain] += 1;
+                        next.hash = next.compute_hash();
+                    }
+                    in_check(&next, next.turn) && hidden_win(&next, path, memo, profile)
+                });
+                path.pop();
+                if hidden {
+                    continue;
+                }
             }
             path.pop();
             return None; // A single escape refutes this check.
         };
+        // Inside a hidden pair only existence matters. One mating
+        // check suffices, while the defender still needs every reply.
+        if witness_only {
+            best = lines;
+            if attack {
+                break;
+            }
+            continue;
+        }
         let length = lines.first().unwrap().0.len() + 1;
         if let Some((old, _)) = best.first() {
             if length != old.len() {
@@ -58,14 +191,23 @@ fn minimax(b: &Board, attacker: Color, left: usize, path: &mut Vec<Board>) -> Op
 
 fn compare(sfen: &str, depth: u16) -> Option<Lines> {
     let root = parse(sfen, false).unwrap();
-    compare_position(&root, depth)
+    compare_position(&root, depth, Profile::Strict)
 }
 
-fn compare_position(root: &Board, depth: u16) -> Option<Lines> {
-    let expected = minimax(root, root.turn, depth.into(), &mut vec![]);
-    let profile = Profile::Strict;
-    let budget = 500_000;
+fn compare_position(root: &Board, depth: u16, profile: Profile) -> Option<Lines> {
+    assert!(!matches!(profile, Profile::MidV1 | Profile::MidV2) || depth <= 3);
+    let expected = minimax(
+        root,
+        root.turn,
+        depth.into(),
+        profile,
+        &mut vec![],
+        false,
+        &mut Hidden::new(),
+    );
+    let budget = 10_000_000;
     let result = Search::new(root, profile, Generator::Staged, budget)
+        .with_cache(true)
         .solve(root, depth)
         .0;
     match (&expected, result) {
@@ -136,6 +278,13 @@ fn strict_surplus_is_not_a_clean_pv() {
 #[test]
 #[ignore = "requires a local corpus prepared by bench/oracle.py"]
 fn strict_corpus_endgames() {
+    let profile = match std::env::var("AYAZUME_ORACLE_PROFILE").as_deref() {
+        Ok("tail") => Profile::TailV1,
+        Ok("mid") => Profile::MidV1,
+        Ok("mid2") => Profile::MidV2,
+        Ok("strict") | Err(_) => Profile::Strict,
+        _ => panic!("unknown profile"),
+    };
     let input = std::env::var_os("AYAZUME_ORACLE_CASES").expect("run bench/oracle.py");
     let depth: usize = std::env::var("AYAZUME_ORACLE_PLIES")
         .unwrap()
@@ -146,6 +295,7 @@ fn strict_corpus_endgames() {
     assert!(!cases.is_empty());
     let mut counts = [0; 3];
     let mut open_mates = 0;
+    let mut clean_matches = 0;
     for row in cases.lines() {
         let fields: Vec<_> = row.split('\t').collect();
         let [id, sfen, line] = fields[..] else {
@@ -188,12 +338,19 @@ fn strict_corpus_endgames() {
         }
 
         eprintln!("{id}: verifying the final {remaining} plies as a standalone position");
-        let expected = compare_position(&endgame.unwrap(), remaining as u16);
+        let expected = compare_position(&endgame.unwrap(), remaining as u16, profile);
         let result = match expected {
             None => 2,
             Some(lines) if lines.iter().any(|(line, _)| line == suffix) => 0,
             Some(_) => 1,
         };
+        let surplus: u16 = board.hand(attacker).iter().map(|&n| u16::from(n)).sum();
+        if surplus > 0 {
+            println!("{id}\treference-surplus={surplus}");
+        }
+        if result == 0 && surplus == 0 {
+            clean_matches += 1;
+        }
         counts[result] += 1;
         println!(
             "{id}\t{}",
@@ -201,7 +358,47 @@ fn strict_corpus_endgames() {
         );
     }
     println!(
-        "reference-optimal={} other-optimal={} beyond-horizon={} reference-ends-with-legal-reply={open_mates}",
+        "profile={profile:?} clean-matches={clean_matches} reference-optimal={} other-optimal={} beyond-horizon={} reference-ends-with-legal-reply={open_mates}",
         counts[0], counts[1], counts[2]
     );
+}
+
+#[test]
+fn tail_and_mid_interpositions() {
+    let tail = parse("7lk/9/7G1/6R2/9/9/9/9/9 b - 1", false).unwrap();
+    assert!(compare_position(&tail, 1, Profile::Strict).is_none());
+    for policy in [Profile::TailV1, Profile::MidV1, Profile::MidV2] {
+        assert!(compare_position(&tail, 1, policy).is_some());
+    }
+
+    let b = parse("8k/9/7G1/6R2/6L2/9/9/9/9 b p 1", true).unwrap();
+    let check = b.apply(Move::from_usi("3d1d").unwrap());
+    for policy in [Profile::TailV1, Profile::MidV1, Profile::MidV2] {
+        let expected = minimax(
+            &check,
+            b.turn,
+            2,
+            policy,
+            &mut vec![b.clone()],
+            false,
+            &mut Hidden::new(),
+        );
+        assert_eq!(expected.is_some(), policy != Profile::TailV1);
+        let (actual, _, _) = Search::new(&b, policy, Generator::Staged, 50000)
+            .with_cache(true)
+            .after(&b, "3d1d", 3)
+            .unwrap();
+        match actual {
+            Outcome::Found(s) => {
+                let got: Lines = s
+                    .lines
+                    .into_iter()
+                    .map(|l| (l.moves[1..].to_vec(), l.surplus))
+                    .collect();
+                assert_eq!(Some(got), expected);
+            }
+            Outcome::Beyond(_) => assert_eq!(expected, None),
+            Outcome::Interrupted { .. } => panic!("incomplete interposition check"),
+        }
+    }
 }
