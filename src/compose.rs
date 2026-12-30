@@ -6,6 +6,7 @@ use rust_tsume::{
     mudaai::{filter_and_truncate_pv_controlled, verify_line_modulo_controlled},
     proof::{verify_proof_dag_covering, ProofDag},
     sakui::{verify_sakui_with_budget, SakuiReport},
+    shortest::{BoundedShortestOutcome, BoundedStrictProver},
 };
 use std::{
     sync::Arc,
@@ -214,6 +215,43 @@ fn shorten_clean(
     false
 }
 
+struct BoundedDeepening {
+    improved: Option<(usize, Arc<ProofDag>, Vec<Move>)>,
+    visits: u64,
+}
+
+/// Shortest-first bounded iterative deepening over the strict-mate space.
+/// The returned proof has already passed the prover's strict verification;
+/// callers must still verify it independently before adopting it.
+fn bounded_deepening_shortest(
+    root: &Board,
+    max_plies: usize,
+    ctl: &mut Control,
+) -> BoundedDeepening {
+    if max_plies <= 1 {
+        return BoundedDeepening {
+            improved: None,
+            visits: 0,
+        };
+    }
+    let mut prover = BoundedStrictProver::new(1 << 15);
+    match prover.prove_shortest_within(root, root.turn, max_plies, ctl) {
+        BoundedShortestOutcome::Proven {
+            strict_plies,
+            pv,
+            proof_dag,
+            stats,
+        } => BoundedDeepening {
+            improved: (strict_plies < max_plies).then_some((strict_plies, proof_dag, pv)),
+            visits: stats.bounded_visits,
+        },
+        BoundedShortestOutcome::Incomplete { stats, .. } => BoundedDeepening {
+            improved: None,
+            visits: stats.bounded_visits,
+        },
+    }
+}
+
 pub fn derive(root: &Board, nodes: u64, staged: bool, ms: u32, alternatives: u64) -> Option<Mate> {
     derive_diagnosed(root, nodes, staged, ms, alternatives).0
 }
@@ -310,7 +348,7 @@ fn derive_diagnosed_inner(
     diag.tt_replacements = timings.tt_replacements;
     diag.search_ms = search_ms;
     diag.elapsed_ms = started.elapsed().as_millis();
-    let pv = match result {
+    let mut pv = match result {
         DfpnResult::Mate {
             pv, visits, nodes, ..
         } => {
@@ -343,7 +381,7 @@ fn derive_diagnosed_inner(
             return (None, diag);
         }
     };
-    let Some(strategy) = solver.last_covering_proof_dag().cloned() else {
+    let Some(mut strategy) = solver.last_covering_proof_dag().cloned() else {
         diag.stage = "ProofDag";
         diag.reason = "Missing";
         return (None, diag);
@@ -358,15 +396,82 @@ fn derive_diagnosed_inner(
         Some(budget),
     );
     match verify_proof_dag_covering(root, &strategy, root.turn, &mut verify_ctl) {
-        Ok(Some(proof)) => {
+        Ok(Some(mut proof)) => {
             diag.verify = "Ok";
+            // Proof-first intentionally skips the solver's post-proof
+            // refinement. Search the bounded strict-mate space from the
+            // shortest horizon upward while the original search deadline is
+            // still open, and adopt a strictly shorter proof only after a
+            // second independent verification. Keep the incoming proof as a
+            // proposal source too: a longer strict strategy can contain a
+            // shorter TailV1 clean path than the newly found strict proof.
+            let mut alternate: Option<(Arc<ProofDag>, Vec<Move>)> = None;
+            if mode == SolveMode::ProofDagOnly
+                && proof.upper_bound > 1
+                && Instant::now() < deadline
+                && (auto_nodes || diag.work < budget)
+            {
+                let id_budget = if auto_nodes {
+                    None
+                } else {
+                    Some(budget.saturating_sub(diag.work))
+                };
+                let mut id_ctl = Control::new(None, Some(deadline), id_budget);
+                let id_started = Instant::now();
+                let id = bounded_deepening_shortest(root, proof.upper_bound, &mut id_ctl);
+                diag.search_ms = diag
+                    .search_ms
+                    .saturating_add(id_started.elapsed().as_millis());
+                diag.work = diag.work.saturating_add(id.visits);
+                if let Some((strict_plies, new_strategy, _)) = id.improved {
+                    let mut id_verify = Control::new(
+                        None,
+                        Some(Instant::now() + Duration::from_millis(ms.into())),
+                        Some(budget),
+                    );
+                    if let Ok(Some(vp)) = verify_proof_dag_covering(
+                        root,
+                        new_strategy.as_ref(),
+                        root.turn,
+                        &mut id_verify,
+                    ) {
+                        if vp.upper_bound == strict_plies && vp.upper_bound < proof.upper_bound {
+                            let old_strategy = std::mem::replace(&mut strategy, new_strategy);
+                            let old_pv = std::mem::replace(&mut pv, vp.pv.clone());
+                            alternate = Some((old_strategy, old_pv));
+                            proof = vp;
+                        }
+                    }
+                }
+            }
             diag.stage = "Proposal";
             let mut proposal_ctl = Control::new(
                 None,
                 Some(Instant::now() + Duration::from_millis(ms.into())),
                 Some(budget),
             );
-            match propose_inner(root, &pv, &mut proposal_ctl, alternatives) {
+            let mut proposal_result = propose_inner(root, &pv, &mut proposal_ctl, alternatives);
+            if let Some((_, old_pv)) = alternate.as_ref() {
+                let mut alt_ctl = Control::new(
+                    None,
+                    Some(Instant::now() + Duration::from_millis(ms.into())),
+                    Some(budget),
+                );
+                if let Ok(old_proposal) = propose_inner(root, old_pv, &mut alt_ctl, alternatives) {
+                    let replace = match &proposal_result {
+                        Ok(current) => {
+                            old_proposal.line.len() < current.line.len()
+                                || (old_proposal.line.len() == current.line.len()
+                                    && old_proposal.surplus < current.surplus)
+                        }
+                        Err(_) => true,
+                    };
+                    if replace {
+                        proposal_result = Ok(old_proposal);
+                    }
+                }
+            }
+            match proposal_result {
                 Ok(mut proposal) => {
                     shorten_clean(
                         root,
@@ -376,6 +481,16 @@ fn derive_diagnosed_inner(
                         ms,
                         alternatives,
                     );
+                    if let Some((old_strategy, _)) = alternate.as_ref() {
+                        shorten_clean(
+                            root,
+                            old_strategy.as_ref(),
+                            &mut proposal,
+                            budget,
+                            ms,
+                            alternatives,
+                        );
+                    }
                     diag.replay = if proposal.surplus == 0 {
                         "Replayed"
                     } else {

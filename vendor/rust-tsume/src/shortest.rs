@@ -3130,6 +3130,27 @@ pub enum StrictBoundedVerdict {
     Unknown,
 }
 
+/// Outcome of shortest-first bounded iterative deepening on a strict mate
+/// ([`BoundedStrictProver::prove_shortest_within`]).
+#[derive(Debug, Clone)]
+pub enum BoundedShortestOutcome {
+    /// Every smaller odd horizon was independently disproven within the
+    /// bounded search and `proof_dag` was strictly verified at `strict_plies`.
+    Proven {
+        strict_plies: usize,
+        pv: Vec<Move>,
+        proof_dag: Arc<ProofDag>,
+        stats: ShortestStats,
+    },
+    /// The bounded loop stopped before reaching a proven horizon. No proof is
+    /// certified by this outcome.
+    Incomplete {
+        best_plies: usize,
+        stop_reason: Option<StopReason>,
+        stats: ShortestStats,
+    },
+}
+
 /// Reusable KH-style bounded strict-mate prover for Stage 1 of the REQ-008
 /// Phase 2 decider cascade.
 ///
@@ -3183,8 +3204,25 @@ impl BoundedStrictProver {
         max_plies: usize,
         ctl: &mut Control,
     ) -> (StrictBoundedVerdict, u64) {
+        let (verdict, visits, _, _) =
+            self.prove_within_proof(board, attacker, max_plies, ctl);
+        (verdict, visits)
+    }
+
+    fn prove_within_proof(
+        &mut self,
+        board: &Board,
+        attacker: Color,
+        max_plies: usize,
+        ctl: &mut Control,
+    ) -> (
+        StrictBoundedVerdict,
+        u64,
+        Option<Arc<ProofDag>>,
+        Option<Vec<Move>>,
+    ) {
         if board.turn != attacker || max_plies == 0 {
-            return (StrictBoundedVerdict::Unknown, 0);
+            return (StrictBoundedVerdict::Unknown, 0, None, None);
         }
         // Double-king exact-hand invariant: never enable hand dominance when
         // the attacker's king is on the board.
@@ -3197,15 +3235,15 @@ impl BoundedStrictProver {
         let res = solver.solve(board, true, rem);
         let visits = solver.visits;
         if res.stop_reason.is_some() {
-            return (StrictBoundedVerdict::Unknown, visits);
+            return (StrictBoundedVerdict::Unknown, visits, None, None);
         }
         if res.pn == 0 {
             let Ok(Some(dag)) = solver.extract_proof_dag(board, rem) else {
-                return (StrictBoundedVerdict::Unknown, visits);
+                return (StrictBoundedVerdict::Unknown, visits, None, None);
             };
             let checked = check_proof_dag_for_controlled(board, &dag, attacker, solver.ctl);
             if checked != Ok(true) {
-                return (StrictBoundedVerdict::Unknown, visits);
+                return (StrictBoundedVerdict::Unknown, visits, None, None);
             }
             match verify_proof_dag_covering(board, &dag, attacker, solver.ctl) {
                 Ok(Some(vp)) if vp.upper_bound >= 1 && vp.upper_bound <= max_plies => {
@@ -3214,15 +3252,106 @@ impl BoundedStrictProver {
                             strict_plies: vp.upper_bound,
                         },
                         visits,
+                        Some(Arc::new(dag)),
+                        Some(vp.pv),
                     );
                 }
-                _ => return (StrictBoundedVerdict::Unknown, visits),
+                _ => return (StrictBoundedVerdict::Unknown, visits, None, None),
             }
         }
         if res.dn == 0 && !res.hd {
-            return (StrictBoundedVerdict::DisprovenWithin, visits);
+            return (StrictBoundedVerdict::DisprovenWithin, visits, None, None);
         }
-        (StrictBoundedVerdict::Unknown, visits)
+        (StrictBoundedVerdict::Unknown, visits, None, None)
+    }
+
+    /// Shortest-first bounded iterative deepening on the strict-mate space.
+    ///
+    /// Probes odd horizons `1, 3, 5, ...` up to `max_plies` with the same
+    /// persistent bounded TT and `SharedBounds`, reusing verified terminal
+    /// bounds between horizons. The first proven horizon is returned with its
+    /// strictly verified `ProofDag` and PV. If any probe is `Unknown`, or the
+    /// control stops, no proof is returned: an unproven horizon is never
+    /// treated as a disproof and an incomplete run is never reported as the
+    /// shortest mate.
+    pub fn prove_shortest_within(
+        &mut self,
+        board: &Board,
+        attacker: Color,
+        max_plies: usize,
+        ctl: &mut Control,
+    ) -> BoundedShortestOutcome {
+        let mut stats = ShortestStats::default();
+        if board.turn != attacker || max_plies == 0 {
+            return BoundedShortestOutcome::Incomplete {
+                best_plies: max_plies,
+                stop_reason: ctl.check_now().err(),
+                stats,
+            };
+        }
+        let limit = if max_plies.is_multiple_of(2) {
+            max_plies - 1
+        } else {
+            max_plies
+        };
+        if limit == 0 {
+            return BoundedShortestOutcome::Incomplete {
+                best_plies: max_plies,
+                stop_reason: None,
+                stats,
+            };
+        }
+        let mut bound = 1usize;
+        while bound <= limit {
+            if let Err(reason) = ctl.check_now() {
+                return BoundedShortestOutcome::Incomplete {
+                    best_plies: max_plies,
+                    stop_reason: Some(reason),
+                    stats,
+                };
+            }
+            stats.iterations += 1;
+            let (verdict, visits, proof_dag, pv) =
+                self.prove_within_proof(board, attacker, bound, ctl);
+            stats.bounded_visits = stats.bounded_visits.saturating_add(visits);
+            stats.bounded_nodes = self.tt.stored_entries();
+            stats.disproof_entries = self.bounds.disproof_entries();
+            stats.proof_entries = self.bounds.proof_entries();
+            match verdict {
+                StrictBoundedVerdict::Proven { strict_plies } => {
+                    if let (Some(proof_dag), Some(pv)) = (proof_dag, pv) {
+                        if strict_plies >= 1 && strict_plies <= bound {
+                            return BoundedShortestOutcome::Proven {
+                                strict_plies,
+                                pv,
+                                proof_dag,
+                                stats,
+                            };
+                        }
+                    }
+                    return BoundedShortestOutcome::Incomplete {
+                        best_plies: max_plies,
+                        stop_reason: ctl.stop_reason(),
+                        stats,
+                    };
+                }
+                StrictBoundedVerdict::DisprovenWithin => {
+                    bound += 2;
+                }
+                StrictBoundedVerdict::Unknown => {
+                    return BoundedShortestOutcome::Incomplete {
+                        best_plies: max_plies,
+                        stop_reason: ctl.stop_reason(),
+                        stats,
+                    };
+                }
+            }
+        }
+        BoundedShortestOutcome::Incomplete {
+            best_plies: max_plies,
+            stop_reason: ctl.stop_reason(),
+            stats,
+        }
     }
 }
 
