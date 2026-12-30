@@ -402,3 +402,59 @@ fn tail_and_mid_interpositions() {
         }
     }
 }
+
+// Only the cached search uses the shared certificate of universal_tail().
+#[test]
+fn cache_does_not_change_mid_results() {
+    let cases = [
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nln 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nlnsb 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Npl 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Npn 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nl 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Ns 1", 3),
+        ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Ng 1", 3),
+        ("8k/6s2/6n1G/9/6S2/2R6/2R6/9/9 b N 1", 3),
+    ];
+    for (sfen, max) in cases {
+        let b = parse(sfen, true).unwrap();
+        for policy in [Profile::MidV1, Profile::MidV2, Profile::MidV3] {
+            let solve = |cache: bool| -> Result<(u16, Lines), u16> {
+                let (out, _, _) = Search::new(&b, policy, Generator::Staged, 5_000_000)
+                    .with_cache(cache)
+                    .solve(&b, max);
+                match out {
+                    Outcome::Found(s) => {
+                        let lines: Lines = s
+                            .lines
+                            .iter()
+                            .map(|l| (l.moves.clone(), l.surplus))
+                            .collect();
+                        Ok((s.length, lines))
+                    }
+                    Outcome::Beyond(h) => Err(h),
+                    Outcome::Interrupted { .. } => {
+                        panic!("{sfen} {policy:?} cache={cache} interrupted")
+                    }
+                }
+            };
+            assert_eq!(solve(true), solve(false), "{sfen} {policy:?}");
+        }
+    }
+
+    // After 7f7a L*3a 7a3a the board is mate only if nothing is left to drop.
+    // With a knight in hand N*2a is a real defence: after 3a2a the king takes
+    // the rook, which nothing defends. A certificate found for an empty hand
+    // must not end the line there.
+    let b = parse("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nln 1", true).unwrap();
+    let solution = match Search::new(&b, Profile::MidV3, Generator::Staged, 5_000_000)
+        .with_cache(true)
+        .solve(&b, 3)
+        .0
+    {
+        Outcome::Found(s) => s,
+        other => panic!("expected a mate, got {other:?}"),
+    };
+    assert_eq!(solution.length, 3);
+    assert_eq!(solution.lines.len(), 4);
+}

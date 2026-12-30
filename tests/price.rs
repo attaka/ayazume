@@ -386,3 +386,37 @@ fn cut_bounds_bracket_the_price() {
         assert_eq!(cut.upper, None);
     }
 }
+
+// Only a check that takes the interposed piece can be free.
+#[test]
+fn bounds_reject_discounts_that_capture_nothing() {
+    let positions = [
+        // 2c1c P*1b 3b2a: a wrong discount would make 3b2a free although it captures nothing (the pawn stays on 1b).
+        ("8k/6+SP1/7R1/9/9/9/9/9/9 b pl 1", 3, 3),
+        // 3d3a+ P*2a 2c2b: a wrong discount would make 2c2b free although it captures nothing (the pawn stays on 2a).
+        ("8k/9/7G1/6R2/9/9/9/9/9 b pl 1", 3, 3),
+        // 5c1c+ P*1b 3a2b: a wrong discount would make 3a2b free although it captures nothing (the pawn stays on 1b).
+        ("6+B1k/9/4R4/9/9/9/9/9/9 b ps 1", 3, 3),
+        // 3f1f P*1d 3c2c: a wrong discount would make 3c2c free although it captures nothing (the pawn stays on 1d).
+        ("9/9/6+P1k/6GP1/9/6+R2/9/9/9 b Np 1", 3, 3),
+        // 3b2a 1a1b L*1e L*1c 2a2b: a wrong discount would make 2a2b free although it captures nothing (the lance stays on 1c).
+        ("7lk/6G2/9/7L1/9/9/9/9/9 b l 1", 5, 5),
+        // 4c5b 6a7a 9e9a+ P*8a 5b6b: a wrong discount would make 5b6b free although it captures nothing (the pawn stays on 8a).
+        ("3k5/2p6/4G+P3/9/R8/9/9/9/9 b pl 1", 5, 5),
+        // 5c4d P*3c 4d3c 1a2a 3c2b: 4d3c takes the pawn and is rightly free. A wrong discount would also free 5e5a in 5c4d P*2b 5e5a.
+        ("8k/9/4+B2+S1/9/4+R4/9/9/9/9 b pl 1", 5, 4),
+        // 9c9a P*8a 9a8a L*7a 3c3a: 9a8a takes the pawn and is rightly free. A wrong discount would also free 3c3a, which captures nothing.
+        ("4k4/9/R3SPR2/9/9/9/9/9/9 b pl 1", 5, 4),
+    ];
+    for (sfen, strict, price) in positions {
+        let root = parse(sfen, true).unwrap();
+        let mut calc = Calc::new(&root);
+        let d = calc.strict_value(&root, &mut Vec::new(), MAX_H);
+        let p = calc.price_of(&root);
+        assert_eq!(d, strict, "{sfen}: strict distance");
+        assert_eq!(p, price, "{sfen}: price");
+        let b = price::bounds(&root, price as u16, 2_000_000);
+        assert_eq!(b.lower, price as u16, "{sfen}: lower");
+        assert_eq!(b.upper, Some(price as u16), "{sfen}: upper");
+    }
+}
