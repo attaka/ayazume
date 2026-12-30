@@ -71,6 +71,30 @@ const HAND_MASKS: [u8; 7] = [31, 7, 7, 7, 7, 3, 3];
 const HAND_BORROW_MASK: u32 =
     (1 << 5) | (1 << 9) | (1 << 13) | (1 << 17) | (1 << 21) | (1 << 24) | (1 << 27);
 
+/// Hint the cache line at `ptr` into the cache.
+#[inline(always)]
+pub fn prefetch(ptr: *const u8) {
+    // SAFETY: a prefetch is only a hint; it reads and writes nothing.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::asm!(
+            "prefetcht0 [{p}]",
+            p = in(reg) ptr,
+            options(nostack, readonly, preserves_flags),
+        );
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    let _ = ptr;
+}
+
 #[inline]
 pub fn pack_hand(h: &[u8; 7]) -> u32 {
     let mut v = 0u32;
@@ -557,26 +581,7 @@ impl TtTable {
     /// first, and most lookups end there.
     #[inline(always)]
     fn prefetch(&self, key_lo: u64) {
-        let ptr: *const [u16; CLUSTER_WAYS] = &self.tags[self.cluster_idx(key_lo)];
-        // SAFETY: a prefetch is only a hint; it reads and writes nothing.
-        #[cfg(target_arch = "aarch64")]
-        unsafe {
-            std::arch::asm!(
-                "prfm pldl1keep, [{p}]",
-                p = in(reg) ptr,
-                options(nostack, readonly, preserves_flags),
-            );
-        }
-        #[cfg(target_arch = "x86_64")]
-        unsafe {
-            std::arch::asm!(
-                "prefetcht0 [{p}]",
-                p = in(reg) ptr,
-                options(nostack, readonly, preserves_flags),
-            );
-        }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let _ = ptr;
+        prefetch((&raw const self.tags[self.cluster_idx(key_lo)]).cast());
     }
 
     #[inline]

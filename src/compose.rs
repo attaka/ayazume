@@ -530,3 +530,58 @@ pub fn shorten_proof(root: &Board, mate: &mut Mate, ms: u32, nodes: u64, check: 
     };
     true
 }
+
+/// Outcome of [`settle`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// Shortest length proven under the profile of the search.
+    pub length: Option<u16>,
+    /// Every shorter length is refuted.
+    pub exact: bool,
+    pub replaced: bool,
+    pub nodes: u64,
+}
+
+/// Look for the length under a block rule, at most upper plies, and put a
+/// line of that length in place of the proposal. Without such a line only
+/// moves that could promote are changed. The strict proof stays as it is.
+pub fn settle(
+    root: &Board,
+    exact: &mut crate::exact::Exact,
+    proposal: &mut Option<Proposal>,
+    upper: usize,
+    ms: u32,
+    check: u64,
+) -> Settled {
+    const LINE_NODES: u64 = 1_000_000;
+    const PROMOTE_NODES: u64 = 300_000;
+    let before = exact.nodes;
+    let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
+    let time = Duration::from_millis(ms.into());
+    exact.allow(u64::MAX, Some(Instant::now() + time));
+    let upper = upper.clamp(1, crate::pvs::MAX_PLIES - 1) as u16;
+    let (length, done) = exact.minimize(root, upper - (upper + 1) % 2, old.len() as u16);
+    exact.allow(u64::MAX, Some(Instant::now() + time));
+    // An upper bound above a line without surplus is no reason to drop it.
+    let clean = proposal.as_ref().is_some_and(|p| p.surplus == 0);
+    let line = length
+        .filter(|&n| done || !clean || usize::from(n) <= old.len())
+        .and_then(|n| exact.line(root, n, &old, LINE_NODES))
+        .or_else(|| (!old.is_empty()).then(|| exact.promoted(root, &old, PROMOTE_NODES)));
+    let mut replaced = false;
+    if let Some(line) = line.filter(|l| *l != old) {
+        let mut ctl = Control::new(None, Some(Instant::now() + time), None);
+        if let Some(p) = propose(root, &line, &mut ctl, check) {
+            if p.line == line && p.surplus == 0 {
+                *proposal = Some(p);
+                replaced = true;
+            }
+        }
+    }
+    Settled {
+        length,
+        exact: done && length.is_some(),
+        replaced,
+        nodes: exact.nodes - before,
+    }
+}

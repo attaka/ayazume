@@ -11,7 +11,7 @@ class StagedTest(TestCase):
     def test_waves_resume_and_rescore(self):
         calls = []
 
-        def search(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms):
+        def search(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms, exact_ms=0):
             calls.append((sfen, ms, eager, tt_mb))
             pv = ['a'] if sfen == 'one' or ms == 30 else []
             return dict(ms=ms, pv=pv, stage='Search', reason='Deadline',
@@ -40,3 +40,20 @@ class StagedTest(TestCase):
                 argv.extend(['--shorten-ms', '50'])
                 staged.main()
                 self.assertEqual(len(calls), 10)
+                argv.extend(['--exact-ms', '50'])
+                staged.main()
+                self.assertEqual(len(calls), 15)
+
+    def test_reads_the_rule_length(self):
+        out = ('rule=MidV3 rule_length=3 rule_state=Exact rule_nodes=9 line=Replaced\n'
+               'proposal=Replayed plies=1 surplus=0 pv=G*5b\n'
+               'proposal_stage=Complete proposal_reason=Complete proposal_search=Mate proposal_work=1 '
+               'proposal_search_ms=0 proposal_proof=Present proposal_verify=Ok proposal_replay=Replayed\n'
+               'strict_dfpn=Upper(3)\n')
+        with patch('staged.subprocess.run') as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = out
+            row = staged.attempt('ayazume', 'sfen', 10, 100, False, 64, 0, 0, 20)
+            self.assertEqual(run.call_args[0][0][-2:], ['--exact-ms', '20'])
+        self.assertEqual((row['rule_length'], row['rule_state'], row['line']), ('3', 'Exact', 'Replaced'))
+        self.assertEqual((row['proposal'], row['pv'], row['exact_ms']), ('Replayed', ['G*5b'], 20))

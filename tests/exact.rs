@@ -1,0 +1,202 @@
+//! The exact search against the enumerating search, which shares only the
+//! move generator with it.
+use ayazume::{
+    compose,
+    exact::{Exact, Reply},
+    parse,
+    pvs::review_exact,
+    Generator, Outcome, Profile, Search,
+};
+use rust_tsume::board::{Board, Move};
+use std::collections::BTreeSet;
+
+const RULES: [Profile; 5] = [
+    Profile::Strict,
+    Profile::TailV1,
+    Profile::MidV1,
+    Profile::MidV2,
+    Profile::MidV3,
+];
+const Z205: &str = "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1";
+const Z217: &str = "4+R1l2/9/4lk1p+B/6N2/8+P/3+B5/4N4/9/9 b r4g4s2n2l16p 1";
+
+struct Rng(u64);
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+// A bare king with distant sliders and a few other pieces around it: most
+// checks allow blocks. The defender holds the rest of the set.
+fn position(rng: &mut Rng) -> Option<Board> {
+    let mut squares = [None::<&str>; 81];
+    let king = (rng.below(5), 2 + rng.below(6));
+    squares[king.0 * 9 + king.1] = Some("k");
+    let mut left = [18usize, 4, 4, 4, 4, 2, 2];
+    let mut place = |rng: &mut Rng, names: &[(&'static str, usize)], near: usize| {
+        let (name, kind) = names[rng.below(names.len())];
+        let at =
+            |c: usize, rng: &mut Rng| (c + rng.below(2 * near + 1)).saturating_sub(near).min(8);
+        let sq = at(king.0, rng) * 9 + at(king.1, rng);
+        if squares[sq].is_none() && left[kind] > 0 {
+            squares[sq] = Some(name);
+            left[kind] -= 1;
+        }
+    };
+    let sliders = [("R", 6), ("+R", 6), ("B", 5), ("+B", 5), ("L", 1)];
+    for _ in 0..1 + rng.below(2) {
+        place(rng, &sliders, 5);
+    }
+    for _ in 0..2 + rng.below(3) {
+        place(rng, &[("G", 4), ("S", 3), ("N", 2), ("+P", 0), ("P", 0)], 2);
+    }
+    for _ in 0..rng.below(4) {
+        place(
+            rng,
+            &[("g", 4), ("s", 3), ("n", 2), ("p", 0), ("l", 1), ("+r", 6)],
+            2,
+        );
+    }
+    let mut hand = String::new();
+    for _ in 0..rng.below(3) {
+        let kind = rng.below(7);
+        if left[kind] > 0 && !hand.contains(b"PLNSGBR"[kind] as char) {
+            left[kind] -= 1;
+            hand.push(b"PLNSGBR"[kind] as char);
+        }
+    }
+    for (kind, &n) in left.iter().enumerate() {
+        if n > 0 {
+            hand += &format!("{n}{}", b"plnsgbr"[kind] as char);
+        }
+    }
+    let rows: Vec<String> = squares
+        .chunks(9)
+        .map(|row| {
+            let (mut out, mut gap) = (String::new(), 0);
+            for s in row {
+                match s {
+                    Some(s) => {
+                        if gap > 0 {
+                            out += &gap.to_string();
+                        }
+                        gap = 0;
+                        out += s;
+                    }
+                    None => gap += 1,
+                }
+            }
+            if gap > 0 {
+                out += &gap.to_string();
+            }
+            out
+        })
+        .collect();
+    parse(&format!("{} b {hand} 1", rows.join("/")), true).ok()
+}
+
+// Returns whether a mate was found.
+fn compare(b: &Board, policy: Profile, max: u16) -> bool {
+    let sfen = b.to_sfen();
+    let outcome = Search::new(b, policy, Generator::Staged, 3_000_000)
+        .with_memo(true)
+        .solve(b, max)
+        .0;
+    let mut e = Exact::new(b, policy, 1);
+    e.allow(3_000_000, None);
+    let (length, exact) = e.minimize(b, max, 0);
+    let solution = match outcome {
+        Outcome::Beyond(_) => {
+            assert_eq!((length, exact), (None, true), "{policy:?} {sfen}");
+            return false;
+        }
+        Outcome::Found(s) => s,
+        Outcome::Interrupted { .. } => panic!("{policy:?} {sfen}"),
+    };
+    let n = solution.length;
+    assert_eq!((length, exact), (Some(n), true), "{policy:?} {sfen}");
+    let clean: BTreeSet<_> = solution
+        .lines
+        .iter()
+        .filter(|l| l.surplus == 0)
+        .map(|l| l.moves.clone())
+        .collect();
+    e.allow(3_000_000, None);
+    assert_eq!(e.all(b, n), Some(clean.clone()), "{policy:?} {sfen}");
+    let line = e.line(b, n, &[], 1_000_000);
+    assert_eq!(line.is_some(), !clean.is_empty(), "{policy:?} {sfen}");
+    let Some(line) = line else { return true };
+    let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+    assert!(clean.contains(&seed), "{policy:?} {sfen}");
+    // Only the defender may leave the line first.
+    let first = |l: &Vec<String>| l.iter().zip(&seed).position(|(a, b)| a != b);
+    let want: BTreeSet<_> = clean
+        .into_iter()
+        .filter(|l| first(l).is_none_or(|i| i % 2 == 1))
+        .collect();
+    e.allow(3_000_000, None);
+    let found = e.variations(b, &line, 3_000_000);
+    assert!(found.open.is_empty());
+    assert_eq!(found.lines, want, "{policy:?} {sfen}");
+    assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
+    true
+}
+
+#[test]
+fn small_positions_agree_with_the_enumeration() {
+    let mut rng = Rng(0x5EED);
+    let (mut seen, mut mates) = (0, 0);
+    let (count, max) = if cfg!(debug_assertions) {
+        (40, 3)
+    } else {
+        (400, 5)
+    };
+    while seen < count {
+        let Some(b) = position(&mut rng) else {
+            continue;
+        };
+        seen += 1;
+        mates += RULES.iter().filter(|&&p| compare(&b, p, max)).count();
+    }
+    assert!(2 * mates > count, "{mates}");
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn published_lengths_follow_from_the_third_rule() {
+    for (sfen, n, reference) in [
+        (Z205, 9, "2a1b L*3d 3f4e N*6g 6h5f 3d3h+ P*7i 6g7i+ 5f6d"),
+        (
+            Z217,
+            13,
+            "6f7f R*5d 5a4a 4c3d 7f6g N*5f 6g5f 5d5f N*2f 5f2f 1c3e 3d3e 4a4e",
+        ),
+    ] {
+        let b = parse(sfen, false).unwrap();
+        let mut e = Exact::new(&b, Profile::MidV3, 32);
+        let mut found = None;
+        let s = compose::settle(&b, &mut e, &mut found, 31, 60_000, 0);
+        assert_eq!((s.length, s.exact, s.replaced), (Some(n), true, true));
+        let line = found.unwrap().line;
+        let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+        let (r, judged) = review_exact(&b, &seed.join(" "), &mut e, 2_000_000).unwrap();
+        assert!(r.pvs.complete);
+        assert!(judged.iter().all(|j| j.outlasts != Some(true)));
+        let reference: Vec<_> = reference.split(' ').map(String::from).collect();
+        assert!(r.pvs.lines.contains(&reference));
+    }
+}
+
+#[test]
+fn a_small_budget_leaves_the_answer_open() {
+    let b = parse(Z217, false).unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 1);
+    e.allow(500, None);
+    assert_eq!(e.minimize(&b, 31, 0), (None, false));
+    e.allow(0, None);
+    assert!(e.within(&b, 13).is_err());
+}

@@ -922,6 +922,78 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
     }
 }
 
+/// The size of the reply set of a side in check, without generating it:
+/// king moves plus pieces that can capture the checker, and the squares on
+/// which some move interposes. `(0, 0)` iff the side to move is mated.
+pub fn count_evasions(board: &Board) -> (u32, u32) {
+    let mover = board.turn;
+    let Some(ksq) = board.king_sq(mover) else {
+        return (0, 0);
+    };
+    let t = bb_tables();
+    let opp = mover.opp();
+    let checkers = attackers_bb(board, t, ksq, opp);
+    if checkers == 0 {
+        return (legal_moves(board).len() as u32, 0);
+    }
+    let mut real = 0;
+    let occ_xray = board.occ_all() & !bb_bit(ksq);
+    let mut dests =
+        t.step_attack[PieceKind::King as usize][mover as usize][ksq as usize] & !board.occ(mover);
+    while dests != 0 {
+        let to = dests.trailing_zeros() as Square;
+        dests &= dests - 1;
+        real += u32::from(
+            board.squares[to as usize].is_none_or(|p| p.kind != PieceKind::King)
+                && !attacked_under(board, t, to, opp, occ_xray),
+        );
+    }
+    if checkers & (checkers - 1) != 0 {
+        return (real, 0);
+    }
+    let csq = checkers.trailing_zeros() as Square;
+    let movers_to = |to: Square| -> u32 {
+        let mut froms = attackers_bb(board, t, to, mover) & !bb_bit(ksq);
+        let mut n = 0;
+        while froms != 0 {
+            let sq = froms.trailing_zeros() as Square;
+            froms &= froms - 1;
+            n += u32::from(stays_safe(board, t, ksq, sq, to, opp));
+        }
+        n
+    };
+    real += movers_to(csq);
+    let mut rest = t.between[csq as usize][ksq as usize];
+    if rest == 0 {
+        return (real, 0);
+    }
+    let hand = *board.hand(mover);
+    if hand[HandKind::Silver as usize..].iter().any(|&n| n != 0) {
+        return (real, rest.count_ones());
+    }
+    let has_opp_king = board.king_sq(opp).is_some();
+    let mut squares = 0;
+    while rest != 0 {
+        let to = rest.trailing_zeros() as Square;
+        rest &= rest - 1;
+        let drop = [HandKind::Pawn, HandKind::Lance, HandKind::Knight]
+            .into_iter()
+            .any(|hk| {
+                let mv = Move {
+                    from: None,
+                    to,
+                    promote: false,
+                    drop_kind: Some(hk.to_piece_kind()),
+                };
+                hand[hk as usize] != 0
+                    && drop_square_ok(board, mover, hk, to)
+                    && (hk != HandKind::Pawn || !has_opp_king || !is_uchifuzume(board, mv))
+            });
+        squares += u32::from(drop || movers_to(to) > 0);
+    }
+    (real, squares)
+}
+
 /// Legal captures by the side to move of the piece on `target`
 /// (board moves only; drops never capture). Generated directly from
 /// the attackers of `target` instead of filtering the full legal
@@ -2270,6 +2342,32 @@ mod tests {
             }
         }
         counts
+    }
+
+    #[test]
+    fn count_evasions_matches_the_generated_replies() {
+        let mut checks = 0;
+        walk_positions(0xC0DE, 40, 20_000, |b| {
+            if b.king_sq(b.turn).is_none() || !in_check(b, b.turn) {
+                return;
+            }
+            let (real, blocks) = evasion_moves(b);
+            let mut squares: Vec<_> = blocks.iter().map(|m| m.to).collect();
+            squares.sort_unstable();
+            squares.dedup();
+            let mut real: Vec<_> = real.iter().map(|m| (m.from, m.to)).collect();
+            // Promotions are one reply.
+            real.sort_unstable();
+            real.dedup();
+            assert_eq!(
+                count_evasions(b),
+                (real.len() as u32, squares.len() as u32),
+                "{}",
+                b.to_sfen()
+            );
+            checks += 1;
+        });
+        assert!(checks > 500, "{checks}");
     }
 
     #[test]

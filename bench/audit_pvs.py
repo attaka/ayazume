@@ -96,6 +96,7 @@ def main():
     parser.add_argument('--binary', type=Path, default=APP/'target/release/ayazume')
     parser.add_argument('--workers', type=int, default=2)
     parser.add_argument('--nodes', type=int, default=50000)
+    parser.add_argument('--exact', action='store_true', help='enumerate with the exact MidV3 search')
     args = parser.parse_args()
     if min(args.nodes, args.workers) < 1:
         parser.error('positive node budget and worker count required')
@@ -107,8 +108,8 @@ def main():
         sfen, ref = refs[key]
         result = dict(id=key, reference=len(ref), status='NotRun' if row is None else 'NoProposal')
         if row and row['pv'].strip():
-            cmd = [args.binary, sfen, '--mid', '--pvs-from', row['pv'], '--level', '3',
-                   '--nodes', str(args.nodes)]
+            mode = ['--exact'] if args.exact else ['--mid', '--level', '3']
+            cmd = [args.binary, sfen, '--pvs-from', row['pv'], *mode, '--nodes', str(args.nodes)]
             output = subprocess.check_output(cmd, text=True, timeout=180)
             pv = row['pv'].split()
             result.update(plies=len(pv), proposal=row['proposal'], ms=row['ms'], nodes=args.nodes)
