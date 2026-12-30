@@ -75,3 +75,25 @@ class AuditTest(TestCase):
                                  ('Collapsed', 'Included')]:
             report = output + f'overrun-fork ply=2 reply=d result={result} nodes=0\n'
             self.assertEqual(score(report, pv, pv)['status'], expected)
+
+    def test_longer_variation_with_surplus_is_separate(self):
+        pv = ['a', 'b', 'c']
+        output = ('pvs=Complete target_plies=3 count=1 pvs_nodes=10\n'
+                  'pvs-line a b c\nunresolved_forks=0\n')
+
+        def report(*kinds):
+            return score(output + ''.join(
+                f'overrun-fork ply=2 reply={m} result=Outlasts nodes=0\n'
+                f'longer-fork ply=2 reply={m} {kind}　説明\n'
+                for m, kind in zip('def', kinds)), pv, pv)
+        forced, futile = 'over=2 surplus=Forced', 'over=Futile'
+        r = report(forced, futile)
+        self.assertEqual(r['status'], 'LongerWithSurplus')
+        self.assertEqual(r['longer'], '2/d/over=2,surplus=Forced 2/e/over=Futile')
+        for other in ('over=2 surplus=Avoidable', 'over=Beyond2', 'over=Unknown'):
+            self.assertEqual(report(forced, other)['status'], 'Outlasted')
+        self.assertEqual(report(futile)['status'], 'Outlasted')
+        unknown = output + ('overrun-fork ply=2 reply=d result=Outlasts nodes=0\n'
+                            f'longer-fork ply=2 reply=d {forced}\n'
+                            'overrun-fork ply=2 reply=e result=Unknown nodes=0\n')
+        self.assertEqual(score(unknown, pv, pv)['status'], 'Undecided')

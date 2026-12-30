@@ -77,7 +77,8 @@ pub enum Profile {
     /// MidV1, but the recaptured piece goes back to the defender's hand
     /// before the allowance is tested. A gain the mate depends on is kept.
     MidV2,
-    /// MidV2, but a block that is not futile also raises the allowance.
+    /// MidV2, but a block that is not futile also raises the allowance, and a
+    /// block that only sends the attacker back to the same position is futile.
     MidV3,
 }
 impl Profile {
@@ -192,6 +193,8 @@ pub struct Search {
     pub deferred: u64,
     history: FastMap<u64, Move>,
     path: Vec<Board>,
+    // How many boards at the start of path belong to a line given in advance.
+    given: usize,
     check_bufs: Vec<Vec<Move>>,
     real_bufs: Vec<Vec<Move>>,
     block_bufs: Vec<Vec<Move>>,
@@ -202,7 +205,9 @@ impl Search {
             attempted_tails: HashSet::new(),
             tails: HashSet::new(),
             cache: None,
-            memo: None,
+            // Under MidV3 every bound is free of history, and the raised
+            // allowances repeat the same searches many times.
+            memo: (policy == Profile::MidV3).then(memo::Memo::default),
             attacker: root.turn,
             policy,
             generator,
@@ -211,6 +216,7 @@ impl Search {
             deferred: 0,
             history: FastMap::default(),
             path: Vec::new(),
+            given: 0,
             check_bufs: Vec::new(),
             real_bufs: Vec::new(),
             block_bufs: Vec::new(),
@@ -223,7 +229,8 @@ impl Search {
     }
     /// Share proven and refuted bounds between all paths to a position.
     /// Every paid ply lowers the horizon, so the length needs no history.
-    /// Not for forks of a fixed line, where earlier positions matter.
+    /// Not for forks of a fixed line, where earlier positions matter, unless
+    /// the profile is MidV3, which always uses it.
     pub fn with_memo(mut self, enabled: bool) -> Self {
         self.memo = enabled.then(memo::Memo::default);
         self

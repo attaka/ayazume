@@ -2,10 +2,12 @@
 //! another block that only delays the same mate is futile.
 use ayazume::{
     mid::{classify_profile, Verdict},
-    parse, Generator, Outcome, Profile, Search,
+    parse,
+    pvs::{judge, Longer},
+    Generator, Outcome, Profile, Search,
 };
 use rust_tsume::{
-    board::Board,
+    board::{Board, Move},
     movegen::{captures_on, in_check, legal_moves},
     piece::Color,
 };
@@ -107,9 +109,8 @@ fn reference(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Optio
 }
 
 fn defender(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option<u16> {
-    let (blocks, real): (Vec<_>, Vec<_>) = legal_moves(b)
-        .into_iter()
-        .partition(|m| b.squares[m.to as usize].is_none() && m.from != b.king_sq(b.turn));
+    let (blocks, real): (Vec<_>, Vec<_>) =
+        legal_moves(b).into_iter().partition(|&m| is_block(b, m));
     if real.is_empty() && tail(b, path) {
         return Some(0);
     }
@@ -135,17 +136,12 @@ fn defender(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option
     open.is_empty().then_some(d)
 }
 
-fn futile(
-    b: &Board,
-    m: rust_tsume::board::Move,
-    attacker: Color,
-    d: u16,
-    path: &mut Vec<Board>,
-) -> bool {
+fn futile(b: &Board, m: Move, attacker: Color, d: u16, path: &mut Vec<Board>) -> bool {
     let after = b.apply(m);
     if path.contains(&after) {
         return false;
     }
+    let node = path.len() - 1;
     path.push(after.clone());
     let found = captures_on(&after, m.to).into_iter().any(|take| {
         let mut next = after.apply(take);
@@ -155,10 +151,59 @@ fn futile(
         next.hand_mut(attacker)[k] -= 1;
         next.hand_mut(attacker.opp())[k] += 1;
         next.hash = next.compute_hash();
-        in_check(&next, next.turn) && reference(&next, attacker, d, path).is_some()
+        in_check(&next, next.turn)
+            && (reference(&next, attacker, d, path).is_some()
+                || returns(&next, attacker, d, 4.min(d), node, path))
     });
     path.pop();
     found
+}
+
+// Can the attacker force path[node], the position before the block, within
+// `left` plies of moves to empty squares? Other replies must be mated in time
+// or be futile blocks themselves.
+fn returns(
+    b: &Board,
+    attacker: Color,
+    limit: u16,
+    left: u16,
+    node: usize,
+    path: &mut Vec<Board>,
+) -> bool {
+    if *b == path[node] {
+        return true;
+    }
+    if left < 2 || path[node..].contains(b) {
+        return false;
+    }
+    let quiet = |b: &Board, m: Move| m.from.is_some() && b.squares[m.to as usize].is_none();
+    path.push(b.clone());
+    let result = legal_moves(b).into_iter().all(|m| {
+        let next = b.apply(m);
+        if reference(&next, attacker, limit - 1, path).is_some() {
+            return true;
+        }
+        if quiet(b, m) && !path[node..].contains(&next) {
+            path.push(next.clone());
+            let back = legal_moves(&next).into_iter().any(|c| {
+                let child = next.apply(c);
+                quiet(&next, c)
+                    && in_check(&child, child.turn)
+                    && returns(&child, attacker, limit - 2, left - 2, node, path)
+            });
+            path.pop();
+            if back {
+                return true;
+            }
+        }
+        is_block(b, m) && futile(b, m, attacker, limit - 2, path)
+    });
+    path.pop();
+    result
+}
+
+fn is_block(b: &Board, m: Move) -> bool {
+    b.squares[m.to as usize].is_none() && m.from != b.king_sq(b.turn)
 }
 
 fn tail(b: &Board, path: &mut Vec<Board>) -> bool {
@@ -177,9 +222,16 @@ fn tail(b: &Board, path: &mut Vec<Board>) -> bool {
 
 #[test]
 fn small_positions_tell_the_rules_apart() {
-    for (&(sfen, explicit, max), old) in SMALL[5..].iter().zip([Some(5), Some(5), None]) {
+    let want = [
+        (Some(5), Some(3)),
+        (Some(5), Some(3)),
+        (None, Some(3)),
+        (None, Some(7)),
+        (None, Some(7)),
+    ];
+    for (&(sfen, explicit, max), (old, new)) in SMALL[5..].iter().zip(want) {
         let b = parse(sfen, explicit).unwrap();
-        for (policy, want) in [(Profile::MidV2, old), (Profile::MidV3, Some(3))] {
+        for (policy, want) in [(Profile::MidV2, old), (Profile::MidV3, new)] {
             let got = match Search::new(&b, policy, Generator::Staged, 5_000_000)
                 .solve(&b, max)
                 .0
@@ -191,6 +243,86 @@ fn small_positions_tell_the_rules_apart() {
             assert_eq!(got, want, "{sfen} {policy:?}");
         }
     }
+}
+
+// (position, line, ply, replies)
+fn judged(
+    sfen: &str,
+    line: &str,
+    ply: usize,
+    replies: &[&str],
+    policy: Profile,
+) -> Vec<(Option<bool>, Option<Longer>)> {
+    let b = parse(sfen, false).unwrap();
+    let forks: Vec<_> = replies
+        .iter()
+        .map(|m| (ply - 1, Move::from_usi(m).unwrap()))
+        .collect();
+    judge(&b, line, &forks, 4_000_000, policy)
+        .unwrap()
+        .into_iter()
+        .map(|j| (j.outlasts, j.longer))
+        .collect()
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn z017_pawn_blocks_only_repeat_the_horse_saw() {
+    // The last 21 plies. Both blocks send the horse back along its own path.
+    let sfen = "9/2p3k2/2+P1+B2gS/1N1Pn4/1P5n1/+p5pN1/1l2PL3/3LpSP2/3+p1P3 b P6pl2s3gb2r 1";
+    let line = "4g4b+ 3b2a 5c5d 2a1a 5d5e 1a2a 5e6e 2a1a 6e6f 1a2a 6f7f 2a1a 7f7g 1a2a 7g8g 9f8g N*3c 2c3c P*2b 2a1a L*1b";
+    assert_eq!(
+        judged(sfen, line, 12, &["P*4c", "P*6e"], Profile::MidV3),
+        [(Some(false), None); 2]
+    );
+    // Here the defender can block again while the horse is on its way.
+    assert_eq!(
+        judged(sfen, line, 4, &["P*4c"], Profile::MidV3),
+        [(Some(false), None)]
+    );
+    assert_eq!(
+        judged(sfen, line, 12, &["P*6e"], Profile::MidV2)[0].0,
+        Some(true)
+    );
+}
+
+#[test]
+fn longer_variations_with_a_piece_to_spare() {
+    // z139, last 15 plies: the king flight noted as a longer variation.
+    let z139 = "4pg3/+R3PPk1g/1PPn4+N/1p2+P1Pp+P/1gp2p3/2S4B1/3NLnSP1/5Ks1g/2B3+P+p1 b 3p3lsr 1";
+    let line = "5d4c 3b4c 5g5c+ 4c3b 3d3c+ 3b3c 1d2d 3c3b P*3c 3b2a 1c1b 2a1b 2d1c 1b2a G*2b";
+    assert_eq!(
+        judged(z139, line, 2, &["3b2a"], Profile::MidV3),
+        [(Some(true), Some(Longer::Surplus))]
+    );
+    // z150, last 7 plies: the captured rook is needed, so the block counts.
+    let z150 = "3p1p3/1+P1n1B1sG/sp2G1sps/3n1n2p/2l3l2/1k7/l3p3l/+B8/1PPNG1gP1 b PR7pr 1";
+    let line = "R*8h 8f9e P*9f 9e9f 9h9g 9f9g L*9i";
+    assert_eq!(
+        judged(z150, line, 2, &["R*8g"], Profile::MidV3),
+        [(Some(true), Some(Longer::Surplus))]
+    );
+    // z082: the longer variation can end with nothing in hand.
+    let z082 = "9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1";
+    let line = "R*3f 3c3f B*3d 5f4f 6g4g 4f3e G*2e";
+    assert_eq!(
+        judged(z082, line, 6, &["4f4g"], Profile::MidV2),
+        [(Some(true), Some(Longer::Clean))]
+    );
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn z063_pawn_block_is_futile_beside_the_longer_variation() {
+    let sfen = "9/9/9/6+P2/1R5+bn/6P2/4g1B2/6k2/4PL1Ls b R2Gg3s3n2l15p 1";
+    let line = "G*4h 5g4h G*3i 4h3i R*9h P*8h 9h8h 3h3g 8e8g 3g3f 8h3h 3i3h P*3g 3h3g 8g8f";
+    assert_eq!(
+        judged(sfen, line, 8, &["P*4h", "L*4h"], Profile::MidV3),
+        [
+            (Some(true), Some(Longer::Futile)),
+            (Some(true), Some(Longer::Surplus))
+        ]
+    );
 }
 
 #[test]
@@ -214,7 +346,7 @@ fn search_agrees_with_the_rule() {
     }
 }
 
-const SMALL: [(&str, bool, u16); 8] = [
+const SMALL: [(&str, bool, u16); 10] = [
     ("8k/9/7G1/6R2/6L2/9/9/9/9 b p 1", true, 5),
     ("7g1/6Sk1/8n/9/9/9/9/9/9 b G 1", false, 3),
     ("7lk/9/7G1/6R2/9/9/9/9/9 b - 1", false, 3),
@@ -224,8 +356,11 @@ const SMALL: [(&str, bool, u16); 8] = [
         false,
         3,
     ),
-    // MidV3 gives 3 plies here. MidV2 gives 5, 5 and none within 5.
+    // MidV2 gives 5, 5 and none within 5.
     ("4+P1s2/6S1k/6B2/5g3/5G3/4+R4/9/9/9 b NPslp 1", true, 5),
     ("6k2/2B3s1G/6G2/6GP1/9/3+R5/9/9/9 b lp 1", true, 5),
     ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nbsnl 1", true, 5),
+    // Horse saws. A pawn block on the way only sends the horse back.
+    ("7k1/5+L3/7gS/9/4+B4/3l3N1/5p3/9/9 b Pp 1", true, 7),
+    ("7k1/5+L3/7gS/9/7n1/3+B3N1/2l2p3/4p4/9 b P2p 1", true, 7),
 ];

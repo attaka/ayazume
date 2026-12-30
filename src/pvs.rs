@@ -78,6 +78,7 @@ impl Seed {
         let mut branch =
             Search::new(&self.boards[0], policy, Generator::Staged, budget).with_cache(true);
         branch.path.extend_from_slice(&self.boards[..=f.i]);
+        branch.given = branch.path.len();
         let mut start = self.prefix[..f.i].to_vec();
         start.push(f.reply.to_usi());
         (branch, self.boards[f.i].apply(f.reply), start)
@@ -375,33 +376,210 @@ pub fn review(
 pub fn outlasts(
     root: &Board,
     line: &str,
-    (i, reply): (usize, Move),
+    fork: Overrun,
     budget: u64,
     policy: Profile,
 ) -> (Option<bool>, u64) {
     let Ok(seed) = Seed::replay(root, line) else {
         return (None, 0);
     };
-    let mut search = Search::new(root, policy, Generator::Staged, budget).with_cache(true);
-    if i >= seed.moves.len() || i % 2 == 0 || seed.moves[i] == reply {
+    let Some(mut node) = OverrunNode::new(&seed, fork.0, budget, policy) else {
         return (None, 0);
+    };
+    let verdict = node.outlasts(fork.1);
+    (verdict, node.search.visits)
+}
+
+/// How a reply that outlasts the line compares with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Longer {
+    /// Mate two plies later, and the attacker can always keep a piece in hand
+    /// when the defence lasts that long.
+    Surplus,
+    /// Mate two plies later, but the defender can leave nothing in hand.
+    Clean,
+    /// A block that the profile skips once two more plies are allowed.
+    Futile,
+    /// No mate within two extra plies.
+    Beyond,
+}
+
+#[derive(Debug)]
+pub struct Judged {
+    pub fork: Overrun,
+    /// See [`outlasts`].
+    pub outlasts: Option<bool>,
+    /// Only for a reply that outlasts the line. `None` if undecided.
+    pub longer: Option<Longer>,
+    pub visits: u64,
+}
+
+/// Judge every overrun of a line within a common budget. Replies at the same
+/// node share their bounds.
+pub fn judge(
+    root: &Board,
+    line: &str,
+    forks: &[Overrun],
+    budget: u64,
+    policy: Profile,
+) -> Result<Vec<Judged>, String> {
+    let seed = Seed::replay(root, line)?;
+    let mut nodes = HashMap::new();
+    let mut out: Vec<_> = forks
+        .iter()
+        .map(|&fork| Judged {
+            fork,
+            outlasts: None,
+            longer: None,
+            visits: 0,
+        })
+        .collect();
+    let mut left = budget;
+    // Later replies fill the shared bounds, so a second try is often cheap.
+    for _ in 0..2 {
+        let mut todo: Vec<_> = out
+            .iter_mut()
+            .filter(|j| j.outlasts != Some(false) && j.longer.is_none())
+            .collect();
+        let count = todo.len();
+        for (n, judged) in todo.iter_mut().enumerate() {
+            let (i, reply) = judged.fork;
+            let Some(node) = nodes
+                .entry(i)
+                .or_insert_with(|| OverrunNode::new(&seed, i, 0, policy))
+            else {
+                continue;
+            };
+            let before = node.search.visits;
+            node.search.budget = before + left.div_ceil((count - n) as u64);
+            judged.outlasts = judged.outlasts.or_else(|| node.outlasts(reply));
+            if judged.outlasts == Some(true) {
+                judged.longer = node.longer(reply);
+            }
+            let used = node.search.visits - before;
+            judged.visits += used;
+            left -= used;
+        }
     }
-    search.path.extend_from_slice(&seed.boards[..=i]);
-    let b = &seed.boards[i];
-    let (real, blocks) = search.defenses(b);
-    if !real.contains(&reply) && !blocks.contains(&reply) {
-        return (None, 0);
+    Ok(out)
+}
+
+// A defender node of the line, with the search rooted there.
+struct OverrunNode {
+    search: Search,
+    board: Board,
+    real: Vec<Move>,
+    blocks: Vec<Move>,
+    line_reply: Move,
+    left: u16,
+}
+
+impl OverrunNode {
+    fn new(seed: &Seed, i: usize, budget: u64, policy: Profile) -> Option<Self> {
+        if i >= seed.moves.len() || i.is_multiple_of(2) {
+            return None;
+        }
+        let mut search =
+            Search::new(&seed.boards[0], policy, Generator::Staged, budget).with_cache(true);
+        search.path.extend_from_slice(&seed.boards[..=i]);
+        search.given = search.path.len();
+        let board = seed.boards[i].clone();
+        let (real, blocks) = search.defenses(&board);
+        Some(Self {
+            search,
+            board,
+            real,
+            blocks,
+            line_reply: seed.moves[i],
+            left: seed.set.plies - i as u16,
+        })
     }
-    if !policy.is_mid() || (real.is_empty() && policy != Profile::MidV3) || !blocks.contains(&reply)
-    {
-        return (Some(true), 0);
+
+    fn outlasts(&mut self, reply: Move) -> Option<bool> {
+        let block = self.blocks.contains(&reply);
+        if reply == self.line_reply || !block && !self.real.contains(&reply) {
+            return None;
+        }
+        let policy = self.search.policy;
+        if !block || !policy.is_mid() || (self.real.is_empty() && policy != Profile::MidV3) {
+            return Some(true);
+        }
+        self.skips(reply, self.left).map(|skipped| !skipped)
     }
-    let left = seed.set.plies - i as u16;
-    let result = search
-        .allowance(b, &real, &blocks, left)
-        .and_then(|d| match d {
-            Some(d) => Ok(search.capture(&b.apply(reply), reply, d)?.is_none()),
-            None => Ok(true),
-        });
-    (result.ok(), search.visits)
+
+    fn skips(&mut self, reply: Move, h: u16) -> Option<bool> {
+        self.run(|s, node, real, blocks| s.skips(node, real, blocks, reply, h))
+    }
+
+    fn longer(&mut self, reply: Move) -> Option<Longer> {
+        let h = self.left + 2;
+        let child = self.board.apply(reply);
+        let known = self.run(|s, _, _, _| {
+            Ok(if !s.win(&child, h - 1)? {
+                None
+            } else if s.spares(&child, h - 1)? {
+                Some(Longer::Surplus)
+            } else {
+                Some(Longer::Clean)
+            })
+        })?;
+        if known.is_some() {
+            return known;
+        }
+        let policy = self.search.policy;
+        if self.blocks.contains(&reply)
+            && policy.is_mid()
+            && (!self.real.is_empty() || policy == Profile::MidV3)
+            && self.skips(reply, h)?
+        {
+            return Some(Longer::Futile);
+        }
+        Some(Longer::Beyond)
+    }
+
+    // An interrupted search leaves its own positions on the path.
+    fn run<T>(
+        &mut self,
+        f: impl FnOnce(&mut Search, &Board, &[Move], &[Move]) -> Step<T>,
+    ) -> Option<T> {
+        let result = f(&mut self.search, &self.board, &self.real, &self.blocks);
+        self.search.path.truncate(self.search.given);
+        result.ok()
+    }
+}
+
+impl Search {
+    // Precondition: mate within h. Can the attacker mate sooner than h or
+    // keep a piece in hand, whatever the defender does?
+    fn spares(&mut self, b: &Board, h: u16) -> Step<bool> {
+        if h >= 2 && self.win(b, h - 2)? {
+            return Ok(true);
+        }
+        let attack = b.turn == self.attacker;
+        if h == 0 {
+            return Ok(b.hand(self.attacker).iter().any(|&n| n > 0));
+        }
+        self.path.push(b.clone());
+        let moves = if attack {
+            self.checks(b)
+        } else {
+            let (mut real, blocks) = self.defenses(b);
+            real.extend(blocks);
+            real
+        };
+        let mut result = !attack;
+        for m in moves {
+            let child = b.apply(m);
+            // For the defender this is a block that the profile skips.
+            if !self.win(&child, h - 1)? {
+                continue;
+            }
+            if self.spares(&child, h - 1)? == attack {
+                result = attack;
+                break;
+            }
+        }
+        self.path.pop();
+        Ok(result)
+    }
 }

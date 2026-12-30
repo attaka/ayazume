@@ -69,6 +69,7 @@ impl Search {
             prefix.push(token.to_owned());
             b = child;
         }
+        self.given = self.path.len();
         Ok((b, prefix))
     }
 }
