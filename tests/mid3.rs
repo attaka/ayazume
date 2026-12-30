@@ -83,7 +83,13 @@ fn the_lance_raises_the_allowance() {
 
 // Direct transcription of the rule on exact lengths, without bounds, move
 // ordering or caches. Returns the length if it is at most h.
-fn reference(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option<u16> {
+fn reference(
+    b: &Board,
+    attacker: Color,
+    h: u16,
+    path: &mut Vec<Board>,
+    given: usize,
+) -> Option<u16> {
     if path.contains(b) {
         return None;
     }
@@ -96,19 +102,25 @@ fn reference(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Optio
             if limit < 1 || !in_check(&child, child.turn) || limit == 1 {
                 continue;
             }
-            if let Some(n) = reference(&child, attacker, limit - 2, path) {
+            if let Some(n) = reference(&child, attacker, limit - 2, path, given) {
                 best = Some(n + 1);
             }
         }
         best
     } else {
-        defender(b, attacker, h, path)
+        defender(b, attacker, h, path, given)
     };
     path.pop();
     result
 }
 
-fn defender(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option<u16> {
+fn defender(
+    b: &Board,
+    attacker: Color,
+    h: u16,
+    path: &mut Vec<Board>,
+    given: usize,
+) -> Option<u16> {
     let (blocks, real): (Vec<_>, Vec<_>) =
         legal_moves(b).into_iter().partition(|&m| is_block(b, m));
     if real.is_empty() && tail(b, path) {
@@ -119,14 +131,16 @@ fn defender(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option
     }
     let mut d = 0;
     for m in real {
-        d = d.max(reference(&b.apply(m), attacker, h - 1, path)? + 1);
+        d = d.max(reference(&b.apply(m), attacker, h - 1, path, given)? + 1);
     }
     let mut open: Vec<_> = blocks
         .into_iter()
-        .map(|m| (m, reference(&b.apply(m), attacker, h - 1, path)))
+        .map(|m| (m, reference(&b.apply(m), attacker, h - 1, path, given)))
         .collect();
     loop {
-        open.retain(|&(m, n)| n.is_none_or(|n| n + 1 > d) && !futile(b, m, attacker, d, path));
+        open.retain(|&(m, n)| {
+            n.is_none_or(|n| n + 1 > d) && !futile(b, m, attacker, d, path, given)
+        });
         // The shortest block still standing is a real defence.
         match open.iter().filter_map(|&(_, n)| n).min() {
             Some(n) => d = n + 1,
@@ -136,7 +150,14 @@ fn defender(b: &Board, attacker: Color, h: u16, path: &mut Vec<Board>) -> Option
     open.is_empty().then_some(d)
 }
 
-fn futile(b: &Board, m: Move, attacker: Color, d: u16, path: &mut Vec<Board>) -> bool {
+fn futile(
+    b: &Board,
+    m: Move,
+    attacker: Color,
+    d: u16,
+    path: &mut Vec<Board>,
+    given: usize,
+) -> bool {
     let after = b.apply(m);
     if path.contains(&after) {
         return false;
@@ -152,16 +173,16 @@ fn futile(b: &Board, m: Move, attacker: Color, d: u16, path: &mut Vec<Board>) ->
         next.hand_mut(attacker.opp())[k] += 1;
         next.hash = next.compute_hash();
         in_check(&next, next.turn)
-            && (reference(&next, attacker, d, path).is_some()
-                || returns(&next, attacker, d, 4.min(d), node, path))
+            && (reference(&next, attacker, d, path, given).is_some()
+                || returns(&next, attacker, d, 4.min(d), node, path, given))
     });
     path.pop();
     found
 }
 
-// Can the attacker force path[node], the position before the block, within
-// `left` plies of moves to empty squares? Other replies must be mated in time
-// or be futile blocks themselves.
+// Can the attacker force path[node], the position before the block, or one of
+// the given boards at the start of path, within `left` plies of moves to empty
+// squares? Other replies must be mated in time or be futile blocks themselves.
 fn returns(
     b: &Board,
     attacker: Color,
@@ -169,8 +190,9 @@ fn returns(
     left: u16,
     node: usize,
     path: &mut Vec<Board>,
+    given: usize,
 ) -> bool {
-    if *b == path[node] {
+    if path[..given.min(node)].contains(b) || *b == path[node] {
         return true;
     }
     if left < 2 || path[node..].contains(b) {
@@ -180,7 +202,7 @@ fn returns(
     path.push(b.clone());
     let result = legal_moves(b).into_iter().all(|m| {
         let next = b.apply(m);
-        if reference(&next, attacker, limit - 1, path).is_some() {
+        if reference(&next, attacker, limit - 1, path, given).is_some() {
             return true;
         }
         if quiet(b, m) && !path[node..].contains(&next) {
@@ -189,14 +211,14 @@ fn returns(
                 let child = next.apply(c);
                 quiet(&next, c)
                     && in_check(&child, child.turn)
-                    && returns(&child, attacker, limit - 2, left - 2, node, path)
+                    && returns(&child, attacker, limit - 2, left - 2, node, path, given)
             });
             path.pop();
             if back {
                 return true;
             }
         }
-        is_block(b, m) && futile(b, m, attacker, limit - 2, path)
+        is_block(b, m) && futile(b, m, attacker, limit - 2, path, given)
     });
     path.pop();
     result
@@ -219,6 +241,138 @@ fn tail(b: &Board, path: &mut Vec<Board>) -> bool {
             })
     })
 }
+
+// The allowance as in defender(), but blocks without a length within h are
+// left out instead of refuting the mate.
+fn expected_allowance(
+    b: &Board,
+    real: &[Move],
+    blocks: &[Move],
+    attacker: Color,
+    h: u16,
+    path: &mut Vec<Board>,
+    given: usize,
+) -> Option<u16> {
+    let mut length = |m: Move| {
+        let left = h.checked_sub(1)?;
+        Some(reference(&b.apply(m), attacker, left, path, given)? + 1)
+    };
+    let mut d = 0;
+    for &m in real {
+        d = d.max(length(m)?);
+    }
+    let mut open: Vec<_> = blocks.iter().map(|&m| (m, length(m))).collect();
+    loop {
+        open.retain(|&(m, len)| {
+            len.is_none_or(|l| l > d) && !futile(b, m, attacker, d, path, given)
+        });
+        match open.iter().filter_map(|&(_, len)| len).min() {
+            Some(len) => d = len,
+            None => return Some(d),
+        }
+    }
+}
+
+// What classify_profile() should report: the other defences, the allowance and
+// a letter for the verdict on each block.
+type Rows = (Vec<String>, Option<u16>, Vec<(String, char)>);
+
+fn expected_report(root: &Board, line: &str, max: u16) -> Rows {
+    let mut path = vec![root.clone()];
+    for m in line.split(' ') {
+        let next = path.last().unwrap().try_apply(Move::from_usi(m).unwrap());
+        path.push(next.unwrap());
+    }
+    let (p, given, attacker) = (path.last().unwrap().clone(), path.len(), root.turn);
+    let h = max + 1 - given as u16;
+    let (mut blocks, mut real): (Vec<_>, Vec<_>) =
+        legal_moves(&p).into_iter().partition(|&m| is_block(&p, m));
+    blocks.sort_by_cached_key(Move::to_usi);
+    real.sort_by_cached_key(Move::to_usi);
+    let allowance = expected_allowance(&p, &real, &blocks, attacker, h, &mut path, given);
+    let mut verdict = |m: Move| {
+        let Some(d) = allowance else { return '?' };
+        let child = p.apply(m);
+        if d > 0 && reference(&child, attacker, d - 1, &mut path, given).is_some() {
+            'W'
+        } else if futile(&p, m, attacker, d, &mut path, given) {
+            'C'
+        } else {
+            'E'
+        }
+    };
+    let rows = blocks.iter().map(|&m| (m.to_usi(), verdict(m))).collect();
+    (real.iter().map(Move::to_usi).collect(), allowance, rows)
+}
+
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn report_matches_the_rule() {
+    const BUDGET: u64 = 100_000;
+    for (sfen, line, max) in REPORTS {
+        let b = parse(sfen, true).unwrap();
+        let r = classify_profile(&b, line, max, BUDGET, Generator::Staged, Profile::MidV3).unwrap();
+        assert!(r.visits < BUDGET, "{sfen} {line}");
+        let letter = |v: &Verdict| match v {
+            Verdict::Within => 'W',
+            Verdict::Collapsed(_) => 'C',
+            Verdict::Extends => 'E',
+            Verdict::Unknown => '?',
+        };
+        let got: Rows = (
+            r.non_blocks.iter().map(Move::to_usi).collect(),
+            r.allowance,
+            r.blocks
+                .iter()
+                .map(|(m, v)| (m.to_usi(), letter(v)))
+                .collect(),
+        );
+        assert_eq!(got, expected_report(&b, line, max), "{sfen} {line}");
+    }
+}
+
+const REPORTS: [(&str, &str, u16); 16] = [
+    ("5B2+P/5gSk+r/9/9/8+R/9/9/9/9 b Lgp 1", "L*2f", 5),
+    ("6R2/9/3R5/p8/2k6/+P8/4G4/9/9 b Pgp 1", "3a7a", 5),
+    ("7k1/5+L3/7gS/9/7n1/3+B3N1/2l2p3/4p4/9 b Ppb 1", "6f7f", 7),
+    ("7k1/5+L3/7gS/9/4+B4/3l3N1/5p3/9/9 b Pn 1", "5e6e", 7),
+    (
+        "7k1/5+L3/7gS/9/4+B4/3l3N1/5p3/9/9 b Lp 1",
+        "1c1b 2a1b L*1e",
+        7,
+    ),
+    ("6k2/4+L4/7S1/6g2/3+B5/2l3N2/4p4/9/9 b Pp 1", "6e7e", 7),
+    ("6k2/4+L4/7S1/5g3/3+B3N1/2l6/4p4/9/9 b P2p 1", "6e7e", 7),
+    (
+        "7k1/3L1+L3/7gS/9/9/3l+B2N1/5p3/9/9 b - 1",
+        "5f6e 2a1a 6e6f",
+        7,
+    ),
+    ("6ks1/2B5G/6G2/6GP1/9/3+R5/9/9/9 b Pr 1", "6f6a", 5),
+    ("8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Pg 1", "7f7a", 5),
+    ("8k/9/7G1/6R2/9/9/9/9/9 b 2P2p 1", "3d3a+", 5),
+    ("6k2/2B3s1G/6G2/6GP1/9/1+p1+R5/9/9/9 b pl 1", "6f6a", 5),
+    (
+        "6k2/2B3s1G/6G2/6GP1/9/3+R5/9/9/9 b p 1",
+        "1b2a 3b2a 6f6a",
+        5,
+    ),
+    (
+        "6k2/2B3s1G/6G2/6GP1/9/3+R5/9/9/9 b Lp 1",
+        "1b2b 3a4a 3c3b",
+        5,
+    ),
+    (
+        "4+P1s2/6S1k/6B2/5g3/5G3/4+R4/9/9/3+N5 b PNpls 1",
+        "P*1c 1b1c 5f1f",
+        5,
+    ),
+    (
+        "8k/9/6n1G/9/6S2/2R6/2R6/9/9 b Nlnsb 1",
+        "7f7a N*5a 7a5a+",
+        5,
+    ),
+];
 
 #[test]
 fn small_positions_tell_the_rules_apart() {
@@ -329,7 +483,7 @@ fn z063_pawn_block_is_futile_beside_the_longer_variation() {
 fn search_agrees_with_the_rule() {
     for (sfen, explicit, max) in SMALL {
         let b = parse(sfen, explicit).unwrap();
-        let want = reference(&b, b.turn, max, &mut vec![]);
+        let want = reference(&b, b.turn, max, &mut vec![], 0);
         for memo in [false, true] {
             let got = Search::new(&b, Profile::MidV3, Generator::Staged, 5_000_000)
                 .with_cache(!memo)
@@ -346,7 +500,7 @@ fn search_agrees_with_the_rule() {
     }
 }
 
-const SMALL: [(&str, bool, u16); 10] = [
+const SMALL: [(&str, bool, u16); 13] = [
     ("8k/9/7G1/6R2/6L2/9/9/9/9 b p 1", true, 5),
     ("7g1/6Sk1/8n/9/9/9/9/9/9 b G 1", false, 3),
     ("7lk/9/7G1/6R2/9/9/9/9/9 b - 1", false, 3),
@@ -363,4 +517,8 @@ const SMALL: [(&str, bool, u16); 10] = [
     // Horse saws. A pawn block on the way only sends the horse back.
     ("7k1/5+L3/7gS/9/4+B4/3l3N1/5p3/9/9 b Pp 1", true, 7),
     ("7k1/5+L3/7gS/9/7n1/3+B3N1/2l2p3/4p4/9 b P2p 1", true, 7),
+    // No mate within 7 plies: some block on the way back is a real defence.
+    ("7k1/5+L3/7gS/9/7n1/3+B3N1/2l2p3/4p4/9 b Np 1", true, 7),
+    ("7k1/5+L3/7gS/9/8n/3+B3N1/2l2p3/L3p4/9 b p 1", true, 7),
+    ("7k1/5+L3/7gS/9/4+B4/3l+P2N1/5p3/9/9 b 2p 1", true, 7),
 ];

@@ -1,0 +1,5 @@
+{
+  "kind": "mutant",
+  "allow": ["tests/oracle.rs"],
+  "tests": ["oracle"]
+}

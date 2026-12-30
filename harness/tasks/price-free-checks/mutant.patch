@@ -1,0 +1,11 @@
+--- a/src/price.rs
++++ b/src/price.rs
+@@ -96,7 +96,7 @@
+             for c in self
+                 .checks(&q)
+                 .into_iter()
+-                .filter(|c| c.to == a.to && c.from.is_some())
++                .filter(|c| c.to == a.to || c.from.is_some())
+             {
+                 self.path.push(q.clone());
+                 let works = self.priced(&q.apply(c), b - 1, optimistic, probe);

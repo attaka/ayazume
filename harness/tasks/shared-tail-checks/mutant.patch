@@ -1,0 +1,13 @@
+diff --git a/src/mid.rs b/src/mid.rs
+index 8b4b0f1..0ddbd8b 100644
+--- a/src/mid.rs
++++ b/src/mid.rs
+@@ -464,7 +464,7 @@ impl Search {
+             HandKind::Rook,
+         ]
+         .iter()
+-        .any(|&k| b.hand(b.turn)[k as usize] > 0)
++        .any(|&k| b.hand(b.turn)[k as usize] >= 0)
+         {
+             return Ok(false);
+         }

@@ -26,8 +26,8 @@ struct Calc {
     // Lowest path index a repetition has hit in the subtree being searched.
     touched: usize,
     price_memo: HashMap<PriceKey, bool>,
-    values: HashMap<(PosKey, PathKey), u32>,
-    pairs: HashMap<(PosKey, PathKey), Vec<(Move, Move)>>,
+    values: HashMap<(PosKey, PathKey, u16), u32>,
+    pairs: HashMap<(PosKey, PathKey, u16), Vec<(Move, Move)>>,
 }
 
 impl Calc {
@@ -136,13 +136,14 @@ impl Calc {
         result
     }
 
-    fn strict_value(&mut self, b: &Board, path: &mut Vec<Board>) -> u32 {
-        let key = (b.position_key(), self.path_key(path));
+    // INF means no mate within max plies.
+    fn strict_value(&mut self, b: &Board, path: &mut Vec<Board>, max: u16) -> u32 {
+        let key = (b.position_key(), self.path_key(path), max);
         if let Some(&v) = self.values.get(&key) {
             return v;
         }
         let mut value = INF;
-        for h in 0..=MAX_H {
+        for h in 0..=max {
             if self.can_mate(b, h, path) {
                 value = u32::from(h);
                 break;
@@ -234,12 +235,12 @@ impl Calc {
         p.squares[m.to as usize].is_none() && m.from != p.king_sq(p.turn)
     }
 
-    fn discounted(&mut self, p: &Board, path: &mut Vec<Board>) -> Vec<(Move, Move)> {
-        let key = (p.position_key(), self.path_key(path));
+    fn discounted(&mut self, p: &Board, path: &mut Vec<Board>, max: u16) -> Vec<(Move, Move)> {
+        let key = (p.position_key(), self.path_key(path), max);
         if let Some(pairs) = self.pairs.get(&key) {
             return pairs.clone();
         }
-        let d = self.strict_value(p, path);
+        let d = self.strict_value(p, path, max);
         let mut out = Vec::new();
         if d < INF {
             for a in self.legal_for(p) {
@@ -254,7 +255,7 @@ impl Calc {
                     let r = q.apply(c);
                     path.push(p.clone());
                     path.push(q.clone());
-                    let after = self.strict_value(&r, path);
+                    let after = self.strict_value(&r, path, max);
                     path.pop();
                     path.pop();
                     if after == INF {
@@ -300,7 +301,9 @@ impl Calc {
             } else if h == 0 {
                 false
             } else {
-                let pairs = self.discounted(b, path);
+                // A discounted round still costs one unit, so a position
+                // that is priced within h is mated within 2h plies.
+                let pairs = self.discounted(b, path, 2 * h);
                 path.push(b.clone());
                 let mut all = true;
                 for m in moves {
@@ -352,7 +355,7 @@ fn bounds_match_the_independent_price() {
     for (sfen, explicit, strict, price) in POSITIONS {
         let root = parse(sfen, explicit).unwrap();
         let mut calc = Calc::new(&root);
-        let d = calc.strict_value(&root, &mut Vec::new());
+        let d = calc.strict_value(&root, &mut Vec::new(), MAX_H);
         let p = calc.price_of(&root);
         assert_eq!(d, strict, "{sfen}: strict distance");
         assert_eq!(p, price, "{sfen}: price");
@@ -381,5 +384,39 @@ fn cut_bounds_bracket_the_price() {
         let cut = price::bounds(&root, 7, 0);
         assert!(cut.lower <= price);
         assert_eq!(cut.upper, None);
+    }
+}
+
+// Only a check that takes the interposed piece can be free.
+#[test]
+fn bounds_reject_discounts_that_capture_nothing() {
+    let positions = [
+        // 2c1c P*1b 3b2a: a wrong discount would make 3b2a free although it captures nothing (the pawn stays on 1b).
+        ("8k/6+SP1/7R1/9/9/9/9/9/9 b pl 1", 3, 3),
+        // 3d3a+ P*2a 2c2b: a wrong discount would make 2c2b free although it captures nothing (the pawn stays on 2a).
+        ("8k/9/7G1/6R2/9/9/9/9/9 b pl 1", 3, 3),
+        // 5c1c+ P*1b 3a2b: a wrong discount would make 3a2b free although it captures nothing (the pawn stays on 1b).
+        ("6+B1k/9/4R4/9/9/9/9/9/9 b ps 1", 3, 3),
+        // 3f1f P*1d 3c2c: a wrong discount would make 3c2c free although it captures nothing (the pawn stays on 1d).
+        ("9/9/6+P1k/6GP1/9/6+R2/9/9/9 b Np 1", 3, 3),
+        // 3b2a 1a1b L*1e L*1c 2a2b: a wrong discount would make 2a2b free although it captures nothing (the lance stays on 1c).
+        ("7lk/6G2/9/7L1/9/9/9/9/9 b l 1", 5, 5),
+        // 4c5b 6a7a 9e9a+ P*8a 5b6b: a wrong discount would make 5b6b free although it captures nothing (the pawn stays on 8a).
+        ("3k5/2p6/4G+P3/9/R8/9/9/9/9 b pl 1", 5, 5),
+        // 5c4d P*3c 4d3c 1a2a 3c2b: 4d3c takes the pawn and is rightly free. A wrong discount would also free 5e5a in 5c4d P*2b 5e5a.
+        ("8k/9/4+B2+S1/9/4+R4/9/9/9/9 b pl 1", 5, 4),
+        // 9c9a P*8a 9a8a L*7a 3c3a: 9a8a takes the pawn and is rightly free. A wrong discount would also free 3c3a, which captures nothing.
+        ("4k4/9/R3SPR2/9/9/9/9/9/9 b pl 1", 5, 4),
+    ];
+    for (sfen, strict, price) in positions {
+        let root = parse(sfen, true).unwrap();
+        let mut calc = Calc::new(&root);
+        let d = calc.strict_value(&root, &mut Vec::new(), MAX_H);
+        let p = calc.price_of(&root);
+        assert_eq!(d, strict, "{sfen}: strict distance");
+        assert_eq!(p, price, "{sfen}: price");
+        let b = price::bounds(&root, price as u16, 2_000_000);
+        assert_eq!(b.lower, price as u16, "{sfen}: lower");
+        assert_eq!(b.upper, Some(price as u16), "{sfen}: upper");
     }
 }
