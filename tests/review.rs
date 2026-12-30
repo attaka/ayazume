@@ -378,5 +378,9 @@ fn z082_reports_the_defence_outlasting_a_saved_seven_ply_line() {
             log.contains("overrun-fork ply=6 reply=4f4g result=Outlasts"),
             "{log}"
         );
+        assert!(
+            log.contains("longer-fork ply=6 reply=4f4g over=2 surplus=Avoidable"),
+            "{log}"
+        );
     }
 }

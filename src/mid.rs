@@ -4,7 +4,20 @@
 //! block is futile only if the attacker mates in time without that gain.
 //! MidV3 also lets blocks set the allowance: the shortest block that outlasts
 //! it without being futile raises it, and the others are judged again.
+//! A block is also futile if the attacker, after taking it, can force the
+//! position just before the block or an earlier one of a line given in
+//! advance, as in a horse saw. It has only cost the defender a piece. Both
+//! sides must get there by moving pieces to empty squares.
+//! Positions met during the search do not count, so that a bound does not
+//! depend on the path on which it was found.
 use super::*;
+
+/// Plies after the capture within which that position must recur.
+const RETURN: u16 = 4;
+
+fn quiet(b: &Board, m: Move) -> bool {
+    m.from.is_some() && b.squares[m.to as usize].is_none()
+}
 
 impl Search {
     // Board b is the current defender node and is already on path.
@@ -29,6 +42,7 @@ impl Search {
         if self.repeated(after) {
             return Ok(None);
         }
+        let node = self.path.len() - 1;
         self.path.push(after.clone());
         let result = (|| {
             for mv in self.recaps(after, block) {
@@ -36,7 +50,12 @@ impl Search {
                 if self.policy != Profile::MidV1 {
                     self.give_back(after, mv, &mut child);
                 }
-                // A returned position already on the path counts as a
+                if self.policy == Profile::MidV3
+                    && self.returns(&child, node, limit, limit.min(RETURN))?
+                {
+                    return Ok(Some(mv));
+                }
+                // Elsewhere a position already on the path counts as a
                 // repetition, so the block is conservatively kept.
                 if self.win(&child, limit)? {
                     return Ok(Some(mv));
@@ -46,6 +65,82 @@ impl Search {
         })();
         self.path.pop();
         result
+    }
+
+    // The positions that make a block at path[node] futile when they recur.
+    fn origins(&self, node: usize) -> impl Iterator<Item = &Board> {
+        self.path[..self.given.min(node)]
+            .iter()
+            .chain(std::iter::once(&self.path[node]))
+    }
+
+    // With the defender to move, can the attacker force one of the origins
+    // within left plies, or a mate within limit against some of the replies?
+    fn returns(&mut self, b: &Board, node: usize, limit: u16, left: u16) -> Step<bool> {
+        if !self.near(b, node, left) {
+            return Ok(false);
+        }
+        self.tick()?;
+        if self.origins(node).any(|a| a == b) {
+            return Ok(true);
+        }
+        // Positions before the block may recur on the way: the attacker now
+        // holds one more piece.
+        if left < 2 || self.path[node..].contains(b) {
+            return Ok(false);
+        }
+        self.path.push(b.clone());
+        let (mut moves, blocks) = self.defenses(b);
+        let first_block = moves.len();
+        moves.extend(blocks);
+        let mut rest = vec![];
+        let mut any = false;
+        for (i, m) in moves.into_iter().enumerate() {
+            let next = b.apply(m);
+            let mut found = false;
+            if quiet(b, m) && !self.path[node..].contains(&next) {
+                self.path.push(next.clone());
+                for c in self.checks(&next) {
+                    if quiet(&next, c) && self.returns(&next.apply(c), node, limit - 2, left - 2)? {
+                        found = true;
+                        break;
+                    }
+                }
+                self.path.pop();
+            }
+            any |= found;
+            if !found {
+                rest.push((next, m, i >= first_block));
+            }
+        }
+        // Without any return this is a plain mate, which the caller tests.
+        let mut result = any;
+        for (next, m, block) in rest {
+            // Another block on the way back may be futile as well.
+            result = result
+                && (self.win(&next, limit - 1)?
+                    || block && self.capture(&next, m, limit - 2)?.is_some());
+        }
+        self.path.pop();
+        Ok(result)
+    }
+
+    // Quiet moves keep both hands, and each puts at most one piece in place.
+    fn near(&self, b: &Board, node: usize, left: u16) -> bool {
+        self.origins(node).any(|a| {
+            let mut off = [0; 2];
+            a.turn == b.turn
+                && a.hand_black == b.hand_black
+                && a.hand_white == b.hand_white
+                && a.squares.iter().zip(&b.squares).all(|(x, y)| match x {
+                    Some(p) if x != y => {
+                        let side = &mut off[usize::from(p.color == self.attacker)];
+                        *side += 1;
+                        *side <= left / 2
+                    }
+                    _ => true,
+                })
+        })
     }
 
     fn give_back(&self, after: &Board, capture: Move, child: &mut Board) {
@@ -107,47 +202,84 @@ impl Search {
     // Same rule as allowance(), as a bounded test that stops at the first
     // block that cannot be futile. Real defences are already covered by h.
     fn mid_win_v3(&mut self, b: &Board, real: &[Move], blocks: &[Move], h: u16) -> Step<bool> {
-        // The allowance so far and the last length searched for a raise.
         let mut state = None;
         for &m in blocks {
-            let child = b.apply(m);
-            if self.win(&child, h - 1)? {
+            if self.win(&b.apply(m), h - 1)? {
                 continue;
             }
-            let (mut d, mut w) = match state {
-                Some(s) => s,
-                None => {
-                    let d = if real.is_empty() {
-                        0
-                    } else if h == 2 {
-                        2
-                    } else {
-                        self.baseline(b, real, h)?
-                            .expect("real defences already covered")
-                    };
-                    (d, d)
-                }
-            };
-            let mut futile = self.capture(&child, m, d)?.is_some();
-            while !futile && w < h {
-                w += 2;
-                // The allowance never exceeds h, so the block must at least
-                // be futile there before the costliest length is searched.
-                if w == h && self.capture(&child, m, h)?.is_none() {
-                    break;
-                }
-                if self.raises(b, blocks, d, w)? {
-                    d = w;
-                    futile = w == h || self.capture(&child, m, d)?.is_some();
-                }
-            }
-            if !futile {
+            if !self.futile_v3(b, real, blocks, m, h, &mut state)? {
                 self.remember(b, m);
                 return Ok(false);
             }
-            state = Some((d, w));
         }
         Ok(true)
+    }
+
+    // Is block m, which outlasts h, futile at an allowance of at most h?
+    // The state is shared between the blocks of one node: the allowance so
+    // far and the last length searched for a raise.
+    fn futile_v3(
+        &mut self,
+        b: &Board,
+        real: &[Move],
+        blocks: &[Move],
+        m: Move,
+        h: u16,
+        state: &mut Option<(u16, u16)>,
+    ) -> Step<bool> {
+        let child = b.apply(m);
+        let (mut d, mut w) = match *state {
+            Some(s) => s,
+            None => {
+                let d = if real.is_empty() {
+                    0
+                } else if h == 2 {
+                    2
+                } else {
+                    self.baseline(b, real, h)?
+                        .expect("real defences already covered")
+                };
+                (d, d)
+            }
+        };
+        let mut futile = self.capture(&child, m, d)?.is_some();
+        while !futile && w < h {
+            w += 2;
+            // The allowance never exceeds h, so the block must at least
+            // be futile there before the costliest length is searched.
+            if w == h && self.capture(&child, m, h)?.is_none() {
+                break;
+            }
+            if self.raises(b, blocks, d, w)? {
+                d = w;
+                futile = w == h || self.capture(&child, m, d)?.is_some();
+            }
+        }
+        *state = Some((d, w));
+        Ok(futile)
+    }
+
+    /// Is block m, which outlasts h, skipped by the profile at node b?
+    pub(super) fn skips(
+        &mut self,
+        b: &Board,
+        real: &[Move],
+        blocks: &[Move],
+        m: Move,
+        h: u16,
+    ) -> Step<bool> {
+        if self.policy == Profile::MidV3 {
+            for &r in real {
+                if !self.win(&b.apply(r), h - 1)? {
+                    return Ok(false);
+                }
+            }
+            return self.futile_v3(b, real, blocks, m, h, &mut None);
+        }
+        match self.baseline(b, real, h)? {
+            Some(d) => Ok(self.capture(&b.apply(m), m, d)?.is_some()),
+            None => Ok(false),
+        }
     }
 
     // Does a block that is not futile at d last until w?
@@ -261,6 +393,7 @@ pub fn classify_profile(
     real.sort_by_cached_key(Move::to_usi);
     blocks.sort_by_cached_key(Move::to_usi);
     search.path.push(board.clone());
+    search.given = search.path.len();
     let allowance = search
         .allowance(&board, &real, &blocks, max - moves.len() as u16)
         .ok()

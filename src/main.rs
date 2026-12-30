@@ -297,8 +297,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let note = match v {
                 Verdict::Within => "Within　合駒を数えても基準手数以内".into(),
                 Verdict::Collapsed(c) => format!(
-                    "Collapsed capture={}　この王手で取れば残りの手数は基準以内",
-                    c.to_usi()
+                    "Collapsed capture={}　この王手で取れば残りの手数は基準以内{}",
+                    c.to_usi(),
+                    if policy == Profile::MidV3 {
+                        "か、前の局面に戻せる"
+                    } else {
+                        ""
+                    }
                 ),
                 Verdict::Extends => "Extends　基準手数では処理できない".into(),
                 Verdict::Unknown => "Unknown　未確定".into(),
@@ -346,21 +351,37 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             print_review(out, review)?;
             (overruns, visits)
         };
-        let mut remaining = budget.saturating_sub(visits);
-        for fork in overruns {
-            let (verdict, used) = ayazume::pvs::outlasts(&b, seq, fork, remaining, policy);
-            remaining -= used;
-            let result = match verdict {
+        // The enumeration of a long line rarely finishes. Keep a share for
+        // the replies already known to exceed it.
+        let spare = budget.saturating_sub(visits).max(budget / 4);
+        for judged in ayazume::pvs::judge(&b, seq, &overruns, spare, policy)? {
+            let result = match judged.outlasts {
                 Some(true) => "Outlasts",
                 Some(false) => "Collapsed",
                 None => "Unknown",
             };
+            let (ply, reply) = (judged.fork.0 + 1, judged.fork.1.to_usi());
             writeln!(
                 out,
-                "overrun-fork ply={} reply={} result={result} nodes={used}",
-                fork.0 + 1,
-                fork.1.to_usi()
+                "overrun-fork ply={ply} reply={reply} result={result} nodes={}",
+                judged.visits
             )?;
+            if judged.outlasts != Some(true) {
+                continue;
+            }
+            use ayazume::pvs::Longer;
+            let note = match judged.longer {
+                Some(Longer::Surplus) => {
+                    "over=2 surplus=Forced　2手長いが、攻方は必ず駒を余らせられる"
+                }
+                Some(Longer::Clean) => {
+                    "over=2 surplus=Avoidable　2手長く、玉方は駒を余らせない順を選べる"
+                }
+                Some(Longer::Futile) => "over=Futile　2手長い変化を基準にすれば省ける合駒",
+                Some(Longer::Beyond) => "over=Beyond2　2手を超えて長い",
+                None => "over=Unknown　未確定",
+            };
+            writeln!(out, "longer-fork ply={ply} reply={reply} {note}")?;
         }
         if promotions {
             let seeds = ayazume::pvs::promotion_seeds(&b, seq)?;

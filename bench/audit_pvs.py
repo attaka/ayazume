@@ -46,10 +46,18 @@ def score(output, pv, ref):
         raise ValueError('inconsistent fork diagnostics or outdated binary')
     overruns = re.findall(r'^overrun-fork ply=(\d+) reply=(\S+) result=(\w+) nodes=\d+$',
                           output, re.M)
-    if any(result == 'Outlasts' for _, _, result in overruns):
+    longer = {(ply, reply): kind for ply, reply, kind in re.findall(
+        r'^longer-fork ply=(\d+) reply=(\S+) (over=\w+(?: surplus=\w+)?)', output, re.M)}
+    kinds = [longer.get((i, m), '') for i, m, result in overruns if result == 'Outlasts']
+    # Two plies longer, but only with a piece left over. A block that is
+    # futile beside such a variation does not count on its own.
+    spare = 'over=2 surplus=Forced'
+    if any(kind not in (spare, 'over=Futile') for kind in kinds) or kinds and spare not in kinds:
         status = 'Outlasted'
     elif any(result == 'Unknown' for _, _, result in overruns):
         status = 'Undecided'
+    elif kinds:
+        status = 'LongerWithSurplus'
     elif ' '.join(ref) in lines:
         status = 'Included'
     elif len(pv) != len(ref):
@@ -75,7 +83,9 @@ def score(output, pv, ref):
                 divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
                 divergence_side=side, pv_move=pv_move, reference_move=reference_move,
                 total_upper=upper,
-                overruns=' '.join(f'{i}/{m}/{state}' for i, m, state in overruns))
+                overruns=' '.join(f'{i}/{m}/{state}' for i, m, state in overruns),
+                longer=' '.join(f'{i}/{m}/{kind.replace(" ", ",")}'
+                                for (i, m), kind in longer.items()))
 
 
 def main():
