@@ -60,6 +60,19 @@ fn print_review(
     Ok(())
 }
 
+fn write_equal_move(
+    out: &mut impl std::io::Write,
+    name: &str,
+    mv: &str,
+    r: &ayazume::variations::Reply,
+) -> std::io::Result<()> {
+    writeln!(
+        out,
+        "{name}={mv} clean_lines={} surplus_lines={} hidden_lines={}",
+        r.clean, r.surplus, r.hidden
+    )
+}
+
 fn write_diag(
     out: &mut impl std::io::Write,
     prefix: &str,
@@ -915,11 +928,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     prefix.join(" ")
                 )?;
                 for (m, r) in replies {
-                    writeln!(
-                        out,
-                        "reply={m} clean_lines={} surplus_lines={} hidden_lines={}",
-                        r.clean, r.surplus, r.hidden
-                    )?;
+                    write_equal_move(&mut out, "reply", &m, &r)?;
+                }
+            }
+            for (prefix, attack) in s.attacks() {
+                let clean = attack.moves.values().filter(|r| r.clean > 0).count();
+                writeln!(
+                    out,
+                    "equal_attacks={} clean_attacks={clean} promotion_only={} ply={} prefix={}",
+                    attack.moves.len(),
+                    attack.promotion_only,
+                    prefix.len() + 1,
+                    prefix.join(" ")
+                )?;
+                for (m, r) in attack.moves {
+                    write_equal_move(&mut out, "attack", &m, &r)?;
                 }
             }
             for l in s.lines {
