@@ -77,10 +77,12 @@ pub enum Profile {
     /// MidV1, but the recaptured piece goes back to the defender's hand
     /// before the allowance is tested. A gain the mate depends on is kept.
     MidV2,
+    /// MidV2, but a block that is not futile also raises the allowance.
+    MidV3,
 }
 impl Profile {
     pub(crate) fn is_mid(self) -> bool {
-        matches!(self, Profile::MidV1 | Profile::MidV2)
+        matches!(self, Profile::MidV1 | Profile::MidV2 | Profile::MidV3)
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,7 +474,7 @@ impl Search {
         }
         self.path.push(b.clone());
         // A free block/capture pair never decreases the attacker's total
-        // inventory (MidV2 returns the capture, leaving it unchanged). Each paid defender move can decrease it by at most
+        // inventory (MidV2/V3 return the capture, leaving it unchanged). Each paid defender move can decrease it by at most
         // one. Earlier boards below this floor cannot recur, even during
         // a zero-cost chain. Compare every remaining board exactly.
         let mid = self.policy.is_mid();
@@ -571,7 +573,10 @@ impl Search {
             Self::put_buf(&mut self.block_bufs, depth, blocks);
             return Ok(false);
         }
-        if self.policy.is_mid() && !real.is_empty() && !blocks.is_empty() {
+        if self.policy.is_mid()
+            && !blocks.is_empty()
+            && (!real.is_empty() || self.policy == Profile::MidV3)
+        {
             let result = self.mid_win(b, &real, &blocks, h);
             Self::put_buf(&mut self.real_bufs, depth, real);
             Self::put_buf(&mut self.block_bufs, depth, blocks);
@@ -620,7 +625,7 @@ impl Search {
         let mut kept = 0;
         for &m in &moves {
             let child = b.apply(m);
-            // Under MidV1/V2 a defender reply may be covered only by a
+            // Under a mid profile a defender reply may be covered only by a
             // zero-cost pair. Do not splice that pair into a displayed PV.
             if (attack || self.policy.is_mid()) && !self.win(&child, h - 1)? {
                 continue;
