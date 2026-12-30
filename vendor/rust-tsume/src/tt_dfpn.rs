@@ -4659,14 +4659,23 @@ mod tag_tests {
         // Dominance replacement for a disproven entry.
         tt.clear();
         verify_tags(&tt);
-        tt.store(dom_key, 8, false, h1, h0, INF, 0, 12, None, true, false);
-        verify_tags(&tt);
-        check_lookup_matches_scan(&tt, dom_key, 8, h1, h0, false);
-        tt.store(dom_key, 8, false, h0, h1, INF, 0, 13, None, true, false);
+        tt.store(dom_key, 8, false, h0, h1, INF, 0, 12, None, true, false);
         verify_tags(&tt);
         check_lookup_matches_scan(&tt, dom_key, 8, h0, h1, false);
+        tt.store(dom_key, 8, false, h1, h0, INF, 0, 13, None, true, false);
+        verify_tags(&tt);
         check_lookup_matches_scan(&tt, dom_key, 8, h1, h0, false);
+        check_lookup_matches_scan(&tt, dom_key, 8, h0, h1, false);
         check_lookup_matches_scan(&tt, dom_key, 8, h0, h0, false);
+        assert_eq!(tt.stored_entries(), 1);
+        let replaced = tt
+            .clusters
+            .iter()
+            .flatten()
+            .find(|e| e.valid())
+            .expect("replaced disproven entry must exist");
+        assert_eq!(replaced.hand_atk, h1);
+        assert_eq!(replaced.hand_def, h0);
 
         // Fill a cluster and force eviction with a ninth key.
         tt.clear();
