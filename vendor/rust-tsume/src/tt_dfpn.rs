@@ -10,8 +10,8 @@ use crate::control::{Control, StopReason};
 use crate::dfpn::{append_delayed_evasions, order_checking_moves, sat_add, INF};
 use crate::movegen::{
     adjacent_squares, any_evasion, attack_set, can_drop_interposition_of_kind, check_drop_kinds,
-    checking_moves, checking_moves_into, count_attackers_both, count_evasions, evasion_moves,
-    evasion_moves_into, interposition_drop_kinds, is_mated,
+    checking_moves, checking_moves_into, contact_mate, count_attackers_both, count_evasions,
+    evasion_moves, evasion_moves_into, interposition_drop_kinds, is_mated,
 };
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 use crate::proof::{
@@ -25,6 +25,11 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const EST_CLAMP: u32 = 1_000_000;
+/// What one more unsettled child adds to a proof or disproof number. The
+/// estimates of unseen positions differ by fractions of it.
+const UNIT: u32 = 8;
+/// How far a threshold exceeds the value it has to pass.
+const TH_STEP: u32 = UNIT / 2;
 pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
 
 /// Maximum recursion depth (in AND/OR node levels) for certificate
@@ -977,6 +982,27 @@ pub(crate) fn proof_def_cap_at_mated(board: &Board, cur_def: &[u8; 7]) -> [u8; 7
 fn packed_def_cap_at_mated(board: &Board, cur_def: u32) -> u32 {
     let kinds = interposition_drop_kinds(board);
     packed_set_open(PACKED_MAX_HAND, cur_def, kinds, PACKED_NO_HAND)
+}
+
+/// Initial `(pn, dn)` of the unseen position `child` after the check `mv`,
+/// which leaves `moves` replies and `squares` to interpose on. More replies
+/// make it harder to prove, and so does giving up the checking piece.
+fn estimate_check(
+    child: &Board,
+    mv: Move,
+    captured: Option<Piece>,
+    (moves, squares): (u32, u32),
+    def_color: Color,
+) -> (u32, u32) {
+    let pn = UNIT + UNIT * moves + UNIT / 2 * squares.min(2);
+    let counts = count_attackers_both(child, mv.to);
+    if counts[def_color.opp() as usize] + 1 > counts[def_color as usize] {
+        (pn, 2 * UNIT)
+    } else if captured.is_some() {
+        (pn + UNIT, UNIT)
+    } else {
+        (pn + 2 * UNIT, UNIT)
+    }
 }
 
 /// O(1) static df-pn+ initial `(pn, dn)` for a newly created AND child
@@ -2016,6 +2042,13 @@ impl TtSolver {
                     child.pn = 0;
                     child.dn = INF;
                     child.ph = Some(self.store_mated(board, atk_bits, def_bits));
+                } else if let Some(ph) = child_is_or
+                    .then(|| self.look_for_mate(board, atk_bits, def_bits))
+                    .flatten()
+                {
+                    child.pn = 0;
+                    child.dn = INF;
+                    child.ph = Some(ph);
                 } else {
                     let (pn, dn) = self.static_eval(board, mv, captured, evasions, was_king_move);
                     child.pn = pn.min(EST_CLAMP);
@@ -2028,8 +2061,7 @@ impl TtSolver {
     }
 
     /// Static `(pn, dn)` of the unseen position `child` reached by `mv`.
-    /// `evasions` counts the replies to a check. A check with few of them
-    /// is the cheaper one to prove, so they weigh on its pn.
+    /// `evasions` counts the replies to a check.
     #[inline]
     fn static_eval(
         &mut self,
@@ -2041,11 +2073,12 @@ impl TtSolver {
     ) -> (u32, u32) {
         let def_color = self.attacker_color.opp();
         let t_est = self.profile_est.then(Instant::now);
-        let estimate = if let Some((moves, squares)) = evasions {
-            let (pn, dn) = static_eval_and_post(child, mv, captured, def_color);
-            (pn + 2 * moves + squares.min(2), dn)
+        let estimate = if let Some(evasions) = evasions {
+            estimate_check(child, mv, captured, evasions, def_color)
         } else {
-            static_eval_or_post(child, mv, captured, was_king_move, def_color)
+            // This one counts in units of 2.
+            let (pn, dn) = static_eval_or_post(child, mv, captured, was_king_move, def_color);
+            (UNIT / 2 * pn, UNIT / 2 * dn)
         };
         if let Some(t0) = t_est {
             self.est_calls += 1;
@@ -2093,6 +2126,43 @@ impl TtSolver {
         self.path.pop();
         self.path_counts[(bh & 255) as usize] -= 1;
         res
+    }
+
+    /// Look for a mate in one at the attacker node `board`. Record it and
+    /// return the node's proof hands.
+    fn look_for_mate(
+        &mut self,
+        board: &mut Board,
+        atk_bits: u32,
+        def_bits: u32,
+    ) -> Option<HandPair> {
+        let mv = contact_mate(board)?;
+        let captured = mv.from.and(board.squares[mv.to as usize]);
+        let undo = board.make_move(mv);
+        let mated_atk = pack_hand(board.hand(self.attacker_color));
+        let mated_def = pack_hand(board.hand(self.attacker_color.opp()));
+        let (atk, def) = self.store_mated(board, mated_atk, mated_def);
+        board.unmake_move(mv, undo);
+        let proof_hand = (adjust_packed_hand_back(atk, mv, captured), def);
+        let stored = if self.use_dominance {
+            proof_hand
+        } else {
+            (atk_bits, def_bits)
+        };
+        self.tt.store(
+            board.board_hash,
+            board.board_hash2,
+            true,
+            stored.0,
+            stored.1,
+            0,
+            INF,
+            1,
+            Some(mv),
+            self.use_dominance,
+            false,
+        );
+        Some(proof_hand)
     }
 
     /// Record the checkmated defender node `board` and return its proof
@@ -2304,7 +2374,6 @@ impl TtSolver {
             // two lowest keys `(min1_val, min1_idx, min2_val)` needed to
             // reconstruct `second_val` identically to the multi-pass loop.
             let mut mc_k = 0u32;
-            let mut mc_defer_pen = 0u32;
             let mut best_i: Option<usize> = None;
             let mut best_key = INF;
             let mut min1_val = INF;
@@ -2367,21 +2436,15 @@ impl TtSolver {
                     if mc_k == 0 {
                         0
                     } else {
-                        sat_add(dn_max, mc_k - 1)
+                        sat_add(dn_max, UNIT * (mc_k - 1))
                     }
                 } else {
                     dn_sum
                 };
                 (pn_min, dn_agg, winner)
             } else {
-                let defer_pen = if deferred_remaining > 0 {
-                    (deferred_remaining as u32).div_ceil(8)
-                } else {
-                    0
-                };
-                mc_defer_pen = defer_pen;
                 let mut dn_min = INF;
-                let mut pn_sum = defer_pen;
+                let mut pn_sum = 0u32;
                 let mut pn_max = 0u32;
                 let mut clear_refute = None;
                 let mut any_refute = None;
@@ -2438,16 +2501,20 @@ impl TtSolver {
                 if deferred_remaining > 0 && dn_min == INF {
                     dn_min = 1;
                 }
-                let pn_agg = if self.agg_maxcount {
-                    let agg = if mc_k == 0 {
+                let mut pn_agg = if self.agg_maxcount {
+                    if mc_k == 0 {
                         0
                     } else {
-                        sat_add(pn_max, mc_k - 1)
-                    };
-                    sat_add(defer_pen, agg)
+                        sat_add(pn_max, UNIT * (mc_k - 1))
+                    }
                 } else {
                     pn_sum
                 };
+                // The replies still waiting usually fall with the ones before
+                // them, so they do not count. They only keep the node open.
+                if deferred_remaining > 0 {
+                    pn_agg = pn_agg.max(1);
+                }
                 (pn_agg, dn_min, clear_refute.or(any_refute))
             };
 
@@ -2616,11 +2683,11 @@ impl TtSolver {
                     && dn_n < INF
                 {
                     if pn_n >= thpn && thpn < INF {
-                        thpn = sat_add(pn_n, 1);
+                        thpn = sat_add(pn_n, TH_STEP);
                         tca_raised = true;
                     }
                     if dn_n >= thdn && thdn < INF {
-                        thdn = sat_add(dn_n, 1);
+                        thdn = sat_add(dn_n, TH_STEP);
                         tca_raised = true;
                     }
                 }
@@ -2673,9 +2740,9 @@ impl TtSolver {
                 let b = &self.child_arena[best_slot];
                 (b.pn, b.dn, b.mv, [b.hash, b.board_hash, b.board_hash2])
             };
-            // Under max+count aggregation (`agg = max(live) + (#live - 1)`),
+            // Under max+count aggregation (`agg = max(live) + UNIT * (#live - 1)`),
             // the exact threshold at which `best_i` pushes the parent aggregate
-            // to `th` is `th - defer_pen - (#live - 1)`, rather than the sum
+            // to `th` is `th - UNIT * (#live - 1)`, rather than the sum
             // inversion `th - agg + child_val` which prematurely cuts off
             // children whose value is smaller than the current max.
             let (thpn_c, thdn_c) = if is_or {
@@ -2683,24 +2750,23 @@ impl TtSolver {
                     if thdn >= INF {
                         INF
                     } else {
-                        thdn.saturating_sub(mc_k.saturating_sub(1))
+                        thdn.saturating_sub(UNIT * mc_k.saturating_sub(1))
                     }
                 } else {
                     sat_add(thdn.saturating_sub(dn_n), bdn)
                 };
-                (thpn.min(sat_add(second_val, 1)), thdn_child)
+                (thpn.min(sat_add(second_val, TH_STEP)), thdn_child)
             } else {
                 let thpn_child = if self.agg_maxcount {
                     if thpn >= INF {
                         INF
                     } else {
-                        thpn.saturating_sub(mc_defer_pen)
-                            .saturating_sub(mc_k.saturating_sub(1))
+                        thpn.saturating_sub(UNIT * mc_k.saturating_sub(1))
                     }
                 } else {
                     sat_add(thpn.saturating_sub(pn_n), bpn)
                 };
-                (thpn_child, thdn.min(sat_add(second_val, 1)))
+                (thpn_child, thdn.min(sat_add(second_val, TH_STEP)))
             };
 
             if self.agg_maxcount {
