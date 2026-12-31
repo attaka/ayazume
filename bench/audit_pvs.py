@@ -85,6 +85,10 @@ def score(output, pv, ref):
         status = 'Absent'
     else:
         status = 'Undecided'
+    target = attack[1] if attack else ''
+    included = status == 'Included'
+    if status in ('Included', 'OtherAttack') and target == 'Shorter':
+        status = 'NonMinimal'
     first = first_difference(pv, ref)
     side = pv_move = reference_move = upper = ''
     if first is not None:
@@ -100,7 +104,8 @@ def score(output, pv, ref):
                          and reference_move == m), ('', ''))
     return dict(status=status, enumeration=header[1], count=count, twins=len(twins),
                 unresolved=unresolved, pending=len(pending), others=len(others),
-                target_state=attack[1] if attack else '', others_state=attack[4] if attack else '',
+                included=included, shortest_match=(included and target == 'Least') if target else None,
+                target_state=target, others_state=attack[4] if attack else '',
                 divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
                 divergence_side=side, pv_move=pv_move, reference_move=reference_move,
                 total_upper=upper,
@@ -144,6 +149,14 @@ def main():
         writer.writeheader()
         writer.writerows(rows)
     print(Counter(r['status'] for r in rows))
+    attempted = sum(r['status'] != 'NotRun' for r in rows)
+    if attempted:
+        for metric in ('included', 'shortest_match'):
+            if metric == 'shortest_match' and not any(r.get('target_state') for r in rows):
+                print('shortest_match=Unavailable')
+                continue
+            hits = sum(bool(r.get(metric)) for r in rows)
+            print(f'{metric}={hits}/{attempted} ({hits / attempted:.1%})')
 
 
 if __name__ == '__main__':

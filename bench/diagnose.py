@@ -9,7 +9,7 @@ import sys
 RELEASE = Path(__file__).resolve().parents[1] / 'target/release'
 
 
-def diagnose(seed, ref, lines, complete, frames=(), ref_frames=()):
+def diagnose(seed, ref, lines, complete, frames=(), ref_frames=(), *, surplus=None):
     """Use 1-based ply numbers. A replay transposition concerns these lines only."""
     first = next((i for i, (a, b) in enumerate(zip(seed, ref), 1) if a != b), None)
     if not first and len(seed) != len(ref):
@@ -19,8 +19,10 @@ def diagnose(seed, ref, lines, complete, frames=(), ref_frames=()):
         reason = 'included'
     elif len(seed) != len(ref):
         reason = 'length'
-    elif first is None:
+    elif first is None and complete and surplus:
         reason = 'surplus'
+    elif first is None:
+        reason = 'excluded' if complete else 'pending'
     elif first % 2:
         reason = 'attack'
         a, b = seed[first - 1], ref[first - 1]
@@ -76,7 +78,8 @@ def main():
         frames, other = replay(sfen, seed), replay(start, ref)
         if frames[0] != other[0]:
             raise ValueError(f'{key}: different initial positions')
-        result = diagnose(seed, ref, lines + twins, complete, frames, other)
+        result = diagnose(seed, ref, lines + twins, complete, frames, other,
+                          surplus=row.get('surplus'))
         result.update(id=key, plies=len(seed), reference_plies=len(ref),
                       count=len(lines), twins=len(twins), complete=complete, nodes=nodes,
                       profile='TailV1' if args.tail else 'MidV1')

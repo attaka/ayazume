@@ -243,7 +243,7 @@ python3 bench/diagnose.py refs.json --nodes 2000000 --tail < survey.jsonl
 
 - included は全手一致。探索未完でも見つかった一致は確定できる。
 - length は手数違い。attack は最初の相違が攻方で、final_promotion は最終手だけの成・不成違い。いずれも今回の基準候補からの変同集合の対象外。rejoin は本譜上で同じ局面に合流する手数であり、すべての応手に対する同等性は示さない。
-- surplus は基準候補そのものに駒余りがある場合。excluded は玉方から分かれた同手数の手順が列挙完了後にもない場合。pending は探索未完で未確定、missing は比較材料不足。
+- surplus は列挙完了後に代表と作意が同じで、測定記録に駒余りがある場合。excluded は同手数の手順が列挙完了後にもなく、駒余りを確認できない場合。pending は探索未完で未確定、missing は比較材料不足。
 
 保存済み候補を使った看寿賞26作の観測では、再測定がある作品では再測定を採用し、各200万ノードで作意を含む作品は TailV1 が15作、MidV1 が16作。MidV1 で全分岐の列挙を完了したのは９作。初形から別途調べた z147 は７手で駒余りなし４通り、z177 は７手で２通り。これは対象作品と基準候補を固定した観測で、看寿賞全体の正答率ではない。
 
@@ -370,6 +370,9 @@ python3 bench/audit_pvs.py refs.json audit.csv results/attempts.csv --nodes 5000
 
 初形と保存済み代表を照合し、各代表から MidV1、レベル3で変同を列挙する。`--exact` を付けると MidV3 の探索で列挙する。作意手順はエンジンに渡さない。複数の attempts.csv がある場合は左から読み、各作品の最後の取得済み候補を使う。証明木を使わない再列挙なので、証明木を渡した場合と予算配分は異なる。
 
+集計の分母は試行済みの作品数（NoProposal を含み、NotRun を除く）。`included` は延長判定を通った玉方の集合への作意包含、`shortest_match` はそのうち `--exact` で `target_state=Least` を証明した件数。Open や最短性の検査がない場合は最短一致に加えない。
+
+- NonMinimal は作意が集合または攻方の別手にあり、より短い詰みも確認された場合。玉方の集合への包含は CSV の `included` 列で確認できる。
 - Included は列挙された集合に作意が存在する。列挙途中でも照合可能。作意が `pvs-twin` にある場合も含む。
 - OtherAttack は作意が `pvs-other`（攻方の別手）にある。Pending は作意が `pending-line` にあり、代表手順の応手の検査が残っている。
 - Undecided は手数が一致して列挙未完。Absent は同手数で列挙完了後も集合にない。

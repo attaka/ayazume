@@ -10,7 +10,9 @@ class Diagnosis(unittest.TestCase):
         self.assertEqual(diagnose(s, r, [], False)['reason'], 'pending')
         self.assertEqual(diagnose(s, r, [], True)['reason'], 'excluded')
         self.assertEqual(diagnose(s, r + ['d', 'e'], [], False)['reason'], 'length')
-        self.assertEqual(diagnose(s, s, [], False)['reason'], 'surplus')
+        self.assertEqual(diagnose(s, s, [], False)['reason'], 'pending')
+        self.assertEqual(diagnose(s, s, [], True, surplus=0)['reason'], 'excluded')
+        self.assertEqual(diagnose(s, s, [], True, surplus=1)['reason'], 'surplus')
 
     def test_attack_is_outside_even_on_cutoff(self):
         s, r = ['a', 'b', 'c'], ['a+', 'b', 'c']
