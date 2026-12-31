@@ -624,7 +624,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some((nodes, limit)) = retry {
         if full.as_ref().and_then(|m| m.proposal.as_ref()).is_none() {
             let first_diag = diag.clone();
-            let (extra, retry_d) = if proof_first {
+            let wide = !auto_nodes
+                && nodes <= budget
+                && first_diag
+                    .as_ref()
+                    .is_some_and(|d| d.reason == "NodeBudget");
+            let (extra, retry_d) = if wide {
+                compose::retry_wide(&b, nodes, !eager, limit, check, proof_first)
+            } else if proof_first {
                 compose::derive_proof_first(&b, nodes, !eager, (limit, 0), check, false)
             } else {
                 compose::derive_diagnosed(&b, nodes, !eager, limit, check)
@@ -636,7 +643,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             writeln!(
                 out,
-                "retry_nodes={nodes} retry_ms={limit} retry_recovered={recovered}"
+                "retry_nodes={nodes} retry_ms={limit} retry_recovered={recovered} retry_wide={wide}"
             )?;
             if let Some(d) = &first_diag {
                 write_diag(&mut out, "first", d)?;

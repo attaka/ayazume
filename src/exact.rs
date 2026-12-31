@@ -9,7 +9,7 @@ use rust_tsume::{
     board::{file_of, make_sq, rank_of, MoveUndo, Square},
     movegen::{
         attackers_of, captures_on, checking_moves_into, count_evasions, evasion_moves_into,
-        in_check, is_attacked,
+        in_check, is_attacked, CheckView,
     },
     piece::PieceKind,
     proof::{ProofDag, ProofDagNode, ProofId},
@@ -1718,7 +1718,16 @@ impl Exact {
         }
         if h == 1 {
             let mut res = LOST;
+            // A flight or capture rules out mate even under the block
+            // conventions. Only the remaining checks need a child position.
+            let view = CheckView::new(b);
             for &m in &moves {
+                if let Some(v) = &view {
+                    let ((real, _), _) = v.replies(b, m);
+                    if real > 0 {
+                        continue;
+                    }
+                }
                 let undo = b.make_move(m);
                 let won = self.finished(b);
                 b.unmake_move(m, undo);
@@ -1751,6 +1760,11 @@ impl Exact {
             c.res = self
                 .look(c.key, h - 1)
                 .unwrap_or_else(|| self.guess(b, c.mv, c.key));
+            if c.res.pn == 0 {
+                let win = c.res;
+                self.children.push(kids);
+                return Ok(win);
+            }
         }
         let res = loop {
             let (mut best, mut second) = (None::<usize>, INF);

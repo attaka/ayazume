@@ -231,7 +231,7 @@ pub fn derive_diagnosed(
         staged,
         (ms, 0),
         alternatives,
-        false,
+        Run::Fixed,
         SolveMode::Full,
     )
 }
@@ -252,7 +252,7 @@ pub fn derive_diagnosed_auto(
         staged,
         (ms, 0),
         alternatives,
-        true,
+        Run::Timed,
         SolveMode::Full,
     )
 }
@@ -274,8 +274,39 @@ pub fn derive_proof_first(
         staged,
         (ms, more_ms),
         alternatives,
-        auto_nodes,
+        if auto_nodes { Run::Timed } else { Run::Fixed },
         SolveMode::ProofDagOnly,
+    )
+}
+
+enum Run {
+    Fixed,
+    Timed,
+    WideRetry,
+}
+
+/// Avoid repeating an exhausted fixed-budget search with identical thresholds.
+pub fn retry_wide(
+    root: &Board,
+    budget: u64,
+    staged: bool,
+    ms: u32,
+    alternatives: u64,
+    proof_first: bool,
+) -> (Option<Mate>, Diagnosis) {
+    let mode = if proof_first {
+        SolveMode::ProofDagOnly
+    } else {
+        SolveMode::Full
+    };
+    derive_diagnosed_inner(
+        root,
+        budget,
+        staged,
+        (ms, 0),
+        alternatives,
+        Run::WideRetry,
+        mode,
     )
 }
 
@@ -285,7 +316,7 @@ fn derive_diagnosed_inner(
     staged: bool,
     (ms, more_ms): (u32, u32),
     alternatives: u64,
-    auto_nodes: bool,
+    run: Run,
     mode: SolveMode,
 ) -> (Option<Mate>, Diagnosis) {
     let started = Instant::now();
@@ -296,9 +327,14 @@ fn derive_diagnosed_inner(
         return (None, d);
     }
     let deadline = started + Duration::from_millis(u64::from(ms) + u64::from(more_ms));
-    let stage_budget = if auto_nodes { u64::MAX } else { budget };
+    let stage_budget = if matches!(run, Run::Timed) {
+        u64::MAX
+    } else {
+        budget
+    };
     let mut solver = DfpnSolver::new(stage_budget);
     solver.set_use_tt_engine(true);
+    solver.set_wide_retry(matches!(run, Run::WideRetry));
     solver.set_solve_mode(mode);
     solver.set_delayed_interpositions(staged);
     solver.set_cancellation(None, Some(deadline));

@@ -439,3 +439,32 @@ fn z189_escape_does_not_imply_a_longer_mate() {
         assert!(log.contains("longer-fork ply=2 reply=3i2i over=Beyond2　指定手数に2手足しても詰みを強制できない"), "{log}");
     }
 }
+
+#[test]
+fn same_budget_retry_does_not_repeat_the_exhausted_tree() {
+    // z056 reaches a verified strict proof only with the wider margin here.
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .env("RT_TT_MB", "64")
+        .args([
+            "4+B2n1/8k/9/6ppB/9/7P1/9/9/9 b 2R4g4s3n4l15p 1",
+            "--proof-first",
+            "--pvs",
+            "--nodes",
+            "14000",
+            "--ms",
+            "60000",
+            "--retry",
+            "14000",
+            "60000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(log.contains("first_reason=NodeBudget"), "{log}");
+    assert!(
+        log.contains("retry_recovered=true retry_wide=true"),
+        "{log}"
+    );
+    assert!(log.contains("retry_verify=Ok"), "{log}");
+}
