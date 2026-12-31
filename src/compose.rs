@@ -229,7 +229,7 @@ pub fn derive_diagnosed(
         root,
         budget,
         staged,
-        ms,
+        (ms, 0),
         alternatives,
         false,
         SolveMode::Full,
@@ -250,7 +250,7 @@ pub fn derive_diagnosed_auto(
         root,
         budget,
         staged,
-        ms,
+        (ms, 0),
         alternatives,
         true,
         SolveMode::Full,
@@ -258,11 +258,13 @@ pub fn derive_diagnosed_auto(
 }
 
 /// Stop after the verified strategy and its witness, before optional PV refinement.
+///
+/// A search that has found nothing after `ms` goes on for up to `more_ms`.
 pub fn derive_proof_first(
     root: &Board,
     budget: u64,
     staged: bool,
-    ms: u32,
+    (ms, more_ms): (u32, u32),
     alternatives: u64,
     auto_nodes: bool,
 ) -> (Option<Mate>, Diagnosis) {
@@ -270,7 +272,7 @@ pub fn derive_proof_first(
         root,
         budget,
         staged,
-        ms,
+        (ms, more_ms),
         alternatives,
         auto_nodes,
         SolveMode::ProofDagOnly,
@@ -281,7 +283,7 @@ fn derive_diagnosed_inner(
     root: &Board,
     budget: u64,
     staged: bool,
-    ms: u32,
+    (ms, more_ms): (u32, u32),
     alternatives: u64,
     auto_nodes: bool,
     mode: SolveMode,
@@ -293,7 +295,7 @@ fn derive_diagnosed_inner(
         d.elapsed_ms = started.elapsed().as_millis();
         return (None, d);
     }
-    let deadline = started + Duration::from_millis(ms.into());
+    let deadline = started + Duration::from_millis(u64::from(ms) + u64::from(more_ms));
     let stage_budget = if auto_nodes { u64::MAX } else { budget };
     let mut solver = DfpnSolver::new(stage_budget);
     solver.set_use_tt_engine(true);
@@ -546,22 +548,32 @@ pub struct Settled {
 /// place of the proposal. A strict mate, which stays as it is, bounds the
 /// length and lends its lengths to the search. Without a shorter line only
 /// the choice among equal checks is changed.
+///
+/// Finding the length may take `length_ms`, and taking the line and
+/// replaying it `ms` each.
 pub fn settle(
     root: &Board,
     exact: &mut crate::exact::Exact,
     proposal: &mut Option<Proposal>,
     strict: Option<&ProofDag>,
-    ms: u32,
+    (length_ms, ms): (u32, u32),
     check: u64,
 ) -> Settled {
     const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
     const DEFEND_NODES: u64 = 16_000_000;
+    const NO_MOVE: Move = Move {
+        from: None,
+        to: 0,
+        promote: false,
+        drop_kind: None,
+    };
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
-    exact.allow(u64::MAX, Some(Instant::now() + time));
+    let length_time = Duration::from_millis(length_ms.into());
+    exact.allow(u64::MAX, Some(Instant::now() + length_time));
     const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
     let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
     let (length, done) = exact.minimize(root, upper, old.len() as u16);
@@ -580,12 +592,15 @@ pub fn settle(
         let n = usize::from(n);
         clean && (n == old.len() || n > old.len() && !done) && !outlasted(exact, &old)
     });
+    // Which strict mate came first must not decide among equal replies.
+    let attack: Vec<Move> = (old.iter().enumerate())
+        .map(|(i, &m)| if i % 2 == 0 { m } else { NO_MOVE })
+        .collect();
     let line = length
-        .filter(|_| !stands)
-        .and_then(|n| {
-            exact
-                .line(root, n, &old, LINE_NODES)
-                .or_else(|| exact.conceded(root, n, &old, LINE_NODES))
+        .and_then(|n| match stands {
+            true => exact.line(root, n, &attack, LINE_NODES),
+            false => (exact.line(root, n, &old, LINE_NODES))
+                .or_else(|| exact.conceded(root, n, &old, LINE_NODES)),
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {

@@ -451,6 +451,31 @@ fn z003_finds_and_keeps_the_official_line() {
 }
 
 #[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn time_for_the_length_goes_to_a_search_that_has_found_nothing() {
+    // z005: the main search needs several times these 200 ms.
+    let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            "+P+n1g1+Pp+P1/2gg+p+s+pLn/1gppP1S+Pp/1+s+PPSPPPk/N1L2N+PL1/6L1+P/9/9/9 b 2r2b 1",
+            "--proposal-only",
+            "--auto-nodes",
+            "--proof-first",
+            "--nodes",
+            "2000000",
+            "--ms",
+            "200",
+            "--exact-ms",
+            "5000",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let log = String::from_utf8(out.stdout).unwrap();
+    assert!(log.contains("proposal_search=Mate"), "{log}");
+    assert!(log.contains("proposal=Replayed plies=103"), "{log}");
+}
+
+#[test]
 fn clean_path_is_not_shortened_past_a_longer_defence() {
     // z082: the proof also contains a clean 7-ply path, but a defence
     // before its end lasts until the published 9 plies.

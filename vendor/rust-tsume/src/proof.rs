@@ -26,12 +26,12 @@ use crate::movegen::{
     any_evasion, can_drop_interposition_of_kind, checking_moves, evasion_moves, in_check,
     legal_moves,
 };
-use crate::piece::{Color, HandKind, Piece, PieceKind};
+use crate::piece::{Color, HandKind, Piece};
 use crate::tt_dfpn::{
     adjust_atk_hand_back_or, adjust_def_hand_back_and, hand_geq, pack_hand, unpack_hand, MAX_HAND,
 };
 use std::collections::{HashMap, HashSet};
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -735,6 +735,36 @@ impl ProofDag {
     }
 }
 
+/// Hasher for the position keys below, which bring a good hash along.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct KeyHasher(u64);
+
+impl Hasher for KeyHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.write_u64(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(23) ^ v).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+
+pub(crate) type KeyMap<K, V> = HashMap<K, V, BuildHasherDefault<KeyHasher>>;
+pub(crate) type KeySet<K> = HashSet<K, BuildHasherDefault<KeyHasher>>;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ExactBoardKey {
     hash: u64,
@@ -780,6 +810,21 @@ impl ExactBoardKey {
         }
     }
 
+    /// [`Self::from_board`] for a board that only `make_move` and
+    /// `unmake_move` have changed since [`Board::rehash`], so that its
+    /// stored hash is the true one.
+    #[inline]
+    pub(crate) fn from_replay(b: &Board) -> Self {
+        debug_assert_eq!(b.hash, b.compute_hash());
+        Self {
+            hash: b.hash,
+            squares: b.squares,
+            hand_black: b.hand_black,
+            hand_white: b.hand_white,
+            turn: b.turn,
+        }
+    }
+
     /// Board-only hash pair of the keyed position (same values as
     /// `Board::compute_board_hashes`); used when seeding the BoundedTtDfpn
     /// transposition table from `SharedBounds`.
@@ -793,6 +838,24 @@ impl ExactBoardKey {
 
     pub(crate) fn hand_white(&self) -> &[u8; 7] {
         &self.hand_white
+    }
+
+    /// Whether this is the position `other` or one with the same board and
+    /// side to move where the attacker holds at least as much and the
+    /// defender at most. Then a mate from `other` also works from here: the
+    /// attacker has every move of it, and the defender no reply that it does
+    /// not meet. Whether a pawn dropped with check mates does not depend on
+    /// the hands, since nothing can be put in between.
+    pub(crate) fn covers(&self, other: &Self, attacker: Color) -> bool {
+        let more = |a: &[u8; 7], b: &[u8; 7]| a.iter().zip(b).all(|(a, b)| a >= b);
+        let (atk, def) = match attacker {
+            Color::Black => ((self, other), (other, self)),
+            Color::White => ((other, self), (self, other)),
+        };
+        self.turn == other.turn
+            && self.squares == other.squares
+            && more(&atk.0.hand_black, &atk.1.hand_black)
+            && more(&def.0.hand_white, &def.1.hand_white)
     }
 
     pub(crate) fn turn(&self) -> Color {
@@ -846,8 +909,14 @@ fn is_defend_mated(board: &Board, attacker: Color) -> bool {
 pub(crate) struct BoardCoreKey {
     bh1: u64,
     bh2: u64,
-    squares: [Option<Piece>; 81],
+    squares: [u8; 81],
     turn: Color,
+}
+
+/// One byte for each content of a square.
+#[inline]
+fn square_codes(squares: &[Option<Piece>; 81]) -> [u8; 81] {
+    squares.map(|p| p.map_or(0, |p| 1 + 2 * p.kind as u8 + p.color as u8))
 }
 
 impl BoardCoreKey {
@@ -869,7 +938,21 @@ impl BoardCoreKey {
         Self {
             bh1,
             bh2,
-            squares: b.squares,
+            squares: square_codes(&b.squares),
+            turn: b.turn,
+        }
+    }
+
+    /// [`Self::from_board`] for a board that only `make_move` and
+    /// `unmake_move` have changed since [`Board::rehash`], so that its
+    /// stored hashes are the true ones.
+    #[inline]
+    pub(crate) fn from_replay(b: &Board) -> Self {
+        debug_assert_eq!((b.board_hash, b.board_hash2), b.compute_board_hashes());
+        Self {
+            bh1: b.board_hash,
+            bh2: b.board_hash2,
+            squares: square_codes(&b.squares),
             turn: b.turn,
         }
     }
@@ -1771,7 +1854,9 @@ pub fn verify_proof_dag_covering(
 }
 
 type StrictVerifyEntry = (StrictHandEnvelope, MateValue, Option<(Move, ProofId)>);
-type StrictVerifyOkMap = HashMap<(ProofId, BoardCoreKey), Vec<StrictVerifyEntry>>;
+type StrictVerifyOkMap = KeyMap<(ProofId, BoardCoreKey), Vec<StrictVerifyEntry>>;
+/// Steps of positions that `StrictVerifyOkMap` has no room for.
+type StrictVerifyStepMap = KeyMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>;
 
 const MAX_DAG_HINTS: usize = 32_768;
 
@@ -1781,10 +1866,10 @@ fn strict_verify_lookup(
     id: ProofId,
     attacker: Color,
     ok_memo: &StrictVerifyOkMap,
-    fail_memo: &HashSet<(ProofId, ExactBoardKey)>,
+    fail_memo: &KeySet<(ProofId, ExactBoardKey)>,
 ) -> Option<Option<(StrictHandEnvelope, MateValue)>> {
     if hands_within_standard_bounds(board) {
-        let core_key = (id, BoardCoreKey::from_board(board));
+        let core_key = (id, BoardCoreKey::from_replay(board));
         let cur_atk = pack_hand(board.hand(attacker));
         let cur_def = pack_hand(board.hand(attacker.opp()));
         if let Some(entries) = ok_memo.get(&core_key) {
@@ -1795,7 +1880,7 @@ fn strict_verify_lookup(
             }
         }
     }
-    if !fail_memo.is_empty() && fail_memo.contains(&(id, ExactBoardKey::from_board(board))) {
+    if !fail_memo.is_empty() && fail_memo.contains(&(id, ExactBoardKey::from_replay(board))) {
         return Some(None);
     }
     None
@@ -1807,21 +1892,21 @@ fn strict_verify_store_ok(
     id: ProofId,
     entry: StrictVerifyEntry,
     ok_memo: &mut StrictVerifyOkMap,
-    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
+    overflow_steps: &mut StrictVerifyStepMap,
 ) {
     if !hands_within_standard_bounds(board) {
-        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
+        overflow_steps.insert((id, ExactBoardKey::from_replay(board)), entry.2);
         return;
     }
     let slot = ok_memo
-        .entry((id, BoardCoreKey::from_board(board)))
+        .entry((id, BoardCoreKey::from_replay(board)))
         .or_default();
     if slot.len() < 16 {
         slot.push(entry);
     } else {
         // Audit P1: never lose PV reconstruction steps when >16 distinct
         // envelopes collide on one `(ProofId, BoardCoreKey)`.
-        overflow_steps.insert((id, ExactBoardKey::from_board(board)), entry.2);
+        overflow_steps.insert((id, ExactBoardKey::from_replay(board)), entry.2);
     }
 }
 
@@ -1833,8 +1918,8 @@ fn verify_dag_strict_rec(
     attacker: Color,
     visiting: &mut [bool],
     ok_memo: &mut StrictVerifyOkMap,
-    fail_memo: &mut HashSet<(ProofId, ExactBoardKey)>,
-    overflow_steps: &mut HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>>,
+    fail_memo: &mut KeySet<(ProofId, ExactBoardKey)>,
+    overflow_steps: &mut StrictVerifyStepMap,
     mut hints: Option<&mut HashMap<ExactBoardKey, DagNodeHint>>,
     ctl: &mut Control,
     depth: usize,
@@ -1852,7 +1937,6 @@ fn verify_dag_strict_rec(
     if let Some(hit) = strict_verify_lookup(board, id, attacker, ok_memo, fail_memo) {
         return Ok(hit);
     }
-    let bkey = ExactBoardKey::from_board(board);
     let cap_before = *depth_capped;
     visiting[idx] = true;
     let computed: Result<Option<StrictVerifyEntry>, StopReason> = match &dag.nodes[idx] {
@@ -1987,6 +2071,7 @@ fn verify_dag_strict_rec(
     let val = computed?;
     if let (Some((_, mate_val, next_step)), Some(hmap)) = (val, hints) {
         let ub = mate_val.plies;
+        let bkey = ExactBoardKey::from_replay(board);
         if hmap.len() < MAX_DAG_HINTS || hmap.contains_key(&bkey) {
             let attack_move = match &dag.nodes[idx] {
                 ProofDagNode::Attack { .. } => next_step.map(|(mv, _)| mv),
@@ -2019,7 +2104,7 @@ fn verify_dag_strict_rec(
         }
         None => {
             if *depth_capped == cap_before {
-                fail_memo.insert((id, bkey));
+                fail_memo.insert((id, ExactBoardKey::from_replay(board)));
             }
             Ok(None)
         }
@@ -2035,11 +2120,11 @@ fn verify_dag_strict_impl(
 ) -> Result<Option<VerifiedProof>, StopReason> {
     let start_nodes = ctl.nodes_used();
     let mut visiting = vec![false; dag.nodes.len()];
-    let mut ok_memo: StrictVerifyOkMap = HashMap::new();
-    let mut fail_memo: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
-    let mut overflow_steps: HashMap<(ProofId, ExactBoardKey), Option<(Move, ProofId)>> =
-        HashMap::new();
+    let mut ok_memo = StrictVerifyOkMap::default();
+    let mut fail_memo: KeySet<(ProofId, ExactBoardKey)> = KeySet::default();
+    let mut overflow_steps = StrictVerifyStepMap::default();
     let mut work = board.clone();
+    work.rehash();
     let mut depth_capped = false;
     let Some((_, value)) = verify_dag_strict_rec(
         &mut work,
@@ -2060,11 +2145,11 @@ fn verify_dag_strict_impl(
     };
     let upper_bound = value.plies;
     let mut pv = Vec::with_capacity(upper_bound);
-    let mut cur_board = board.clone();
+    let mut cur_board = work;
     let mut cur_id = dag.root;
     while pv.len() <= upper_bound {
         let next_step = if hands_within_standard_bounds(&cur_board) {
-            let core_key = (cur_id, BoardCoreKey::from_board(&cur_board));
+            let core_key = (cur_id, BoardCoreKey::from_replay(&cur_board));
             let cur_atk = pack_hand(cur_board.hand(attacker));
             let cur_def = pack_hand(cur_board.hand(attacker.opp()));
             ok_memo
@@ -2077,13 +2162,13 @@ fn verify_dag_strict_impl(
                 })
                 .or_else(|| {
                     overflow_steps
-                        .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                        .get(&(cur_id, ExactBoardKey::from_replay(&cur_board)))
                         .copied()
                 })
                 .flatten()
         } else {
             overflow_steps
-                .get(&(cur_id, ExactBoardKey::from_board(&cur_board)))
+                .get(&(cur_id, ExactBoardKey::from_replay(&cur_board)))
                 .copied()
                 .flatten()
         };
@@ -2346,113 +2431,81 @@ pub(crate) fn copy_subdag_into(
     res
 }
 
-fn hand_index(kind: PieceKind) -> Option<usize> {
-    match kind {
-        PieceKind::Pawn => Some(HandKind::Pawn as usize),
-        PieceKind::Lance => Some(HandKind::Lance as usize),
-        PieceKind::Knight => Some(HandKind::Knight as usize),
-        PieceKind::Silver => Some(HandKind::Silver as usize),
-        PieceKind::Gold => Some(HandKind::Gold as usize),
-        PieceKind::Bishop => Some(HandKind::Bishop as usize),
-        PieceKind::Rook => Some(HandKind::Rook as usize),
-        _ => None,
-    }
-}
-
-/// Attacker hand requirement of a [`ProofDag`] (minimum pieces needed in hand
-/// along any path from `board`), rejecting cycles and out-of-bounds references.
+/// Attacker hand requirement of a [`ProofDag`]: the fewest pieces of each kind
+/// to hold at `board` so that no drop along any path lacks one. Cycles and
+/// out-of-bounds references need nothing.
+///
+/// What a subproof needs does not depend on the hands it is reached with, so
+/// it is worked out once for each board.
 pub fn dag_attacker_hand_requirement_controlled(
     board: &Board,
     dag: &ProofDag,
     attacker: Color,
     ctl: &mut Control,
 ) -> Result<[u8; 7], StopReason> {
-    let start = *board.hand(attacker);
-    let mut need = [0u8; 7];
-    let mut visiting = vec![false; dag.nodes.len()];
-    let mut seen: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        board: &Board,
-        id: ProofId,
-        dag: &ProofDag,
+    struct Walk<'a> {
+        dag: &'a ProofDag,
         attacker: Color,
-        start: &[u8; 7],
-        need: &mut [u8; 7],
-        visiting: &mut [bool],
-        seen: &mut HashSet<(ProofId, ExactBoardKey)>,
-        ctl: &mut Control,
-    ) -> Result<(), StopReason> {
-        ctl.step()?;
-        let idx = id.0 as usize;
-        if idx >= dag.nodes.len() || visiting[idx] {
-            return Ok(());
-        }
-        let key = (id, ExactBoardKey::from_board(board));
-        if !seen.insert(key) {
-            return Ok(());
-        }
-        visiting[idx] = true;
-        let res = match &dag.nodes[idx] {
-            ProofDagNode::Mated => Ok(()),
-            ProofDagNode::Attack { mv, child } => {
-                if mv.from.is_none() {
-                    if let Some(kind) = mv.drop_kind {
-                        if let Some(i) = hand_index(kind) {
-                            let in_hand = board.hand(attacker)[i] as i32;
-                            let required = (start[i] as i32 - in_hand + 1).max(0) as u8;
-                            if required > need[i] {
-                                need[i] = required;
-                            }
-                        }
-                    }
-                }
-                walk(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    start,
-                    need,
-                    visiting,
-                    seen,
-                    ctl,
-                )
-            }
-            ProofDagNode::Defend { replies } => {
-                for (mv, sub) in replies {
-                    walk(
-                        &board.apply(*mv),
-                        *sub,
-                        dag,
-                        attacker,
-                        start,
-                        need,
-                        visiting,
-                        seen,
-                        ctl,
-                    )?;
-                }
-                Ok(())
-            }
-        };
-        visiting[idx] = false;
-        res
+        visiting: Vec<bool>,
+        known: HashMap<(ProofId, BoardCoreKey), [u8; 7]>,
     }
 
-    walk(
-        board,
-        dag.root,
+    fn walk(
+        w: &mut Walk,
+        board: &mut Board,
+        id: ProofId,
+        ctl: &mut Control,
+    ) -> Result<[u8; 7], StopReason> {
+        ctl.step()?;
+        let mut need = [0; 7];
+        let idx = id.0 as usize;
+        if id == ProofDag::MATED_ID || idx >= w.dag.nodes.len() || w.visiting[idx] {
+            return Ok(need);
+        }
+        let key = (id, BoardCoreKey::from_replay(board));
+        if let Some(&known) = w.known.get(&key) {
+            return Ok(known);
+        }
+        w.visiting[idx] = true;
+        let dag = w.dag;
+        match &dag.nodes[idx] {
+            ProofDagNode::Mated => {}
+            ProofDagNode::Attack { mv, child } => {
+                let before = *board.hand(w.attacker);
+                let undo = board.make_move(*mv);
+                let after = *board.hand(w.attacker);
+                let sub = walk(w, board, *child, ctl);
+                board.unmake_move(*mv, undo);
+                need = sub?;
+                for (i, n) in need.iter_mut().enumerate() {
+                    *n = (*n + before[i]).saturating_sub(after[i]);
+                }
+            }
+            ProofDagNode::Defend { replies } => {
+                for (mv, child) in replies {
+                    let undo = board.make_move(*mv);
+                    let sub = walk(w, board, *child, ctl);
+                    board.unmake_move(*mv, undo);
+                    for (n, sub) in need.iter_mut().zip(sub?) {
+                        *n = sub.max(*n);
+                    }
+                }
+            }
+        }
+        w.visiting[idx] = false;
+        w.known.insert(key, need);
+        Ok(need)
+    }
+
+    let mut work = board.clone();
+    work.rehash();
+    let mut w = Walk {
         dag,
         attacker,
-        &start,
-        &mut need,
-        &mut visiting,
-        &mut seen,
-        ctl,
-    )?;
-    Ok(need)
+        visiting: vec![false; dag.nodes.len()],
+        known: HashMap::new(),
+    };
+    walk(&mut w, &mut work, dag.root, ctl)
 }
 
 /// Outcome of a controlled [`ProofDag`] build (Phase C-1).
@@ -2600,10 +2653,72 @@ pub type SharedProofDag = Arc<ProofDag>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::piece::PieceKind;
     use std::collections::BTreeSet;
 
     fn move_key(mv: Move) -> (Option<u8>, u8, bool, Option<u8>) {
         (mv.from, mv.to, mv.promote, mv.drop_kind.map(|k| k as u8))
+    }
+
+    /// The hand requirement of a proof, from every hand each part of it is
+    /// reached with.
+    fn requirement_by_hands(board: &Board, dag: &ProofDag, attacker: Color) -> [u8; 7] {
+        let start = *board.hand(attacker);
+        let mut need = [0; 7];
+        let mut seen = HashSet::new();
+        let mut stack = vec![(board.clone(), dag.root)];
+        while let Some((board, id)) = stack.pop() {
+            if !seen.insert((id, ExactBoardKey::from_board(&board))) {
+                continue;
+            }
+            match &dag.nodes[id.0 as usize] {
+                ProofDagNode::Mated => {}
+                ProofDagNode::Attack { mv, child } => {
+                    if let Some(kind) = mv.drop_kind.and_then(PieceKind::as_hand_kind) {
+                        let i = kind as usize;
+                        need[i] = (start[i] + 1)
+                            .saturating_sub(board.hand(attacker)[i])
+                            .max(need[i]);
+                    }
+                    stack.push((board.apply(*mv), *child));
+                }
+                ProofDagNode::Defend { replies } => {
+                    for (mv, child) in replies {
+                        stack.push((board.apply(*mv), *child));
+                    }
+                }
+            }
+        }
+        need
+    }
+
+    #[test]
+    fn hand_requirement_does_not_depend_on_the_hands_met() {
+        use crate::tt_dfpn::{TtSolver, TtVerifiedVerdict};
+        let mut some = false;
+        for sfen in [
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+            "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1",
+            "9/9/4+bSl2/9/4ks3/2+R6/5R3/9/9 b 2SNb4g3n3l18p 1",
+            "7+B1/4R4/9/9/3+b1n2l/5kLSG/3r5/6p2/6P2 b GSL2g2s3nl16p 1",
+            "9/9/9/9/7n1/8l/5p1k1/5s2N/4R2P1 b 2GSr2b2g2s2n3l16p 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut engine = TtSolver::new(16);
+            engine.configure(true, true, 200_000, None, None);
+            let mut ctl = Control::unlimited();
+            let TtVerifiedVerdict::Mate(dag) =
+                engine.solve_verified(&board, &mut ctl).unwrap().verdict
+            else {
+                panic!("no mate: {sfen}");
+            };
+            let need =
+                dag_attacker_hand_requirement_controlled(&board, &dag, board.turn, &mut ctl)
+                    .unwrap();
+            assert_eq!(need, requirement_by_hands(&board, &dag, board.turn), "{sfen}");
+            some |= need != [0; 7];
+        }
+        assert!(some);
     }
 
     /// Containment pin (Codex Rust audit follow-up, REQ-002): the
@@ -2920,12 +3035,13 @@ mod strict_hand_envelope_audit_tests {
         // Artificial board with 3 rooks in defender hand (> MAX_HAND[Rook] == 2).
         let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/7R1 w r 1").unwrap();
         board.hand_white[HandKind::Rook as usize] = 3;
+        board.rehash();
         assert!(!hands_within_standard_bounds(&board));
         let id = ProofId(1);
         let mv = Move::from_usi("R*5e").unwrap();
         let env = StrictHandEnvelope::exact(&board, Color::Black);
-        let mut ok_memo = HashMap::new();
-        let mut overflow = HashMap::new();
+        let mut ok_memo = StrictVerifyOkMap::default();
+        let mut overflow = StrictVerifyStepMap::default();
         strict_verify_store_ok(
             &board,
             id,
@@ -2949,7 +3065,7 @@ mod strict_hand_envelope_audit_tests {
             overflow.get(&(id, ExactBoardKey::from_board(&board))),
             Some(&Some((mv, ProofDag::MATED_ID)))
         );
-        let fail_memo = HashSet::new();
+        let fail_memo = KeySet::default();
         assert!(strict_verify_lookup(&board, id, Color::Black, &ok_memo, &fail_memo).is_none());
     }
 
@@ -2958,10 +3074,11 @@ mod strict_hand_envelope_audit_tests {
         let mut board = Board::from_sfen("8k/9/8P/9/9/9/9/9/4K2R1 b G 1").unwrap();
         let id = ProofId(1);
         let mv = Move::from_usi("G*1b").unwrap();
-        let mut ok_memo = HashMap::new();
-        let mut overflow = HashMap::new();
+        let mut ok_memo = StrictVerifyOkMap::default();
+        let mut overflow = StrictVerifyStepMap::default();
         for p in 0..18u8 {
             board.hand_white[HandKind::Pawn as usize] = p;
+            board.rehash();
             let env = StrictHandEnvelope::exact(&board, Color::Black);
             strict_verify_store_ok(
                 &board,
