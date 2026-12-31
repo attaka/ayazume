@@ -411,6 +411,38 @@ fn attacks_around(
     around
 }
 
+/// Like [`attacks_around`], but returns only the squares attacked at least
+/// once. [`flights`] and [`CheckView::replies`] need nothing else, and this
+/// path is hot enough to keep the second count and the rays out of it.
+#[inline]
+fn attacks_around_once(
+    board: &Board,
+    t: &BbTables,
+    ksq: Square,
+    by: Color,
+    occ: Bb,
+    gone: Bb,
+) -> Bb {
+    let mine = board.occ(by) & !gone;
+    let near = adjacent_squares(ksq);
+    let mut once: Bb = 0;
+    let mut cand = t.near_steps[by as usize][ksq as usize] & mine;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let p = board.squares[sq as usize].unwrap();
+        once |= t.step_attack[p.kind as usize][by as usize][sq as usize] & near;
+    }
+    let mut cand = (board.diag_sliders() | board.ortho_sliders() | board.lances()) & mine;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let kind = board.squares[sq as usize].unwrap().kind;
+        once |= rays_around(t, kind, by, sq, ksq, occ) & near;
+    }
+    once
+}
+
 /// The `by` pieces that check the king on `ksq`, and the squares of the
 /// pieces that alone stand between it and a `by` slider.
 #[inline]
@@ -1068,7 +1100,7 @@ fn flights(board: &Board, t: &BbTables, ksq: Square, mover: Color) -> Bb {
     let opp = mover.opp();
     // Without the king, so that sliders reach through the square it leaves.
     let occ = board.occ_all() & !bb_bit(ksq);
-    let held = attacks_around(board, t, ksq, opp, occ, 0).once;
+    let held = attacks_around_once(board, t, ksq, opp, occ, 0);
     adjacent_squares(ksq) & !held & !board.occ(mover) & !board.king_sq(opp).map_or(0, bb_bit)
 }
 
@@ -1275,7 +1307,7 @@ impl CheckView {
         let (held, pins, checkers) = if (from | to & !before) & self.lines == 0 {
             (self.around.twice | self.around.once & !left, self.pins, to)
         } else {
-            let held = attacks_around(board, t, ksq, us, occ & !king, from).once;
+            let held = attacks_around_once(board, t, ksq, us, occ & !king, from);
             let (checkers, pins) = slider_checks(board, t, ksq, us, occ, from);
             let direct = if reach & king != 0 { to } else { 0 };
             (held, pins, checkers | direct)
@@ -1996,10 +2028,28 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
             }
     };
     let near_check = &t.near_check[mover as usize][ksq as usize];
-    let mut rest = mine;
+    let mut rest = 0;
     if checkers != 0 {
         keep_checking(board, out);
-        rest = 0;
+    } else {
+        // Only pieces that could check, or that stand in the way of one of
+        // our sliders, need to be looked at. The classes move like a bishop
+        // or horse, rook or dragon, lance, pawn, knight, silver, gold (and
+        // what moves like it), and king, in that order.
+        let masks = [
+            near_check[PieceKind::Bishop as usize] | near_check[PieceKind::Horse as usize],
+            near_check[PieceKind::Rook as usize] | near_check[PieceKind::Dragon as usize],
+            near_check[PieceKind::Lance as usize],
+            near_check[PieceKind::Pawn as usize],
+            near_check[PieceKind::Knight as usize],
+            near_check[PieceKind::Silver as usize],
+            near_check[PieceKind::Gold as usize],
+            near_check[PieceKind::King as usize],
+        ];
+        for (bits, mask) in board.piece_classes().iter().zip(masks) {
+            rest |= bits & mine & mask;
+        }
+        rest |= blockers & mine;
     }
     while rest != 0 {
         let sq = rest.trailing_zeros() as Square;

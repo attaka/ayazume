@@ -698,14 +698,21 @@ impl TtTable {
         let mut freed = 0usize;
         let mut level = 1u32;
         while freed < target_free && level <= 64 {
-            for (ci, c) in self.clusters.iter_mut().enumerate() {
+            for (c, tags) in self.clusters.iter_mut().zip(self.tags.iter_mut()) {
                 for (wi, e) in c.iter_mut().enumerate() {
-                    if e.valid() && e.pn != 0 && e.dn != 0 && e.amount_val() <= level {
-                        *e = TtEntry::default();
-                        self.tags[ci][wi] = 0;
-                        self.stored_entries = self.stored_entries.saturating_sub(1);
-                        freed += 1;
+                    // The valid bit in the tag side array tells whether the
+                    // entry exists without touching its cache line.
+                    if tags[wi] & TAG_VALID == 0
+                        || e.pn == 0
+                        || e.dn == 0
+                        || e.amount_val() > level
+                    {
+                        continue;
                     }
+                    *e = TtEntry::default();
+                    tags[wi] = 0;
+                    self.stored_entries = self.stored_entries.saturating_sub(1);
+                    freed += 1;
                 }
             }
             level <<= 1;
@@ -835,13 +842,13 @@ impl TtTable {
             return LookupHit::Miss { floor: 0 };
         }
         let cluster = &self.clusters[idx];
-        let mut won: Option<(TtEntry, i64)> = None;
-        let mut exact_slot: Option<TtEntry> = None;
+        let mut won: Option<(usize, i64)> = None;
+        let mut exact_slot: Option<usize> = None;
         let mut floor = 0;
         while cand != 0 {
             let i = cand.trailing_zeros() as usize;
             cand &= cand - 1;
-            let e = cluster[i];
+            let e = &cluster[i];
             if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
                 continue;
             }
@@ -850,7 +857,7 @@ impl TtTable {
                     // Of several proofs the shortest one serves best.
                     let plies = e.win().plies_with(cur_atk);
                     if won.is_none_or(|(_, least)| plies < least) {
-                        won = Some((e, plies));
+                        won = Some((i, plies));
                     }
                     continue;
                 }
@@ -863,23 +870,25 @@ impl TtTable {
                 }
             }
             if e.hand_atk == cur_atk && e.hand_def == cur_def {
-                exact_slot = Some(e);
+                exact_slot = Some(i);
             } else if use_dominance && e.pn != 0 && e.dn != 0 && hand_geq(e.hand_atk, cur_atk) {
                 floor = floor.max(e.pn);
             }
         }
 
-        if let Some(e) = won
-            .map(|(e, _)| e)
-            .or_else(|| exact_slot.filter(|e| e.pn == 0))
+        if let Some(i) = won
+            .map(|(i, _)| i)
+            .or_else(|| exact_slot.filter(|&i| cluster[i].pn == 0))
         {
+            let e = &cluster[i];
             return LookupHit::Proven {
                 win: e.win(),
                 best_mv: e.best_mv(),
                 via_dom: e.hand_atk != cur_atk || e.hand_def != cur_def,
             };
         }
-        if let Some(e) = exact_slot {
+        if let Some(i) = exact_slot {
+            let e = &cluster[i];
             if e.dn == 0 {
                 return LookupHit::Disproven {
                     atk_cap: e.hand_atk,
@@ -3072,14 +3081,17 @@ impl TtSolver {
         let recalled = around
             .as_ref()
             .map_or_else(Recalled::default, |at| self.memory.recall(at));
+        let mut moves = self.move_buffers.pop().unwrap_or_default();
+        let mut have_checks = false;
         if let (None, Some(at), true) = (hint_mv, &around, recalled.close) {
+            checking_moves_into(board, &mut moves);
+            have_checks = true;
             let mut budget = FIRST_RECALL;
-            if let Some(win) = self.recall_checks(board, at, &recalled, &mut budget) {
+            if let Some(win) = self.recall_checks_in(board, at, &recalled, &mut budget, &moves) {
+                self.move_buffers.push(moves);
                 return self.won(win, FREE);
             }
         }
-
-        let mut moves = self.move_buffers.pop().unwrap_or_default();
         // One of two mirrored checks may be barred.
         let drop_mirrored = self.barred.is_empty();
         let kept = drop_mirrored.then(|| self.recent_slot(board));
@@ -3094,7 +3106,12 @@ impl TtSolver {
                 usize::from(r.awake)
             }
             _ => {
-                let awake = self.generate_moves(board, is_or, drop_mirrored, &mut moves);
+                let awake = if is_or && have_checks {
+                    Self::finish_checking_moves(board, drop_mirrored, &mut moves);
+                    moves.len()
+                } else {
+                    self.generate_moves(board, is_or, drop_mirrored, &mut moves)
+                };
                 if let Some(r) = kept.map(|slot| &mut self.recent[slot]) {
                     r.len = 0;
                     if moves.len() <= Recent::MOST {
@@ -3157,6 +3174,14 @@ impl TtSolver {
         res
     }
 
+    /// Order raw checking moves, dropping mirrored duplicates when allowed.
+    fn finish_checking_moves(board: &Board, drop_mirrored: bool, moves: &mut Vec<Move>) {
+        if drop_mirrored && !moves.is_empty() && is_horizontally_symmetric(board) {
+            *moves = filter_mirror_duplicate_checks(std::mem::take(moves));
+        }
+        order_checking_moves(board, moves);
+    }
+
     /// Fill `moves` in search order and return how many of them start
     /// awake; the rest are redundant interpositions that wait until the
     /// awake ones cannot decide the node.
@@ -3170,10 +3195,7 @@ impl TtSolver {
     ) -> usize {
         if is_or {
             checking_moves_into(board, moves);
-            if drop_mirrored && !moves.is_empty() && is_horizontally_symmetric(board) {
-                *moves = filter_mirror_duplicate_checks(std::mem::take(moves));
-            }
-            order_checking_moves(board, moves);
+            Self::finish_checking_moves(board, drop_mirrored, moves);
             return moves.len();
         }
         evasion_moves_into(board, moves, &mut self.interpositions);
@@ -3262,10 +3284,37 @@ impl TtSolver {
     ) -> Option<Win> {
         let mut checks = self.move_buffers.pop().unwrap_or_default();
         checking_moves_into(board, &mut checks);
+        let won = self.recall_checks_in(board, around, recalled, budget, &checks);
+        self.move_buffers.push(checks);
+        won
+    }
+
+    /// [`Self::recall_checks`] with the node's raw checking moves already
+    /// generated.
+    fn recall_checks_in(
+        &mut self,
+        board: &mut Board,
+        around: &Surroundings,
+        recalled: &Recalled,
+        budget: &mut i64,
+        checks: &[Move],
+    ) -> Option<Win> {
+        let mut inline_codes = [0u16; 128];
+        let cached = checks.len() <= inline_codes.len();
+        if cached {
+            for (dst, &mv) in inline_codes.iter_mut().zip(checks) {
+                *dst = check_code(board, mv);
+            }
+        }
         let mut won = None;
         'recalled: for &code in recalled.checks() {
-            for &mv in &checks {
-                if check_code(board, mv) != code {
+            for (i, &mv) in checks.iter().enumerate() {
+                let mv_code = if cached {
+                    inline_codes[i]
+                } else {
+                    check_code(board, mv)
+                };
+                if mv_code != code {
                     continue;
                 }
                 let captured = mv.from.and(board.squares[mv.to as usize]);
@@ -3289,7 +3338,6 @@ impl TtSolver {
                 }
             }
         }
-        self.move_buffers.push(checks);
         won
     }
 

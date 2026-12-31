@@ -655,3 +655,62 @@ CLI で `--proof-first --pvs --nodes N --ms 120000 --retry N 120000` とした�
 - `results_shorten/`, `audit_shorten_2m.csv`: 短縮実験
 - `results_lm/`, `audit_lm.csv`: 60秒＋短縮の再探索
 - `logs_staged300_current.out`, `logs_audit300_2m.out` など: 実行ログ
+
+## PR #18 ノードコスト削減（deepseek-pr18-nodecost-long、d7d45db 比）
+
+意味論を変えずに探索ノードあたりの処理を減らす変更。ベースは PR #18 (`d7d45db`)、比較バイナリは無改変の PR #18 release ビルド。
+
+- `attacks_around_once`: `flights` と `CheckView::replies` の再計算経路では一度でも攻撃されているマスの集合だけが必要なので、二重攻撃数とレイ集計を省く。
+- `checking_moves_into`: 既存の王手駒がない通常ノードでは、駒クラス bitboard と `near_check` マスクで王手になり得る駒だけを走査し、スライダーを塞ぐ駒 (`blockers`) を加える。キングの近傍へ歩いて行ける駒の集合は従来どおり `step_attack` テーブルで処理する。
+- `recall_checks_in`: 同一ノードで王手生成を recall と本探索で二度行わず、生成済みの王手を再利用する。`check_code` は小さな配列にキャッシュする。
+- `TtTable::lookup_keys`: 候補エントリをコピーせず参照のまま調べる。`gc_small_trees` はタグ側の valid bit で空きウェイを飛ばし、エントリ本体のキャッシュラインを触らない。
+- `CheckMemory::recall`: 既に `KEPT` 個集まったら残りのスロットを読まない（`close` は先頭スロットで確定済み）。
+
+### 固定ノード A/B
+
+条件: release、`RT_TT_MB=256`、`--proposal-only --proof-first --nodes 2000000 --ms 120000`、交互 4 回の中央値。`search_ms` は `proposal_search_ms`。
+
+| 作品 | PR #18 | 候補 | 比 | 作業量一致 |
+|---|---:|---:|---:|---|
+| z134 | 1,173.0 | 1,126.0 | 1.042x | 一致 |
+| z154 | 1,664.0 | 1,610.0 | 1.034x | 一致 |
+| z187 | 1,475.0 | 1,423.0 | 1.037x | 一致 |
+| z089 | 1,959.0 | 1,917.0 | 1.022x | 一致 |
+
+### 12 秒プローブ
+
+条件: release、`RT_TT_MB=256`、`--proposal-only --auto-nodes --proof-first --nodes 2000000 --ms 12000`、1 本ずつ順番に実行。公式の作意照合は探索後に行う。
+
+解けた 6 作品はベースラインと候補で `proposal`、手数、`proposal_work` がすべて一致した。
+
+| 作品 | 結果 | PR #18 `proposal_search_ms` | 候補 | 比 |
+|---|---|---:|---:|---:|
+| z009 | Surplus 105手 | 1,479 | 1,479 | 1.000x |
+| z089 | Surplus 69手 | 6,971 | 6,810 | 1.024x |
+| z173 | Surplus 107手 | 11,579 | 10,871 | 1.065x |
+| z178 | Surplus 49手 | 920 | 881 | 1.044x |
+| z187 | Surplus 27手 | 7,177 | 6,881 | 1.043x |
+| z196 | Surplus 23手 | 983 | 962 | 1.022x |
+
+長手数の未解決 3 作品は両版とも `Unknown` / `Deadline` のままだが、同じ 12 秒で進んだ作業量は次のように増えた。
+
+| 作品 | PR #18 `proposal_work` | 候補 | 増加 |
+|---|---:|---:|---:|
+| z134 | 21,452,096 | 22,730,754 | +5.96% |
+| z154 | 13,032,962 | 13,768,649 | +5.64% |
+| z20-1 | 14,803,968 | 15,589,056 | +5.30% |
+
+### 却下・保留
+
+- `CheckView::replies` の攻撃計算を王と近傍マスに限定する `attacks_in_zone` は固定ノード A/B で ±0.6% 程度の混合・ほぼ中立だったため未採用。
+- `CheckView::replies` の `left` 遅延と `pawn_drop_mates` の `any_evasion` 簡略化は混合・中立のため未採用。
+- クラス別フィルタと recall 再利用だけの旧候補は `candidate_classfilter_recall.patch` に保存したが、現在は上記の改良をまとめて採用している。
+- 集約上限 `max + Σ min(child, cap)` は z187・z20-1 を速くする一方 z089 を悪化させるため未採用。実験パッチは `agg_cap_experiment.patch`。
+- 複合 movegen 書き換え（Horse/Dragon の step attack 漏れ）は誤りだったため撤回し、`movegen_experiment.patch` に保存した。
+
+### 検証
+
+- `cargo fmt --check`: 通過
+- `cargo clippy --offline --locked --all-targets -- -D warnings`: 通過
+- `cargo test --offline --locked --release`: 通過
+- `python3 -m unittest discover -s bench`: 18 tests OK

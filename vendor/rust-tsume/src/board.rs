@@ -495,6 +495,13 @@ impl Board {
         self.class[CLASS_PAWN]
     }
 
+    /// Occupancy by all eight piece classes of both colours, in the order
+    /// used by `piece_class`.
+    #[inline]
+    pub(crate) fn piece_classes(&self) -> &[u128; 8] {
+        &self.class
+    }
+
     /// Unpromoted pawns, unpromoted knights, unpromoted silvers, golds with
     /// all that moves like them, and kings, of both colours.
     #[inline]

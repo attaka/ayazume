@@ -152,6 +152,9 @@ impl CheckMemory {
     pub(crate) fn recall(&self, at: &Surroundings) -> Recalled {
         let mut out = Recalled::default();
         for (i, &slot) in at.iter().enumerate() {
+            if out.len == KEPT {
+                break;
+            }
             let kept = &self.slots[slot as usize];
             out.close |= i == 0 && kept[0] != 0;
             for &check in kept {
