@@ -1859,8 +1859,12 @@ impl DfpnSolver {
         // additionally re-verified here before it may become a
         // user-facing `NoMate`. Anything uncertified downgrades to
         // `Unknown`.
+        // What the search finds just before the deadline is still certified.
+        let certified_by = self
+            .deadline
+            .map(|d| d + Duration::from_millis(self.salvage_deadline_ms));
         let stop_arc0 = self.stop.clone();
-        let mut solve_ctl = Control::new(stop_arc0.as_deref(), self.deadline, None);
+        let mut solve_ctl = Control::new(stop_arc0.as_deref(), certified_by, None);
         let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {
             self.aborted = solve_ctl.is_aborted_externally();
             return DfpnResult::Unknown {
@@ -1889,7 +1893,7 @@ impl DfpnSolver {
         match vstats.verdict {
             TtVerifiedVerdict::NoMate(cert) => {
                 let stop_arc = self.stop.clone();
-                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                let mut post_ctl = Control::new(stop_arc.as_deref(), certified_by, None);
                 match verify_disproof_certificate(board, &cert, &mut post_ctl) {
                     Ok(true) => DfpnResult::NoMate { visits, nodes },
                     _ => {
@@ -1905,7 +1909,7 @@ impl DfpnSolver {
             TtVerifiedVerdict::Mate(dag_arc) => {
                 let t_pv = Instant::now();
                 let stop_arc = self.stop.clone();
-                let mut post_ctl = Control::new(stop_arc.as_deref(), self.deadline, None);
+                let mut post_ctl = Control::new(stop_arc.as_deref(), certified_by, None);
                 let dag = &*dag_arc;
                 let vp = match vstats.verified_proof {
                     Some(vp) => vp,

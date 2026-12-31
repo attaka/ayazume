@@ -623,7 +623,6 @@ fn matching_ways(tags: &[u16; CLUSTER_WAYS], tag: u16) -> u8 {
 struct TtTable {
     clusters: Vec<Cluster>,
     tags: Vec<[u16; CLUSTER_WAYS]>,
-    mask: usize,
     generation: u8,
     stored_entries: usize,
     use_small_tree_gc: bool,
@@ -637,27 +636,16 @@ struct TtTable {
 
 impl TtTable {
     fn with_mb(mb: usize) -> Self {
-        let cluster_bytes = std::mem::size_of::<Cluster>();
-        let target_bytes = mb.max(1).saturating_mul(1024 * 1024);
-        let max_clusters = (target_bytes / cluster_bytes).max(1024);
-        let mut num_clusters = 1024usize;
-        while num_clusters.saturating_mul(2) <= max_clusters {
-            num_clusters *= 2;
-        }
-        Self::with_cluster_pow2(num_clusters)
+        let bytes = size_of::<Cluster>() + size_of::<[u16; CLUSTER_WAYS]>();
+        let num_clusters = mb.saturating_mul(1024 * 1024) / bytes;
+        Self::with_clusters(num_clusters.max(1024))
     }
 
-    fn with_clusters_for_test(clusters_pow2: usize) -> Self {
-        let n = clusters_pow2.next_power_of_two().max(1);
-        Self::with_cluster_pow2(n)
-    }
-
-    fn with_cluster_pow2(num_clusters: usize) -> Self {
+    fn with_clusters(num_clusters: usize) -> Self {
         let cap = num_clusters * CLUSTER_WAYS;
         Self {
             clusters: filled_table([TtEntry::default(); CLUSTER_WAYS], num_clusters),
             tags: filled_table([0u16; CLUSTER_WAYS], num_clusters),
-            mask: num_clusters - 1,
             generation: 0,
             stored_entries: 0,
             use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
@@ -757,7 +745,8 @@ impl TtTable {
 
     #[inline]
     fn cluster_idx(&self, key_lo: u64) -> usize {
-        (key_lo as usize) & self.mask
+        // The tag takes the other half of the key.
+        ((u64::from(key_lo as u32) * self.clusters.len() as u64) >> 32) as usize
     }
 
     /// Hint the tags `key_lo` maps to into the cache. A lookup reads them
@@ -1761,9 +1750,9 @@ impl TtSolver {
         }
     }
 
-    pub fn with_clusters_for_test(clusters_pow2: usize) -> Self {
+    pub fn with_clusters_for_test(clusters: usize) -> Self {
         let mut s = Self::new(1);
-        s.tt = TtTable::with_clusters_for_test(clusters_pow2);
+        s.tt = TtTable::with_clusters(clusters);
         s
     }
 
@@ -3865,10 +3854,7 @@ impl TtSolver {
         self.visit_budget = (REPROVE_VISITS.0.saturating_sub(x.reprove_visits))
             .min(REPROVE_VISITS.1)
             .min(ctl.remaining_budget().unwrap_or(u64::MAX));
-        self.deadline = match (saved_deadline, ctl.deadline()) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        self.deadline = ctl.deadline().or(saved_deadline);
         self.visits = 0;
         self.aborted = false;
         self.depth_base = depth;
@@ -4064,7 +4050,7 @@ mod tests {
     fn open_entry_bounds_positions_with_fewer_attacking_pieces_only() {
         let def = pack_hand(&[0; 7]);
         let atk = pack_hand(&[2, 0, 1, 0, 0, 0, 0]);
-        let mut tt = TtTable::with_clusters_for_test(4);
+        let mut tt = TtTable::with_clusters(4);
         tt.store(111, 222, true, atk, def, 5, 7, 3, None, true);
         assert!(matches!(
             tt.lookup_keys(111, 222, atk, def, true, true),
@@ -4388,7 +4374,7 @@ mod tests {
         let def = pack_hand(&[0; 7]);
         let atk_more = pack_hand(&[2, 0, 0, 0, 0, 0, 0]);
         let def_more = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
-        let mut tt = TtTable::with_clusters_for_test(4);
+        let mut tt = TtTable::with_clusters(4);
         tt.store(111, 222, true, atk, def, 5, 7, 3, None, true);
         for (a, d) in [(atk_more, def), (atk, def_more), (atk_more, def_more)] {
             match tt.lookup_keys(111, 222, a, d, true, true) {
@@ -4793,7 +4779,7 @@ mod tests {
         let short = wins([1, 0, 0, 0, 0, 0, 0], 5);
         let wide = wins([0; 7], 9);
         for order in [[short, wide], [wide, short]] {
-            let mut tt = TtTable::with_clusters_for_test(1);
+            let mut tt = TtTable::with_clusters(1);
             for win in order {
                 let (atk, def) = win.hands;
                 tt.store(3, 4, true, atk, def, 0, win.plies.pack(), 1, None, true);
@@ -4982,28 +4968,30 @@ mod tests {
 
     #[test]
     fn small_tree_gc_sweeps_small_non_terminals_and_never_evicts_terminals() {
-        let mut tt = TtTable::with_clusters_for_test(4);
+        let mut tt = TtTable::with_clusters(4);
         tt.use_small_tree_gc = true;
         let atk = pack_hand(&[1, 0, 0, 0, 0, 0, 0]);
         let def = pack_hand(&[0; 7]);
+        // Neighbouring numbers go to neighbouring clusters.
+        let key = |k: u64| k << 30;
         // Store 4 terminal entries (2 proven, 2 disproven) with tiny amount=1.
         for k in 0..2u64 {
-            tt.store_with_dist(k, 100 + k, true, atk, def, 0, INF, 1, 7, None, true);
-            tt.store_with_dist(10 + k, 200 + k, false, atk, def, INF, 0, 1, 9, None, true);
+            tt.store_with_dist(key(k), 100 + k, true, atk, def, 0, INF, 1, 7, None, true);
+            tt.store_with_dist(key(10 + k), 200 + k, false, atk, def, INF, 0, 1, 9, None, true);
         }
         // Store 24 small non-terminal entries (amount=1) to exceed 75% of 32 slots.
         for k in 100..124u64 {
-            tt.store_with_dist(k, 300 + k, true, atk, def, 5, 7, 1, 1525, None, true);
+            tt.store_with_dist(key(k), 300 + k, true, atk, def, 5, 7, 1, 1525, None, true);
         }
         assert!(tt.gc_count >= 1, "Small-Tree GC must trigger at >=75% load");
         // Verify all 4 terminal entries survived GC intact.
         for k in 0..2u64 {
             assert!(matches!(
-                tt.lookup_keys(k, 100 + k, atk, def, true, true),
+                tt.lookup_keys(key(k), 100 + k, atk, def, true, true),
                 LookupHit::Proven { .. }
             ));
             assert!(matches!(
-                tt.lookup_keys(10 + k, 200 + k, atk, def, false, true),
+                tt.lookup_keys(key(10 + k), 200 + k, atk, def, false, true),
                 LookupHit::Disproven { .. }
             ));
         }
@@ -5457,6 +5445,24 @@ mod tests {
     }
 
     #[test]
+    fn certification_has_time_of_its_own() {
+        let board =
+            Board::from_sfen("9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1").unwrap();
+        let mut solver = TtSolver::with_clusters_for_test(1 << 12);
+        solver.configure(true, true, 1_000_000, None, None);
+        let raw = solver.solve(&board);
+        assert_eq!(raw.verdict, TtRawVerdict::Mate);
+        // The search has used up its time, and the table has lost the proof.
+        solver.deadline = Some(Instant::now());
+        solver.tt.clear();
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let certified = solver
+            .certify_raw(&board, raw, &mut Control::new(None, Some(later), None))
+            .unwrap();
+        assert!(matches!(certified.verdict, TtVerifiedVerdict::Mate(_)));
+    }
+
+    #[test]
     fn extract_rec_on_demand_reprove_enforces_combined_depth_limit() {
         let z010 =
             Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
@@ -5791,7 +5797,7 @@ mod tag_tests {
 
     #[test]
     fn tags_and_lookup_survive_store_overwrite_dominance_eviction_gc_and_clear() {
-        let mut tt = TtTable::with_clusters_for_test(1);
+        let mut tt = TtTable::with_clusters(1);
         tt.use_small_tree_gc = false;
         verify_tags(&tt);
 

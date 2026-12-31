@@ -229,7 +229,7 @@ pub fn derive_diagnosed(
         root,
         budget,
         staged,
-        ms,
+        (ms, 0),
         alternatives,
         false,
         SolveMode::Full,
@@ -250,7 +250,7 @@ pub fn derive_diagnosed_auto(
         root,
         budget,
         staged,
-        ms,
+        (ms, 0),
         alternatives,
         true,
         SolveMode::Full,
@@ -258,11 +258,13 @@ pub fn derive_diagnosed_auto(
 }
 
 /// Stop after the verified strategy and its witness, before optional PV refinement.
+///
+/// A search that has found nothing after `ms` goes on for up to `more_ms`.
 pub fn derive_proof_first(
     root: &Board,
     budget: u64,
     staged: bool,
-    ms: u32,
+    (ms, more_ms): (u32, u32),
     alternatives: u64,
     auto_nodes: bool,
 ) -> (Option<Mate>, Diagnosis) {
@@ -270,7 +272,7 @@ pub fn derive_proof_first(
         root,
         budget,
         staged,
-        ms,
+        (ms, more_ms),
         alternatives,
         auto_nodes,
         SolveMode::ProofDagOnly,
@@ -281,7 +283,7 @@ fn derive_diagnosed_inner(
     root: &Board,
     budget: u64,
     staged: bool,
-    ms: u32,
+    (ms, more_ms): (u32, u32),
     alternatives: u64,
     auto_nodes: bool,
     mode: SolveMode,
@@ -293,7 +295,7 @@ fn derive_diagnosed_inner(
         d.elapsed_ms = started.elapsed().as_millis();
         return (None, d);
     }
-    let deadline = started + Duration::from_millis(ms.into());
+    let deadline = started + Duration::from_millis(u64::from(ms) + u64::from(more_ms));
     let stage_budget = if auto_nodes { u64::MAX } else { budget };
     let mut solver = DfpnSolver::new(stage_budget);
     solver.set_use_tt_engine(true);
@@ -546,12 +548,15 @@ pub struct Settled {
 /// place of the proposal. A strict mate, which stays as it is, bounds the
 /// length and lends its lengths to the search. Without a shorter line only
 /// the choice among equal checks is changed.
+///
+/// Finding the length may take `length_ms`, and taking the line and
+/// replaying it `ms` each.
 pub fn settle(
     root: &Board,
     exact: &mut crate::exact::Exact,
     proposal: &mut Option<Proposal>,
     strict: Option<&ProofDag>,
-    ms: u32,
+    (length_ms, ms): (u32, u32),
     check: u64,
 ) -> Settled {
     const LINE_NODES: u64 = 50_000_000;
@@ -566,7 +571,8 @@ pub fn settle(
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
-    exact.allow(u64::MAX, Some(Instant::now() + time));
+    let length_time = Duration::from_millis(length_ms.into());
+    exact.allow(u64::MAX, Some(Instant::now() + length_time));
     const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
     let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
     let (length, done) = exact.minimize(root, upper, old.len() as u16);

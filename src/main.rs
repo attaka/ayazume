@@ -592,12 +592,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
     let mut diag = None;
+    let mut exact_left = exact_ms;
     let mut full = if loaded.is_some() {
         loaded
     } else if after.is_none() && (!strict_only || save.is_some()) {
         let limit = ms.unwrap_or(12000);
         let (mate, d) = if proof_first {
-            compose::derive_proof_first(&b, budget, !eager, limit, check, auto_nodes)
+            // Without a mate there is no length to settle. So the search may
+            // use that time as well, and what it leaves is for the length.
+            let time = (limit, exact_ms.unwrap_or(0));
+            let (mate, d) =
+                compose::derive_proof_first(&b, budget, !eager, time, check, auto_nodes);
+            let over = d.search_ms.saturating_sub(limit.into()) as u32;
+            exact_left = exact_ms.map(|ms| ms.saturating_sub(over));
+            (mate, d)
         } else if auto_nodes {
             compose::derive_diagnosed_auto(&b, budget, !eager, limit, check)
         } else {
@@ -612,7 +620,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if full.as_ref().and_then(|m| m.proposal.as_ref()).is_none() {
             let first_diag = diag.clone();
             let (extra, retry_d) = if proof_first {
-                compose::derive_proof_first(&b, nodes, !eager, limit, check, false)
+                compose::derive_proof_first(&b, nodes, !eager, (limit, 0), check, false)
             } else {
                 compose::derive_diagnosed(&b, nodes, !eager, limit, check)
             };
@@ -709,11 +717,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             writeln!(out, "refinement={state}")?;
         }
-        if let (Some(solver), Some(limit), true) =
-            (solver.as_mut(), exact_ms, fact != Strict::NoMate)
-        {
+        if let (Some(solver), Some(left), Some(limit), true) = (
+            solver.as_mut(),
+            exact_left,
+            exact_ms,
+            fact != Strict::NoMate,
+        ) {
             let strict = full.as_ref().map(|m| &*m.strategy);
-            let s = compose::settle(&b, solver, &mut found, strict, limit, check);
+            let s = compose::settle(&b, solver, &mut found, strict, (left, limit), check);
             writeln!(
                 out,
                 "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={}",
