@@ -714,16 +714,18 @@ pub(crate) fn build_delayed_evasions(
     mut real: Vec<Move>,
     mut inter: Vec<Move>,
 ) -> (Vec<Move>, usize) {
-    let defer_start = append_delayed_evasions(board, &mut real, &mut inter);
+    let defer_start = append_delayed_evasions(board, &mut real, &mut inter, false);
     (real, defer_start)
 }
 
 /// [`build_delayed_evasions`] in place: moves `inter` to the end of `real`
-/// and returns `defer_start`.
+/// and returns `defer_start`. With `one_drop` a single drop represents the
+/// whole line, the cheapest one next to the king.
 pub(crate) fn append_delayed_evasions(
     board: &Board,
     real: &mut Vec<Move>,
     inter: &mut Vec<Move>,
+    one_drop: bool,
 ) -> usize {
     if inter.len() <= 1 {
         real.append(inter);
@@ -744,12 +746,13 @@ pub(crate) fn append_delayed_evasions(
             | u32::from(interposition_piece_rank(mv)) << 1
             | u32::from(!mv.promote)
     });
-    // One drop per square and one board move per (from, to) stay awake.
+    // One drop per square (or line) and one board move per (from, to) stay
+    // awake.
     let awake_start = real.len();
     let mut seen_drops = 0u128;
     inter.retain(|&mv| {
         let first = if mv.from.is_none() {
-            let bit = 1u128 << mv.to;
+            let bit = if one_drop { !0 } else { 1u128 << mv.to };
             let first = seen_drops & bit == 0;
             seen_drops |= bit;
             first

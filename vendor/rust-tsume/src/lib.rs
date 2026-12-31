@@ -3,6 +3,7 @@ pub mod analysis_gen;
 pub mod board;
 pub mod causal;
 pub mod check;
+mod check_memory;
 pub mod control;
 pub mod convention;
 pub mod counterfactual;

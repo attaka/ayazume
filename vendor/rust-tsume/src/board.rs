@@ -151,7 +151,7 @@ static Z_SQ_PAIR: [[[u64; 2]; 81]; 28] = {
 pub const Z_TURN: u64 = 0xA0761D6478BD642F;
 pub const Z_TURN2: u64 = 0xE7037ED1A0B428DB;
 
-fn piece_key(piece: Piece, sq: Square) -> u64 {
+pub(crate) fn piece_key(piece: Piece, sq: Square) -> u64 {
     let idx = piece.kind.index() * 2 + (piece.color == Color::White) as usize;
     Z_SQ[idx][sq as usize]
 }
@@ -863,6 +863,13 @@ impl Board {
             h2 ^= Z_TURN2;
         }
         (h1, h2)
+    }
+
+    /// Set the stored hashes to what the position says. They are public
+    /// fields, so a board from outside may carry others.
+    pub(crate) fn rehash(&mut self) {
+        self.hash = self.compute_hash();
+        (self.board_hash, self.board_hash2) = self.compute_board_hashes();
     }
 
     pub fn to_sfen(&self) -> String {
