@@ -46,6 +46,8 @@ static OTHERS: AtomicU32 = AtomicU32::new(0);
 static CUT: AtomicU32 = AtomicU32::new(0);
 /// Positions where the known lengths of the replies are not the least ones.
 static ASSUMED: AtomicU32 = AtomicU32::new(0);
+/// Positions whose proof used no such length.
+static SURE: AtomicU32 = AtomicU32::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -185,6 +187,21 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     let (length, exact) = quick.minimize(b, max, 0);
     let short = length.unwrap();
     assert!(exact && short <= n, "{policy:?} {sfen} {short}");
+    // Nor does a proof pass for one without assumptions if it is not.
+    let mut near = vec![b.clone()];
+    for at in 0..usize::from(max) {
+        let next: Vec<_> = (near.iter())
+            .flat_map(|b| legal_moves(b).into_iter().map(|m| b.apply(m)))
+            .filter(|c| quick.is_sure(c, max))
+            .collect();
+        for c in next.iter().step_by(1 + next.len() / 200) {
+            let h = (0..=max).find(|&h| quick.is_sure(c, h)).unwrap();
+            assert_eq!(e.within(c, h).ok(), Some(true), "{policy:?} {sfen} {at}");
+            SURE.fetch_add(1, Relaxed);
+        }
+        near = next;
+        near.truncate(100);
+    }
     let holds = quick.confirm(b, short);
     assert_eq!(holds, Some(short == n), "{policy:?} {sfen} {short}");
     if short < n {
@@ -375,7 +392,48 @@ fn small_positions_agree_with_the_enumeration() {
         assert!(DEFENDED.load(Relaxed) > 0);
         assert!(CUT.load(Relaxed) > 0);
         assert!(OTHERS.load(Relaxed) > 0);
-        println!("assumed {}", ASSUMED.load(Relaxed));
+        let count = |x: &AtomicU32| x.load(Relaxed);
+        println!("assumed {} sure {}", count(&ASSUMED), count(&SURE));
+    }
+}
+
+// z028 and z041, where searches with assumed lengths find mates that are too
+// short. The rule needs 25 and 23 plies.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
+fn an_assumed_length_never_passes_for_a_proof() {
+    let z028 = "3pn4/p2k5/1p7/gN2P4/3S5/n1P6/1P7/9/9 b 2BN2r3g3s4l12p 1";
+    let z041 = "9/9/5R3/9/8+B/9/4R4/8L/8k b b4g4s4n3l18p 1";
+    for (sfen, least) in [(z028, 25), (z041, 23)] {
+        let b = parse(sfen, true).unwrap();
+        let mut quick = Exact::new(&b, Profile::MidV3, 64);
+        quick.assume(true);
+        quick.allow(2_000_000, None);
+        quick.minimize(&b, 35, 0);
+        assert!(!quick.is_sure(&b, least - 2));
+        let mut e = Exact::new(&b, Profile::MidV3, 64);
+        let (mut near, mut seen) = (vec![b.clone()], 0);
+        for _ in 0..12 {
+            let next: Vec<_> = (near.iter())
+                .flat_map(|b| legal_moves(b).into_iter().map(|m| b.apply(m)))
+                .collect();
+            let known = |c: &Board| (0..=15).find(|&h| quick.is_sure(c, h));
+            let sure: Vec<_> = next.iter().filter_map(|c| Some((c, known(c)?))).collect();
+            for &(c, h) in sure.iter().step_by(1 + sure.len() / 40) {
+                e.allow(300_000, None);
+                assert_ne!(e.within(c, h).ok(), Some(false), "{} {h}", c.to_sfen());
+                seen += 1;
+            }
+            // Go on through the mates the search knows, assumed or not.
+            quick.allow(0, None);
+            near = next;
+            near.retain(|c| quick.within(c, 34).ok() == Some(true));
+            near.truncate(300);
+        }
+
+        assert!(seen > 100, "{seen}");
+        quick.allow(4_000_000, None);
+        assert_ne!(quick.confirm(&b, least - 2), Some(true));
     }
 }
 

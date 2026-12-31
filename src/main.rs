@@ -766,9 +766,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (Some(p), Some(n)) if p.line.len() > usize::from(n) => "Longer",
                 _ => "Shorter",
             };
+            let reached = |i: usize| s.reached[i].map_or("-".into(), |t| t.to_string());
             writeln!(
                 out,
-                "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={} line_length_relation={relation}",
+                "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={} line_length_relation={relation} assumed_ms={} sure_ms={} least_ms={}",
                 s.length.map_or("Unknown".into(), |n| n.to_string()),
                 match s.length {
                     Some(_) if s.exact => "Exact",
@@ -777,7 +778,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     None => "Unknown",
                 },
                 s.nodes,
-                if s.replaced { "Replaced" } else { "Kept" }
+                if s.replaced { "Replaced" } else { "Kept" },
+                reached(0),
+                reached(1),
+                reached(2)
             )?;
         }
         if let Some(mut p) = found {

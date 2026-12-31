@@ -580,6 +580,9 @@ pub struct Settled {
     pub exact: bool,
     pub replaced: bool,
     pub nodes: u64,
+    /// Milliseconds until the length was found, proven without assumptions,
+    /// and known to be the least.
+    pub reached: [Option<u32>; 3],
 }
 
 /// Look for the length under a block rule and put a line of that length in
@@ -622,6 +625,8 @@ pub fn settle(
     // length found then is known in the next round.
     let mut effort = crate::exact::Effort::default();
     let mut proven = None;
+    let mut reached = [None; 3];
+    let ms_now = || Some(started.elapsed().as_millis() as u32);
     let guess = old.len() as u16;
     let (length, done) = loop {
         let now = Instant::now();
@@ -631,13 +636,15 @@ pub fn settle(
         let (length, done) = exact.minimize_on(root, upper, guess, &mut effort);
         exact.allow(u64::MAX, Some(started + length_time));
         if length.is_some() && length != proven {
+            reached = [ms_now(), None, None];
             match length.and_then(|n| exact.confirm(root, n)) {
-                Some(true) => proven = length,
+                Some(true) => (proven, reached[1]) = (length, ms_now()),
                 Some(false) => continue,
                 None => break (length, done),
             }
         }
         if done || left.is_zero() {
+            reached[2] = ms_now().filter(|_| done && length.is_some());
             break (length, done);
         }
     };
@@ -702,5 +709,6 @@ pub fn settle(
         exact: sure && done && length.is_some(),
         replaced,
         nodes: exact.nodes - before,
+        reached,
     }
 }

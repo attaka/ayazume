@@ -39,7 +39,9 @@ def attempt(binary, sfen, ms, nodes, eager, tt_mb, refine_ms, shorten_ms=0, exac
         raise ValueError('inconsistent proposal')
     extra = dict(exact_ms=exact_ms, rule_length=fields['rule_length'], rule_state=fields['rule_state'],
                  rule_nodes=int(fields['rule_nodes']), line=fields['line'],
-                 line_length_relation=fields.get('line_length_relation', 'Unknown')) if 'rule' in fields else {}
+                 line_length_relation=fields.get('line_length_relation', 'Unknown'),
+                 **{k: int(fields[k]) if fields.get(k, '-') != '-' else None
+                    for k in ('assumed_ms', 'sure_ms', 'least_ms')}) if 'rule' in fields else {}
     return dict(extra, shorten_ms=shorten_ms, shortened=fields.get('shortened'),
                 previous_upper=fields.get('previous_upper'), refine_ms=refine_ms, refinement=fields.get('refinement'), ms=ms, nodes=nodes, eager=eager, tt_mb=tt_mb, wall_ms=elapsed,
                 stage=fields['proposal_stage'], reason=fields['proposal_reason'],
