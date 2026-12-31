@@ -65,6 +65,18 @@ fn step(value: u32) -> u32 {
     (UNIT / 2).max(value / 64)
 }
 
+/// Visits after which another check costs something, see [`fee`]. Searches
+/// that are over by then seldom need it, and it slows them down.
+const FEE_AFTER: u64 = 1 << 22;
+
+/// What it costs to go on with another check at an attacker node: 1 at every
+/// eighth position. A line of checks that leave one reply each would cost
+/// nothing otherwise, and the search could follow it for thousands of plies.
+#[inline]
+fn fee(board_hash: u64) -> u32 {
+    u32::from((board_hash >> 24).is_multiple_of(8))
+}
+
 /// Maximum recursion depth (in AND/OR node levels) for certificate
 /// extraction (`extract_rec` / `extract_disproof_rec`). Extraction is
 /// part of the certification boundary: it must fail (`None` / `false`,
@@ -1755,6 +1767,8 @@ pub struct TtSolver {
     /// The visits at which the search is to come back undecided, to give
     /// another check of the first position its turn.
     turn_ends: u64,
+    /// [`FEE_AFTER`], unless a test asks for something else.
+    fee_after: u64,
     /// Emptied move lists of finished nodes, kept for their allocations.
     move_buffers: Vec<Vec<Move>>,
     /// Scratch for generating a defender node's interpositions.
@@ -1803,6 +1817,7 @@ impl TtSolver {
             child_arena: Vec::with_capacity(2048),
             efforts: Vec::new(),
             turn_ends: u64::MAX,
+            fee_after: FEE_AFTER,
             move_buffers: Vec::new(),
             interpositions: Vec::new(),
             depth_visits: vec![0; 256],
@@ -3371,6 +3386,11 @@ impl TtSolver {
                 return SearchNodeOut::open(1, 1);
             }
 
+            let fee = if is_or && self.visits >= self.fee_after {
+                fee(board.board_hash)
+            } else {
+                0
+            };
             let children_len = self.child_arena.len() - child_start;
             let deferred_remaining = moves.len() - children_len;
             // The highest position any child goes back to.
@@ -3455,7 +3475,8 @@ impl TtSolver {
                 } else {
                     dn_sum
                 };
-                (pn_min, dn_agg)
+                let pn = if pn_min == 0 { 0 } else { sat_add(pn_min, fee) };
+                (pn, dn_agg)
             } else {
                 let mut dn_min = INF;
                 let mut pn_sum = 0u32;
@@ -3722,8 +3743,9 @@ impl TtSolver {
                     }
                 };
                 let (thpn_c, thdn_c) = if is_or {
+                    let left = if thpn >= INF { INF } else { thpn - fee };
                     (
-                        thpn.min(sat_add(second_val, step(second_val))),
+                        left.min(sat_add(second_val, step(second_val))),
                         share(thdn, dn_n, b.dn),
                     )
                 } else {
@@ -4460,6 +4482,19 @@ mod tests {
             engine.configure(true, true, 20_000, None, None);
             assert_eq!(engine.solve(&board).verdict, TtRawVerdict::NoMate, "{sfen}");
         }
+    }
+
+    #[test]
+    fn a_line_that_goes_on_and_on_falls_behind() {
+        // Without a cost for each check, the search follows lines of more
+        // than a thousand plies here and finds no mate in 12 million visits.
+        let sfen = "g2+P+P1+P+P+L/1p3k3/+Rn2ppppl/2+Psg+p1+R1/+b+nL6/1PP+B1ssP1/4+Ps2N/4+P1P1L/6G1g b Np 1";
+        let board = Board::from_sfen(sfen).unwrap();
+        let mut engine = TtSolver::new(64);
+        engine.configure(true, true, 1_000_000, None, None);
+        engine.fee_after = 0;
+        assert_eq!(engine.solve(&board).verdict, TtRawVerdict::Mate);
+        assert!(engine.max_depth < 400, "{}", engine.max_depth);
     }
 
     #[test]
