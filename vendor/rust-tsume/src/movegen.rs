@@ -263,19 +263,34 @@ fn attackers_impl(
 /// `by` pieces whose step attacks reach `target`.
 #[inline]
 fn step_attackers(board: &Board, t: &BbTables, target: Square, by: Color) -> Bb {
-    // The union of reverse step-attack sets is a superset of the
-    // attackers; verify each occupied candidate's actual kind.
-    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & board.occ(by);
+    let row = &t.steps_to[by as usize][target as usize];
     let mut found: Bb = 0;
+    for (pieces, from) in board.steppers().iter().zip(&row.from) {
+        found |= pieces & from;
+    }
+    // Of the sliders, horses step to the side and dragons diagonally.
+    let mut cand =
+        (board.diag_sliders() & row.beside | board.ortho_sliders() & row.corner) & board.occ(by);
     while cand != 0 {
         let sq = cand.trailing_zeros() as Square;
         cand &= cand - 1;
-        let p = board.squares[sq as usize].unwrap();
-        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
+        let kind = board.squares[sq as usize].unwrap().kind;
+        if matches!(kind, PieceKind::Horse | PieceKind::Dragon) {
             found |= bb_bit(sq);
         }
     }
-    found
+    found & board.occ(by)
+}
+
+/// The number of squares in `set`, which are few.
+#[inline]
+fn count_few(mut set: Bb) -> u32 {
+    let mut n = 0;
+    while set != 0 {
+        set &= set - 1;
+        n += 1;
+    }
+    n
 }
 
 /// `by` sliders aligned with `target` so that they attack it once the
@@ -326,62 +341,121 @@ fn attacked_under(board: &Board, t: &BbTables, target: Square, by: Color, occ: B
             return true;
         }
     }
-    let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & board.occ(by);
+    step_attackers(board, t, target, by) != 0
+}
+
+/// What the slider `kind` of `by` on `sq` attacks along the rays that lead to
+/// `ksq` or to a square next to it.
+#[inline]
+fn rays_around(t: &BbTables, kind: PieceKind, by: Color, sq: Square, ksq: Square, occ: Bb) -> Bb {
+    let mut dirs = slide_dir_bits(kind, by) & t.near_rays[sq as usize][ksq as usize];
+    let mut rays = 0;
+    while dirs != 0 {
+        let dir = dirs.trailing_zeros() as usize;
+        dirs &= dirs - 1;
+        rays |= ray_attacks(t, sq, dir, occ);
+    }
+    rays
+}
+
+/// What one side attacks around a king.
+#[derive(Default)]
+struct Around {
+    /// The squares next to the king attacked at least once.
+    once: Bb,
+    /// Those attacked at least twice.
+    twice: Bb,
+    /// All that sliders attack along the rays that lead to the king or to a
+    /// square next to it.
+    rays: Bb,
+}
+
+impl Around {
+    #[inline]
+    fn add(&mut self, squares: Bb) {
+        self.twice |= self.once & squares;
+        self.once |= squares;
+    }
+}
+
+/// What `by` attacks around `ksq` under occupancy `occ` without the pieces on
+/// `gone`.
+#[inline]
+fn attacks_around(
+    board: &Board,
+    t: &BbTables,
+    ksq: Square,
+    by: Color,
+    occ: Bb,
+    gone: Bb,
+) -> Around {
+    let mine = board.occ(by) & !gone;
+    let near = adjacent_squares(ksq);
+    let mut around = Around::default();
+    let mut cand = t.near_steps[by as usize][ksq as usize] & mine;
     while cand != 0 {
         let sq = cand.trailing_zeros() as Square;
         cand &= cand - 1;
         let p = board.squares[sq as usize].unwrap();
-        if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
-            return true;
-        }
+        around.add(t.step_attack[p.kind as usize][by as usize][sq as usize] & near);
     }
-    false
+    let mut cand = (board.diag_sliders() | board.ortho_sliders() | board.lances()) & mine;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let kind = board.squares[sq as usize].unwrap().kind;
+        let rays = rays_around(t, kind, by, sq, ksq, occ);
+        around.add(rays & near);
+        around.rays |= rays;
+    }
+    around
 }
 
-/// [`attacked_under`], not counting the piece on `except`.
+/// The `by` pieces that check the king on `ksq`, and the squares of the
+/// pieces that alone stand between it and a `by` slider.
 #[inline]
-fn attacked_under_without(
+fn checkers_and_pins(board: &Board, t: &BbTables, ksq: Square, by: Color) -> (Bb, Bb) {
+    let (sliders, pins) = slider_checks(board, t, ksq, by, board.occ_all(), 0);
+    (step_attackers(board, t, ksq, by) | sliders, pins)
+}
+
+/// The sliders among [`checkers_and_pins`], and the pins, under occupancy
+/// `occ` and without the pieces on `gone`.
+#[inline]
+fn slider_checks(
     board: &Board,
     t: &BbTables,
-    target: Square,
+    ksq: Square,
     by: Color,
     occ: Bb,
-    except: Square,
-) -> bool {
-    (step_attackers(board, t, target, by) | slide_attackers(board, t, target, by, occ))
-        & !bb_bit(except)
-        != 0
+    gone: Bb,
+) -> (Bb, Bb) {
+    let mut checkers: Bb = 0;
+    let mut pins: Bb = 0;
+    let mut cand = aligned_sliders(board, t, ksq, by) & !gone;
+    while cand != 0 {
+        let sq = cand.trailing_zeros() as Square;
+        cand &= cand - 1;
+        let blockers = t.between[ksq as usize][sq as usize] & occ;
+        if blockers == 0 {
+            checkers |= bb_bit(sq);
+        } else if blockers & (blockers - 1) == 0 {
+            pins |= blockers;
+        }
+    }
+    (checkers, pins)
 }
 
 /// All `by` pieces attacking `target`.
 #[inline]
 fn attackers_bb(board: &Board, t: &BbTables, target: Square, by: Color) -> Bb {
-    step_attackers(board, t, target, by) | slide_attackers(board, t, target, by, board.occ_all())
+    attackers_under(board, t, target, by, board.occ_all())
 }
 
-/// When `from` -> `to` answers the only check on `ksq` by capturing the
-/// checker or blocking its ray, does it leave the king safe? Every step
-/// attacker is gone by then, so only a slider opened by leaving `from`
-/// can still give check.
+/// All `by` pieces attacking `target` under occupancy `occ`.
 #[inline]
-fn stays_safe(
-    board: &Board,
-    t: &BbTables,
-    ksq: Square,
-    from: Square,
-    to: Square,
-    opp: Color,
-) -> bool {
-    let occ = (board.occ_all() & !bb_bit(from)) | bb_bit(to);
-    let mut cand = aligned_sliders(board, t, ksq, opp) & !bb_bit(to);
-    while cand != 0 {
-        let sq = cand.trailing_zeros() as Square;
-        cand &= cand - 1;
-        if t.between[ksq as usize][sq as usize] & occ == 0 {
-            return false;
-        }
-    }
-    true
+fn attackers_under(board: &Board, t: &BbTables, target: Square, by: Color, occ: Bb) -> Bb {
+    step_attackers(board, t, target, by) | slide_attackers(board, t, target, by, occ)
 }
 
 /// Squares attacked by the piece on `sq`, up to and including the first
@@ -404,28 +478,7 @@ pub(crate) fn adjacent_squares(sq: Square) -> u128 {
 #[inline]
 pub(crate) fn count_attackers_both(board: &Board, target: Square) -> [u32; 2] {
     let t = bb_tables();
-    let occ_all = board.occ_all();
-    let mut counts = [0u32; 2];
-    for by in [Color::Black, Color::White] {
-        let mut cand = t.step_attack_all[by.opp() as usize][target as usize] & board.occ(by);
-        while cand != 0 {
-            let sq = cand.trailing_zeros() as Square;
-            cand &= cand - 1;
-            let p = board.squares[sq as usize].unwrap();
-            if t.step_attack[p.kind as usize][by as usize][sq as usize] & bb_bit(target) != 0 {
-                counts[by as usize] += 1;
-            }
-        }
-        let mut cand = aligned_sliders(board, t, target, by);
-        while cand != 0 {
-            let sq = cand.trailing_zeros() as Square;
-            cand &= cand - 1;
-            if t.between[target as usize][sq as usize] & occ_all == 0 {
-                counts[by as usize] += 1;
-            }
-        }
-    }
-    counts
+    [Color::Black, Color::White].map(|by| count_few(attackers_bb(board, t, target, by)))
 }
 
 pub fn is_attacked(board: &Board, target: Square, by: Color) -> bool {
@@ -523,6 +576,12 @@ fn push_move_variants(out: &mut Vec<Move>, from: Square, to: Square, piece: Piec
 /// Basic drop legality on an empty square: dead rank and nifu
 /// (own-king safety can never be harmed by a drop).
 fn drop_square_ok(board: &Board, mover: Color, hk: HandKind, to: Square) -> bool {
+    may_drop(board.pawns() & board.occ(mover), mover, hk, to)
+}
+
+/// [`drop_square_ok`] for a `mover` whose pawns stand on `pawns`.
+#[inline]
+fn may_drop(pawns: Bb, mover: Color, hk: HandKind, to: Square) -> bool {
     let kind = hk.to_piece_kind();
     if is_dead_rank(mover, kind, rank_of(to)) {
         return false;
@@ -537,7 +596,7 @@ fn drop_square_ok(board: &Board, mover: Color, hk: HandKind, to: Square) -> bool
         }
         m
     };
-    hk != HandKind::Pawn || board.pawns() & board.occ(mover) & (FILE << file_of(to)) == 0
+    hk != HandKind::Pawn || pawns & (FILE << file_of(to)) == 0
 }
 
 /// Pseudo-legal board moves for the side to move (before own-king
@@ -634,11 +693,21 @@ const DIR_STEP: [i32; 8] = [-10, -8, 8, 10, -1, 1, -9, 9];
 const DIAG_DIRS: [usize; 4] = [0, 1, 2, 3];
 const ORTHO_DIRS: [usize; 4] = [4, 5, 6, 7];
 
+/// The squares from which the pieces of one colour step to a given square.
+#[derive(Clone, Copy)]
+struct StepsTo {
+    /// By the classes of [`Board::steppers`].
+    from: [Bb; 5],
+    /// The squares it shares a side with, and those it shares a corner with.
+    beside: Bb,
+    corner: Bb,
+}
+
 struct BbTables {
     /// Step-attack sets: [kind][color][square].
     step_attack: [[[Bb; 81]; 2]; 14],
-    /// Union of step-attack sets over all kinds: [color][square].
-    step_attack_all: [[Bb; 81]; 2],
+    /// Where step attacks come from: [color][target].
+    steps_to: [[StepsTo; 81]; 2],
     /// Ray squares (excluding the origin): [square][dir].
     ray: [[Bb; 8]; 81],
     /// Union of the four diagonal and of the four orthogonal rays:
@@ -646,6 +715,64 @@ struct BbTables {
     slide_lines: [[Bb; 2]; 81],
     /// Squares strictly between two aligned squares: [a][b].
     between: [[Bb; 81]; 81],
+    /// Squares from which some step attack reaches a square next to a king:
+    /// [color][king].
+    near_steps: [[Bb; 81]; 2],
+    /// The rays, one bit each, that lead from a square to a king or to a
+    /// square next to it: [square][king].
+    near_rays: [[u8; 81]; 81],
+    /// How to check next to a king that has some flights left:
+    /// [color][flights]. See [`flight_bits`].
+    contact: [[Contact; 256]; 2],
+    /// Squares from which a kind might check a king in one move, were the
+    /// board empty: [color][king][kind].
+    near_check: [[[Bb; 14]; 81]; 2],
+}
+
+/// The checks next to the king and by a knight that could hold a given set of
+/// flights all at once.
+#[derive(Clone, Copy)]
+#[repr(align(64))]
+struct Contact {
+    /// The kinds that do, one bit each, by place. See [`contact_place`].
+    kinds: [u16; 10],
+    /// The places where a kind does, one bit each.
+    places: [u16; 14],
+}
+
+/// The squares next to a king, as offsets in ascending order.
+const NEAR_OFFSETS: [i32; 8] = [-10, -9, -8, -1, 1, 8, 9, 10];
+
+/// Which of the squares next to `ksq` are in `set`, one bit each in the order
+/// of [`NEAR_OFFSETS`]. `set` holds no other squares.
+#[inline]
+fn flight_bits(set: Bb, ksq: Square) -> usize {
+    let w = if ksq >= 10 {
+        (set >> (ksq - 10)) as u32
+    } else {
+        (set << (10 - ksq)) as u32
+    };
+    (w & 7 | w >> 6 & 8 | w >> 7 & 16 | w >> 13 & 0xe0) as usize
+}
+
+/// Number of the square `to`, which is next to `ksq` or a knight's jump away
+/// from it: the bit [`flight_bits`] gives it, or 8 and 9 for the jumps.
+#[inline]
+fn contact_place(ksq: Square, to: Square) -> usize {
+    const PLACE: [u8; 21] = {
+        let mut p = [0; 21];
+        let mut i = 0;
+        while i < 8 {
+            p[(NEAR_OFFSETS[i] + 10) as usize] = i as u8;
+            i += 1;
+        }
+        p
+    };
+    let d = i32::from(to) - i32::from(ksq);
+    match d {
+        -10..=10 => PLACE[(d + 10) as usize] as usize,
+        _ => 8 + usize::from(file_of(to) > file_of(ksq)),
+    }
 }
 
 static BB_TABLES: std::sync::OnceLock<BbTables> = std::sync::OnceLock::new();
@@ -709,6 +836,23 @@ fn bb_tables() -> &'static BbTables {
                 step_attack_all[color as usize][sq as usize] = all;
             }
         }
+        // What a kind attacks from a square is where the other colour's
+        // attack it from.
+        let steps_to = [Color::Black, Color::White].map(|by| {
+            let from =
+                |kind: PieceKind, sq: usize| step_attack[kind as usize][by.opp() as usize][sq];
+            std::array::from_fn(|sq| StepsTo {
+                from: [
+                    from(PieceKind::Pawn, sq),
+                    from(PieceKind::Knight, sq),
+                    from(PieceKind::Silver, sq),
+                    from(PieceKind::Gold, sq),
+                    from(PieceKind::King, sq),
+                ],
+                beside: from(PieceKind::Horse, sq),
+                corner: from(PieceKind::Dragon, sq),
+            })
+        });
         let mut ray = [[0 as Bb; 8]; 81];
         for sq in 0..81u8 {
             for dir in 0..8 {
@@ -754,12 +898,82 @@ fn bb_tables() -> &'static BbTables {
                 between[a as usize][b as usize] = set;
             }
         }
+        let mut near_steps = [[0 as Bb; 81]; 2];
+        let mut near_rays = [[0u8; 81]; 81];
+        for ksq in 0..81usize {
+            let near = step_attack[PieceKind::King as usize][0][ksq];
+            for n in 0..81usize {
+                if near & bb_bit(n as Square) != 0 {
+                    near_steps[0][ksq] |= step_attack_all[1][n];
+                    near_steps[1][ksq] |= step_attack_all[0][n];
+                }
+                for dir in 0..8 {
+                    if ray[n][dir] & (near | bb_bit(ksq as Square)) != 0 {
+                        near_rays[n][ksq] |= 1 << dir;
+                    }
+                }
+            }
+        }
+        // What a piece attacks if nothing is in between.
+        let reach = |kind: PieceKind, us: Color, sq: Square| -> Bb {
+            let [diag, ortho] = slide_lines[sq as usize];
+            step_attack[kind as usize][us as usize][sq as usize]
+                | match kind {
+                    PieceKind::Bishop | PieceKind::Horse => diag,
+                    PieceKind::Rook | PieceKind::Dragon => ortho,
+                    PieceKind::Lance => ray[sq as usize][lance_dir(us.opp())],
+                    _ => 0,
+                }
+        };
+        // Around a king in the middle of the board; it is the same elsewhere.
+        const MIDDLE: Square = 40;
+        let mut contact = [[Contact {
+            kinds: [0; 10],
+            places: [0; 14],
+        }; 256]; 2];
+        for us in [Color::Black, Color::White] {
+            let near = step_attack[PieceKind::King as usize][0][MIDDLE as usize];
+            let jumps = step_attack[PieceKind::Knight as usize][us.opp() as usize][MIDDLE as usize];
+            for to in (0..81u8).filter(|&to| (near | jumps) & bb_bit(to) != 0) {
+                for kind in KINDS.into_iter().filter(|&k| k != PieceKind::King) {
+                    let reach = reach(kind, us, to);
+                    if reach & bb_bit(MIDDLE) == 0 {
+                        continue;
+                    }
+                    let held = flight_bits(near & (reach | bb_bit(to)), MIDDLE);
+                    for (flights, row) in contact[us as usize].iter_mut().enumerate() {
+                        if flights & !held == 0 {
+                            let place = contact_place(MIDDLE, to);
+                            row.kinds[place] |= 1 << kind as u32;
+                            row.places[kind as usize] |= 1 << place;
+                        }
+                    }
+                }
+            }
+        }
+        let near_check = [Color::Black, Color::White].map(|us| {
+            std::array::from_fn(|ksq| {
+                KINDS.map(|kind| {
+                    let from = reach(kind, us.opp(), ksq as Square)
+                        | kind
+                            .promoted()
+                            .map_or(0, |k| reach(k, us.opp(), ksq as Square));
+                    (0..81u8)
+                        .filter(|&sq| reach(kind, us, sq) & from != 0)
+                        .fold(0, |set, sq| set | bb_bit(sq))
+                })
+            })
+        });
         BbTables {
             step_attack,
-            step_attack_all,
+            steps_to,
             ray,
             slide_lines,
             between,
+            near_steps,
+            near_rays,
+            contact,
+            near_check,
         }
     })
 }
@@ -848,6 +1062,16 @@ pub fn evasion_moves(board: &Board) -> (Vec<Move>, Vec<Move>) {
     (real, inter)
 }
 
+/// Where the king of `mover` on `ksq` can go.
+#[inline]
+fn flights(board: &Board, t: &BbTables, ksq: Square, mover: Color) -> Bb {
+    let opp = mover.opp();
+    // Without the king, so that sliders reach through the square it leaves.
+    let occ = board.occ_all() & !bb_bit(ksq);
+    let held = attacks_around(board, t, ksq, opp, occ, 0).once;
+    adjacent_squares(ksq) & !held & !board.occ(mover) & !board.king_sq(opp).map_or(0, bb_bit)
+}
+
 /// Allocation-reusing variant of [`evasion_moves`]. Clears `real` and `inter`
 /// and fills them with the exact same move sets in the exact same order.
 pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<Move>) {
@@ -859,31 +1083,22 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
     };
     let t = bb_tables();
     let opp = mover.opp();
-    let checkers = attackers_bb(board, t, ksq, opp);
+    let (checkers, pins) = checkers_and_pins(board, t, ksq, opp);
     if checkers == 0 {
         *real = legal_moves(board);
         return;
     }
-    // King moves (real defences), in the original destination order.
-    let occ_xray = board.occ_all() & !bb_bit(ksq);
-    let own = board.occ(mover);
-    for &(df, dr) in STEP_KING {
-        let Some(to) = make_sq(file_of(ksq) + df, rank_of(ksq) + dr) else {
-            continue;
-        };
-        if own & bb_bit(to) != 0
-            || board.squares[to as usize].is_some_and(|p| p.kind == PieceKind::King)
-        {
-            continue;
-        }
-        if !attacked_under(board, t, to, opp, occ_xray) {
-            real.push(Move {
-                from: Some(ksq),
-                to,
-                promote: false,
-                drop_kind: None,
-            });
-        }
+    // King moves (real defences), by ascending destination.
+    let mut dests = flights(board, t, ksq, mover);
+    while dests != 0 {
+        let to = dests.trailing_zeros() as Square;
+        dests &= dests - 1;
+        real.push(Move {
+            from: Some(ksq),
+            to,
+            promote: false,
+            drop_kind: None,
+        });
     }
     if checkers & (checkers - 1) != 0 {
         return;
@@ -891,13 +1106,11 @@ pub fn evasion_moves_into(board: &Board, real: &mut Vec<Move>, inter: &mut Vec<M
     let csq = checkers.trailing_zeros() as Square;
     // Moves of the other pieces that end on `to`, by ascending origin.
     let push_board_moves = |to: Square, out: &mut Vec<Move>| {
-        let mut froms = attackers_bb(board, t, to, mover) & !bb_bit(ksq);
+        let mut froms = attackers_bb(board, t, to, mover) & !bb_bit(ksq) & !pins;
         while froms != 0 {
             let sq = froms.trailing_zeros() as Square;
             froms &= froms - 1;
-            if stays_safe(board, t, ksq, sq, to, opp) {
-                push_move_variants(out, sq, to, board.squares[sq as usize].unwrap());
-            }
+            push_move_variants(out, sq, to, board.squares[sq as usize].unwrap());
         }
     };
     // Captures of the checking piece (real defences).
@@ -947,36 +1160,17 @@ pub fn count_evasions(board: &Board) -> (u32, u32) {
     };
     let t = bb_tables();
     let opp = mover.opp();
-    let checkers = attackers_bb(board, t, ksq, opp);
+    let (checkers, pins) = checkers_and_pins(board, t, ksq, opp);
     if checkers == 0 {
         return (legal_moves(board).len() as u32, 0);
     }
-    let mut real = 0;
-    let occ_xray = board.occ_all() & !bb_bit(ksq);
-    let mut dests =
-        t.step_attack[PieceKind::King as usize][mover as usize][ksq as usize] & !board.occ(mover);
-    while dests != 0 {
-        let to = dests.trailing_zeros() as Square;
-        dests &= dests - 1;
-        real += u32::from(
-            board.squares[to as usize].is_none_or(|p| p.kind != PieceKind::King)
-                && !attacked_under(board, t, to, opp, occ_xray),
-        );
-    }
+    let mut real = (flight_bits(flights(board, t, ksq, mover), ksq) as u8).count_ones();
     if checkers & (checkers - 1) != 0 {
         return (real, 0);
     }
     let csq = checkers.trailing_zeros() as Square;
-    let movers_to = |to: Square| -> u32 {
-        let mut froms = attackers_bb(board, t, to, mover) & !bb_bit(ksq);
-        let mut n = 0;
-        while froms != 0 {
-            let sq = froms.trailing_zeros() as Square;
-            froms &= froms - 1;
-            n += u32::from(stays_safe(board, t, ksq, sq, to, opp));
-        }
-        n
-    };
+    let movers_to =
+        |to: Square| -> u32 { count_few(attackers_bb(board, t, to, mover) & !bb_bit(ksq) & !pins) };
     real += movers_to(csq);
     let mut rest = t.between[csq as usize][ksq as usize];
     if rest == 0 {
@@ -1009,6 +1203,127 @@ pub fn count_evasions(board: &Board) -> (u32, u32) {
     (real, squares)
 }
 
+/// What the checks of one attacker node have in common. With it the replies
+/// to a check are counted without playing it.
+pub(crate) struct CheckView {
+    ksq: Square,
+    /// The attacker's attacks.
+    around: Around,
+    /// Where a piece that comes or goes changes what a slider does near the
+    /// king: the rays that lead there and the sliders in line with the king.
+    lines: Bb,
+    /// The pieces that alone stand between the king and a slider.
+    pins: Bb,
+}
+
+impl CheckView {
+    /// `None` if the board has another king too or none, or if the king is
+    /// in check already.
+    pub(crate) fn new(board: &Board) -> Option<Self> {
+        let us = board.turn;
+        let ksq = board.king_sq(us.opp())?;
+        if board.king_sq(us).is_some() {
+            return None;
+        }
+        let t = bb_tables();
+        let (checkers, pins) = checkers_and_pins(board, t, ksq, us);
+        if checkers != 0 {
+            return None;
+        }
+        // No slider reaches the king, so lifting it makes no difference.
+        let around = attacks_around(board, t, ksq, us, board.occ_all(), 0);
+        let mut cand = aligned_sliders(board, t, ksq, us);
+        let mut lines = around.rays | cand;
+        while cand != 0 {
+            let sq = cand.trailing_zeros() as Square;
+            cand &= cand - 1;
+            lines |= t.between[ksq as usize][sq as usize];
+        }
+        Some(Self {
+            ksq,
+            around,
+            lines,
+            pins,
+        })
+    }
+
+    /// For the check `mv`: [`count_evasions`] of the position after it, and
+    /// whether the checking side has as many pieces at its destination as the
+    /// other one, not counting the piece that moved.
+    pub(crate) fn replies(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
+        let t = bb_tables();
+        let us = board.turn;
+        let them = us.opp();
+        let ksq = self.ksq;
+        let king = bb_bit(ksq);
+        let to = bb_bit(mv.to);
+        let before = board.occ_all();
+        let (kind, from, left) = match mv.from {
+            None => (mv.drop_kind.unwrap(), 0, 0),
+            Some(sq) => {
+                let kind = board.squares[sq as usize].unwrap().kind;
+                let now = if mv.promote {
+                    kind.promoted().unwrap()
+                } else {
+                    kind
+                };
+                (now, bb_bit(sq), attacks_from(t, kind, us, sq, before))
+            }
+        };
+        let occ = before & !from | to;
+        let reach = attacks_from(t, kind, us, mv.to, occ & !king);
+        let (held, pins, checkers) = if (from | to & !before) & self.lines == 0 {
+            (self.around.twice | self.around.once & !left, self.pins, to)
+        } else {
+            let held = attacks_around(board, t, ksq, us, occ & !king, from).once;
+            let (checkers, pins) = slider_checks(board, t, ksq, us, occ, from);
+            let direct = if reach & king != 0 { to } else { 0 };
+            (held, pins, checkers | direct)
+        };
+        let theirs = board.occ(them) & !to;
+        let flights = adjacent_squares(ksq) & !(held | reach) & !theirs;
+        let mut moves = (flight_bits(flights, ksq) as u8).count_ones();
+        let defenders = attackers_under(board, t, mv.to, them, occ);
+        let backed = if defenders & !king == 0 {
+            defenders == 0 || held & to != 0
+        } else {
+            let supporters = attackers_under(board, t, mv.to, us, occ) & !from;
+            count_few(supporters) >= count_few(defenders)
+        };
+        if checkers & (checkers - 1) != 0 {
+            return ((moves, 0), backed);
+        }
+        let csq = checkers.trailing_zeros() as Square;
+        let free = theirs & !king & !pins;
+        moves += count_few(
+            free & if csq == mv.to {
+                defenders
+            } else {
+                attackers_under(board, t, csq, them, occ)
+            },
+        );
+        let mut blocks = t.between[csq as usize][ksq as usize];
+        if blocks == 0 {
+            return ((moves, 0), backed);
+        }
+        let hand = *board.hand(them);
+        if hand[HandKind::Silver as usize..].iter().any(|&n| n != 0) {
+            return ((moves, count_few(blocks)), backed);
+        }
+        let pawns = board.pawns() & theirs;
+        let mut squares = 0;
+        while blocks != 0 {
+            let sq = blocks.trailing_zeros() as Square;
+            blocks &= blocks - 1;
+            let drop = [HandKind::Pawn, HandKind::Lance, HandKind::Knight]
+                .into_iter()
+                .any(|hk| hand[hk as usize] != 0 && may_drop(pawns, them, hk, sq));
+            squares += u32::from(drop || attackers_under(board, t, sq, them, occ) & free != 0);
+        }
+        ((moves, squares), backed)
+    }
+}
+
 /// A move that mates at once with a check from next to the king or by a
 /// knight, if there is one. Checks from further away and pawn drops are not
 /// tried.
@@ -1022,32 +1337,21 @@ pub fn contact_mate(board: &mut Board) -> Option<Move> {
     let occ = board.occ_all();
     // With the king lifted: which squares around it do we attack, and to
     // which of the others could it move?
-    let mut held: Bb = 0;
-    let mut rest = near;
-    while rest != 0 {
-        let sq = rest.trailing_zeros() as Square;
-        rest &= rest - 1;
-        if attacked_under(board, t, sq, us, occ & !bb_bit(ksq)) {
-            held |= bb_bit(sq);
-        }
-    }
+    let Around {
+        once: held,
+        twice,
+        rays,
+    } = attacks_around(board, t, ksq, us, occ & !bb_bit(ksq), 0);
     let flights = near & !held & !board.occ(them);
-    // The squares a piece may attack from `sq`, ignoring what is in between.
-    let reach = |kind: PieceKind, sq: Square| -> Bb {
-        let [diag, ortho] = t.slide_lines[sq as usize];
-        t.step_attack[kind as usize][us as usize][sq as usize]
-            | match kind {
-                PieceKind::Bishop | PieceKind::Horse => diag,
-                PieceKind::Rook | PieceKind::Dragon => ortho,
-                PieceKind::Lance => t.ray[sq as usize][lance_dir(them)],
-                _ => 0,
-            }
-    };
-    // Does `kind` on `to` check, and could it hold every flight?
-    let fits = |kind: PieceKind, to: Square| {
-        let r = reach(kind, to);
-        r & bb_bit(ksq) != 0 && flights & !bb_bit(to) & !r == 0
-    };
+    // The checks that could hold every flight.
+    let fits = &t.contact[us as usize][flight_bits(flights, ksq)];
+    // Leaving one of these squares opens a line, which `fits` does not see.
+    let openers = rays & board.occ(us);
+    let pins = slider_checks(board, t, ksq, us, occ, 0).1;
+    // A piece that another one than the king takes does not mate either,
+    // again unless it opens a line.
+    let idle = bb_bit(ksq) | pins;
+    let taken = |board: &Board, to: Square| attackers_bb(board, t, to, them) & !idle != 0;
     let mates = |board: &mut Board, mv: Move| {
         let undo = board.make_move(mv);
         let mate = in_check(board, them) && !in_check(board, us) && !any_evasion(board);
@@ -1055,19 +1359,21 @@ pub fn contact_mate(board: &mut Board) -> Option<Move> {
         mate
     };
 
+    // A piece dropped next to the king needs support.
+    let supported = flight_bits(held & !occ, ksq) as u16;
     let hand = *board.hand(us);
     for hk in HandKind::ALL {
-        if hk == HandKind::Pawn || hand[hk as usize] == 0 {
+        let kind = hk.to_piece_kind();
+        if hk == HandKind::Pawn || hand[hk as usize] == 0 || fits.places[kind as usize] == 0 {
             continue;
         }
-        let kind = hk.to_piece_kind();
-        // A piece dropped next to the king needs support.
-        let mut dests = !occ
-            & if kind == PieceKind::Knight {
-                jumps
-            } else {
-                held
-            };
+        let mut dests = if kind == PieceKind::Knight {
+            jumps & !occ
+        } else if fits.places[kind as usize] & supported != 0 {
+            held & !occ
+        } else {
+            0
+        };
         while dests != 0 {
             let to = dests.trailing_zeros() as Square;
             dests &= dests - 1;
@@ -1077,37 +1383,50 @@ pub fn contact_mate(board: &mut Board) -> Option<Move> {
                 promote: false,
                 drop_kind: Some(kind),
             };
-            if fits(kind, to) && mates(board, mv) {
+            if fits.kinds[contact_place(ksq, to)] >> kind as u32 & 1 != 0
+                && !taken(board, to)
+                && mates(board, mv)
+            {
                 return Some(mv);
             }
         }
     }
 
-    let mut dests = (near | jumps) & !board.occ(us);
+    // The king takes a piece next to it that nothing else supports.
+    let mut dests = !board.occ(us)
+        & if openers != 0 {
+            near | jumps
+        } else if board.steppers()[1] & board.occ(us) != 0 {
+            near & twice | jumps
+        } else {
+            near & twice
+        };
+    // The kinds that check at all.
+    let checks = &t.contact[us as usize][0];
     while dests != 0 {
         let to = dests.trailing_zeros() as Square;
         dests &= dests - 1;
+        let place = contact_place(ksq, to);
+        let fit = fits.kinds[place];
+        let plain = fit != 0 && bb_bit(to) & near & !twice == 0;
+        if !plain && openers == 0 {
+            continue;
+        }
         let mut froms = attackers_bb(board, t, to, us);
+        if !plain || taken(board, to) {
+            froms &= openers;
+        }
         while froms != 0 {
             let from = froms.trailing_zeros() as Square;
             froms &= froms - 1;
             let piece = board.squares[from as usize].unwrap();
-            // Leaving `from` may open a line, which `fits` does not see.
-            let opens = slide_attackers(board, t, from, us, occ) != 0;
-            // The king takes a piece next to it that nothing else supports.
-            if !opens
-                && near & bb_bit(to) != 0
-                && !attacked_under_without(
-                    board,
-                    t,
-                    to,
-                    us,
-                    occ & !bb_bit(ksq) & !bb_bit(from),
-                    from,
-                )
-            {
-                continue;
-            }
+            let fit = if openers & bb_bit(from) == 0 {
+                fit
+            } else if pins & bb_bit(from) == 0 {
+                checks.kinds[place]
+            } else {
+                !0
+            };
             let (moves, n) = move_variants_stack(from, to, piece);
             for &mv in &moves[..n] {
                 let kind = if mv.promote {
@@ -1115,7 +1434,7 @@ pub fn contact_mate(board: &mut Board) -> Option<Move> {
                 } else {
                     piece.kind
                 };
-                if (opens || fits(kind, to)) && mates(board, mv) {
+                if fit >> kind as u32 & 1 != 0 && mates(board, mv) {
                     return Some(mv);
                 }
             }
@@ -1155,37 +1474,19 @@ pub fn any_evasion(board: &Board) -> bool {
     };
     let t = bb_tables();
     let opp = mover.opp();
-    let checkers = attackers_bb(board, t, ksq, opp);
+    let (checkers, pins) = checkers_and_pins(board, t, ksq, opp);
     if checkers == 0 {
         return !legal_moves(board).is_empty();
     }
-    let occ_xray = board.occ_all() & !bb_bit(ksq);
-    let mut dests =
-        t.step_attack[PieceKind::King as usize][mover as usize][ksq as usize] & !board.occ(mover);
-    while dests != 0 {
-        let to = dests.trailing_zeros() as Square;
-        dests &= dests - 1;
-        if board.squares[to as usize].is_none_or(|p| p.kind != PieceKind::King)
-            && !attacked_under(board, t, to, opp, occ_xray)
-        {
-            return true;
-        }
+    if flights(board, t, ksq, mover) != 0 {
+        return true;
     }
     if checkers & (checkers - 1) != 0 {
         return false;
     }
     let csq = checkers.trailing_zeros() as Square;
-    let board_move_to = |to: Square| -> bool {
-        let mut froms = attackers_bb(board, t, to, mover) & !bb_bit(ksq);
-        while froms != 0 {
-            let sq = froms.trailing_zeros() as Square;
-            froms &= froms - 1;
-            if stays_safe(board, t, ksq, sq, to, opp) {
-                return true;
-            }
-        }
-        false
-    };
+    let board_move_to =
+        |to: Square| -> bool { attackers_bb(board, t, to, mover) & !bb_bit(ksq) & !pins != 0 };
     if board_move_to(csq) {
         return true;
     }
@@ -1650,83 +1951,13 @@ pub(crate) fn check_drop_kinds(board: &Board) -> u8 {
     })
 }
 
-/// Squares holding a `mover` piece that stands as the *only* piece
-/// between a friendly slider and the opponent king on `ksq`: if such
-/// a piece moves, the slider behind it gives discovered check, so
-/// every destination of a blocker piece is a checking-move
-/// candidate. With two or more pieces in between, the next occupied
-/// square beyond the nearest one is another blocker rather than the
-/// slider, so nothing is marked -- correct, because no single move
-/// can open such a ray.
-fn discovered_check_blockers(
-    board: &Board,
-    ksq: Square,
-    mover: Color,
-    t: &BbTables,
-    occ: Bb,
-) -> (Bb, [(Square, Square); 8], usize) {
-    let mut blockers: Bb = 0;
-    let mut slider_sq = [(0 as Square, 0 as Square); 8];
-    let mut len = 0usize;
-    let mut sliders = aligned_sliders(board, t, ksq, mover);
-    while sliders != 0 {
-        let ssq = sliders.trailing_zeros() as Square;
-        sliders &= sliders - 1;
-        let between = t.between[ksq as usize][ssq as usize] & occ;
-        if between != 0 && between & (between - 1) == 0 && between & board.occ(mover) != 0 {
-            blockers |= between;
-            slider_sq[len] = (between.trailing_zeros() as Square, ssq);
-            len += 1;
-        }
-    }
-    (blockers, slider_sq, len)
-}
-
-/// For each `mover` piece, the squares it may move to without
-/// exposing its own king: a piece is *pinned* when it is the only
-/// piece between its king and an opponent slider on one ray; it may
-/// then only move along that ray (up to and including capturing
-/// the slider). Unpinned pieces get 0 (no restriction). Indexed by
-/// square; meaningful only where a `mover` piece stands.
-fn pinned_lines(
-    board: &Board,
-    own_ksq: Square,
-    mover: Color,
-    t: &BbTables,
-    occ: Bb,
-) -> ([(Square, Bb); 8], usize) {
-    let mut pin = [(0 as Square, 0 as Bb); 8];
-    let mut len = 0usize;
-    let mut sliders = aligned_sliders(board, t, own_ksq, mover.opp());
-    while sliders != 0 {
-        let ssq = sliders.trailing_zeros() as Square;
-        sliders &= sliders - 1;
-        let line = t.between[own_ksq as usize][ssq as usize];
-        let between = line & occ;
-        if between != 0 && between & (between - 1) == 0 && between & board.occ(mover) != 0 {
-            // Ray squares from the king up to and including the pinning
-            // slider.
-            pin[len] = (between.trailing_zeros() as Square, line | bb_bit(ssq));
-            len += 1;
-        }
-    }
-    (pin, len)
-}
-
 /// Checking moves for the attacker (side to move), with uchifuzume
 /// removed: a pawn drop that delivers immediate mate is illegal and
 /// excluded. Same result set as filtering all legal moves, but board
 /// moves are pre-filtered to the only ones that can possibly give
 /// check (the moved piece attacks the king after the move, or it
 /// uncovers a friendly slider), and drops are only generated on
-/// squares that attack the opponent king. The pre-filter is computed
-/// with bitboard attack sets (`attacks_to` for each kind the piece can
-/// be after the move). Candidates whose check and
-/// own-king safety are both proven by the bitboard analysis (direct
-/// attack membership or a discovered-check blocker leaving its ray;
-/// unpinned piece or a move along its pin ray) skip the apply-and-
-/// test verification; all other candidates are verified exactly, so
-/// the result is identical to the reference filter.
+/// squares that attack the opponent king.
 pub fn checking_moves(board: &Board) -> Vec<Move> {
     let mut out = Vec::new();
     checking_moves_into(board, &mut out);
@@ -1740,259 +1971,184 @@ pub fn checking_moves_into(board: &Board, out: &mut Vec<Move>) {
     let mover = board.turn;
     let opp = mover.opp();
     let Some(ksq) = board.king_sq(opp) else {
-        // With no opponent king, `in_check(_, opp)` is always false,
-        // so the reference filter over all moves returns nothing.
+        // Without a king there is nothing to check.
         return;
     };
     let t = bb_tables();
-    let occ_all: Bb = board.occ(Color::Black) | board.occ(Color::White);
-    let (blockers, blocker_slider, blocker_len) =
-        discovered_check_blockers(board, ksq, mover, t, occ_all);
-    // On a (game-illegal) root where the opponent is *already* in
-    // check, the reference filter also returns moves that merely
-    // preserve the existing check; the candidate filter below only
-    // finds moves that create one. Fall back to the full filter for
-    // board moves in that case (drops are unaffected: the reference
-    // generates them directly either way).
-    let root_in_check = in_check(board, opp);
-    // The verification skips below rest on two proofs: the move
-    // certainly gives check (direct attack set membership, or a
-    // discovered-check blocker leaving its ray for good), and the
-    // mover's own king certainly stays safe (the moving piece is
-    // not the king and is either unpinned or stays on its pin ray).
-    // When the mover is itself in check, a candidate must also
-    // resolve that check, which the proofs do not cover, so the
-    // skips are disabled then.
-    let mover_in_check = !root_in_check && in_check(board, mover);
-    let (pins, pin_len) = if !root_in_check && !mover_in_check {
-        match board.king_sq(mover) {
-            Some(own_ksq) => pinned_lines(board, own_ksq, mover, t, occ_all),
-            None => ([(0 as Square, 0 as Bb); 8], 0),
-        }
-    } else {
-        ([(0 as Square, 0 as Bb); 8], 0)
-    };
-    // Process one candidate destination of the piece on `sq`
-    // (`is_blocker`, `b_between`, `b_slider`, `pin_bb` are the
-    // per-piece values from the enclosing loop).
-    macro_rules! visit_to {
-        ($sq:expr, $piece:expr, $to:expr, $cand_keep:expr, $cand_prom:expr, $is_blocker:expr, $b_between:expr, $b_slider:expr, $pin_bb:expr) => {{
-            let to = $to;
-            let (cands, cands_len) = move_variants_stack($sq, to, $piece);
-            for &mv in &cands[..cands_len] {
-                if root_in_check {
-                    let next = board.apply(mv);
-                    if in_check(&next, mover) {
-                        continue;
-                    }
-                    if !in_check(&next, opp) {
-                        continue;
-                    }
-                    out.push(mv);
-                    continue;
-                }
-                // The attack test uses the piece as it will be
-                // *after* the move: promotion changes the attack
-                // set (a pawn checking as a tokin, a silver losing
-                // its backward diagonals, ...).
-                let direct = (if mv.promote { $cand_prom } else { $cand_keep }) & bb_bit(to) != 0;
-                let gives =
-                    direct || ($is_blocker && to != $b_slider && $b_between & bb_bit(to) == 0);
-                if !gives {
-                    continue;
-                }
-                let safe = !mover_in_check
-                    && $piece.kind != PieceKind::King
-                    && ($pin_bb == 0 || $pin_bb & bb_bit(to) != 0);
-                if safe {
-                    out.push(mv);
-                    continue;
-                }
-                let next = board.apply(mv);
-                if in_check(&next, mover) {
-                    continue;
-                }
-                if !in_check(&next, opp) {
-                    continue;
-                }
-                out.push(mv);
-            }
-        }};
-    }
-    // Squares from which a `mover` piece of a kind attacks the king. The
+    let occ = board.occ_all();
+    let mine = board.occ(mover);
+    // `blockers` alone stand between the king and one of our sliders. Those
+    // that are ours check by leaving the line.
+    let (checkers, blockers) = checkers_and_pins(board, t, ksq, mover);
+    // Squares from which a piece of ours of a kind attacks the king. The
     // moving piece's origin counts as occupied. Vacating it would only
     // extend a ray it stands on first, where a kind sliding along that ray
-    // would already be giving check; that case takes `root_in_check`.
-    let slide = |dirs: [usize; 4]| {
-        dirs.iter()
-            .fold(0, |a, &d| a | ray_attacks(t, ksq, d, occ_all))
-    };
+    // would already be giving check.
+    let slide = |dirs: [usize; 4]| dirs.iter().fold(0, |a, &d| a | ray_attacks(t, ksq, d, occ));
     let (diag, ortho) = (slide(DIAG_DIRS), slide(ORTHO_DIRS));
-    let lance = ray_attacks(t, ksq, lance_dir(mover), occ_all);
     let check_from = |kind: PieceKind| -> Bb {
         t.step_attack[kind as usize][opp as usize][ksq as usize]
             | match kind {
                 PieceKind::Bishop | PieceKind::Horse => diag,
                 PieceKind::Rook | PieceKind::Dragon => ortho,
-                PieceKind::Lance => lance,
+                PieceKind::Lance => ortho & t.ray[ksq as usize][lance_dir(mover)],
                 _ => 0,
             }
     };
-    let mut mine = board.occ(mover);
-    while mine != 0 {
-        let sq = mine.trailing_zeros() as Square;
-        mine &= mine - 1;
-        let Some(piece) = board.squares[sq as usize] else {
+    let near_check = &t.near_check[mover as usize][ksq as usize];
+    let mut rest = mine;
+    if checkers != 0 {
+        keep_checking(board, out);
+        rest = 0;
+    }
+    while rest != 0 {
+        let sq = rest.trailing_zeros() as Square;
+        rest &= rest - 1;
+        let piece = board.squares[sq as usize].unwrap();
+        let blocks = blockers & bb_bit(sq) != 0;
+        if near_check[piece.kind as usize] & bb_bit(sq) == 0 && !blocks {
             continue;
-        };
-        let is_blocker = blockers & bb_bit(sq) != 0;
-        let (b_between, b_slider) = if is_blocker {
-            let s = blocker_slider[..blocker_len]
-                .iter()
-                .find(|x| x.0 == sq)
-                .map_or(0, |x| x.1);
-            (t.between[s as usize][ksq as usize], s)
-        } else {
-            (0, 0)
-        };
-        let pin_bb = pins[..pin_len]
-            .iter()
-            .find(|x| x.0 == sq)
-            .map_or(0, |x| x.1);
-        let (cand_keep, cand_prom) = if root_in_check {
-            (!0, !0)
-        } else {
-            let keep = check_from(piece.kind);
-            let prom = piece.kind.promoted().map_or(0, check_from);
-            if !is_blocker {
-                // Everything the piece could reach on an empty board.
-                let [diag, ortho] = t.slide_lines[sq as usize];
-                let reach = t.step_attack[piece.kind as usize][mover as usize][sq as usize]
-                    | match piece.kind {
-                        PieceKind::Bishop | PieceKind::Horse => diag,
-                        PieceKind::Rook | PieceKind::Dragon => ortho,
-                        PieceKind::Lance => t.ray[sq as usize][lance_dir(opp)],
-                        _ => 0,
-                    };
-                if reach & (keep | prom) == 0 {
-                    continue;
-                }
-            }
-            (keep, prom)
-        };
-        // Enumerate destinations in exactly the order
-        // `for_each_piece_dest` produces (step table first, then
-        // slide rays near to far), testing candidate membership.
-        // When the move can neither give direct check nor uncover a
-        // discovered check, `visit_to!` would reject every variant, so
-        // skip the call (and its variant construction) up front.
-        let cand_any = cand_keep | cand_prom;
-        let (f0, r0) = (file_of(sq), rank_of(sq));
-        for &(df, dr) in step_offsets(piece.kind, piece.color) {
-            let Some(to) = make_sq(f0 + df, r0 + dr) else {
-                continue;
-            };
-            match board.squares[to as usize] {
-                Some(p) if p.color == mover || p.kind == PieceKind::King => continue,
-                _ => {}
-            }
-            if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
-                visit_to!(
-                    sq, piece, to, cand_keep, cand_prom, is_blocker, b_between, b_slider, pin_bb
-                );
-            }
         }
-        for &(df, dr) in slide_dirs(piece.kind, piece.color) {
-            let (mut f, mut r) = (f0, r0);
-            if !is_blocker {
-                let dir = (0..8)
-                    .find(|&d| DIR_DF[d] == df && DIR_DR[d] == dr)
-                    .unwrap();
-                if t.ray[sq as usize][dir] & cand_any == 0 {
+        let off_line = if blocks { !line_through(t, ksq, sq) } else { 0 };
+        let keep = check_from(piece.kind) | off_line;
+        let prom = piece.kind.promoted().map_or(0, check_from) | off_line;
+        let open = (keep | prom) & !mine & !bb_bit(ksq);
+        let mut visit = |to: Square| {
+            let (moves, n) = move_variants_stack(sq, to, piece);
+            for &mv in &moves[..n] {
+                if (if mv.promote { prom } else { keep }) & bb_bit(to) != 0 {
+                    out.push(mv);
+                }
+            }
+        };
+        // Steps in the order of their table, then slides from near to far.
+        let steps = t.step_attack[piece.kind as usize][mover as usize][sq as usize] & open;
+        if steps != 0 {
+            for &(df, dr) in step_offsets(piece.kind, mover) {
+                let Some(to) = make_sq(file_of(sq) + df, rank_of(sq) + dr) else {
                     continue;
-                }
-            }
-            loop {
-                f += df;
-                r += dr;
-                let Some(to) = make_sq(f, r) else { break };
-                match board.squares[to as usize] {
-                    None => {
-                        if root_in_check || is_blocker || cand_any & bb_bit(to) != 0 {
-                            visit_to!(
-                                sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
-                                b_slider, pin_bb
-                            );
-                        }
-                    }
-                    Some(p) => {
-                        if p.color != mover
-                            && p.kind != PieceKind::King
-                            && (root_in_check || is_blocker || cand_any & bb_bit(to) != 0)
-                        {
-                            visit_to!(
-                                sq, piece, to, cand_keep, cand_prom, is_blocker, b_between,
-                                b_slider, pin_bb
-                            );
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    {
-        // Drop candidates: the squares from which the dropped kind
-        // attacks the king (the `drop_check_squares` set, which is
-        // exactly `attacks_to(..) & empty`), enumerated in the order
-        // `drop_check_squares` produces so the output order matches
-        // the integrated main's.
-        for hk in HandKind::ALL {
-            if board.hand(mover)[hk as usize] == 0 {
-                continue;
-            }
-            let kind = hk.to_piece_kind();
-            let (squares, len) = drop_check_squares(board, kind, ksq, mover);
-            for &to in &squares[..len] {
-                if !drop_square_ok(board, mover, hk, to) {
-                    continue;
-                }
-                let mv = Move {
-                    from: None,
-                    to,
-                    promote: false,
-                    drop_kind: Some(kind),
                 };
-                if kind == PieceKind::Pawn {
-                    // The drop certainly gives check (its square is
-                    // in the kind's attack set for this king); only
-                    // the uchifuzume test needs the applied board.
-                    let next = board.apply(mv);
-                    if in_check(&next, mover) {
-                        continue;
+                if steps & bb_bit(to) != 0 {
+                    visit(to);
+                }
+            }
+        }
+        let mut dirs = slide_dir_bits(piece.kind, mover);
+        while dirs != 0 {
+            let dir = dirs.trailing_zeros() as usize;
+            dirs &= dirs - 1;
+            if t.ray[sq as usize][dir] & open != 0 {
+                for_each_outward(ray_attacks(t, sq, dir, occ) & open, dir, &mut visit);
+            }
+        }
+    }
+    let hand = *board.hand(mover);
+    for hk in HandKind::ALL {
+        if hand[hk as usize] == 0 {
+            continue;
+        }
+        let kind = hk.to_piece_kind();
+        let mut drop = |to: Square| {
+            let mv = Move {
+                from: None,
+                to,
+                promote: false,
+                drop_kind: Some(kind),
+            };
+            if drop_square_ok(board, mover, hk, to)
+                && (hk != HandKind::Pawn || !pawn_drop_mates(board, t, ksq, mv))
+            {
+                out.push(mv);
+            }
+        };
+        let from = check_from(kind) & !occ;
+        if hk == HandKind::Lance || hk == HandKind::Bishop || hk == HandKind::Rook {
+            let mut dirs = slide_dir_bits(kind, opp);
+            while dirs != 0 {
+                let dir = dirs.trailing_zeros() as usize;
+                dirs &= dirs - 1;
+                for_each_outward(from & t.ray[ksq as usize][dir], dir, &mut drop);
+            }
+        } else if from != 0 {
+            for &(df, dr) in step_offsets(kind, mover) {
+                if let Some(to) = make_sq(file_of(ksq) - df, rank_of(ksq) - dr) {
+                    if from & bb_bit(to) != 0 {
+                        drop(to);
                     }
-                    // uchifuzume: pawn-drop mate is forbidden
-                    if is_mated(&next) {
-                        continue;
-                    }
-                    out.push(mv);
-                } else if !root_in_check && !mover_in_check {
-                    // A non-pawn drop on an attacking square always
-                    // gives check and can never expose the own king.
-                    out.push(mv);
-                } else {
-                    let next = board.apply(mv);
-                    if in_check(&next, mover) {
-                        continue;
-                    }
-                    if !in_check(&next, opp) {
-                        continue;
-                    }
-                    out.push(mv);
                 }
             }
         }
     }
+    if let Some(own) = board.king_sq(mover) {
+        keep_own_king_safe(board, t, own, out);
+    }
+}
+
+/// The rays along which `kind` of `color` slides, one bit each.
+#[inline]
+fn slide_dir_bits(kind: PieceKind, color: Color) -> u8 {
+    match kind {
+        PieceKind::Bishop | PieceKind::Horse => 0b0000_1111,
+        PieceKind::Rook | PieceKind::Dragon => 0b1111_0000,
+        PieceKind::Lance => 1 << lance_dir(color.opp()),
+        _ => 0,
+    }
+}
+
+/// Visit the squares of `set`, all on one ray along `dir`, going outward.
+#[inline]
+fn for_each_outward(mut set: Bb, dir: usize, mut visit: impl FnMut(Square)) {
+    while set != 0 {
+        let sq = if DIR_STEP[dir] > 0 {
+            set.trailing_zeros()
+        } else {
+            127 - set.leading_zeros()
+        } as Square;
+        set ^= bb_bit(sq);
+        visit(sq);
+    }
+}
+
+/// The ray from `from` that goes through `via`.
+#[inline]
+fn line_through(t: &BbTables, from: Square, via: Square) -> Bb {
+    (t.ray[from as usize].iter())
+        .find(|&&ray| ray & bb_bit(via) != 0)
+        .map_or(0, |&ray| ray)
+}
+
+/// Whether the pawn drop `mv`, a check on the king on `ksq`, mates. The pawn
+/// attacks nothing but the king, which can still go wherever it could go
+/// before, or take the pawn.
+#[inline]
+fn pawn_drop_mates(board: &Board, t: &BbTables, ksq: Square, mv: Move) -> bool {
+    flights(board, t, ksq, board.turn.opp()) == 0 && is_mated(&board.apply(mv))
+}
+
+/// Remove the moves that leave the mover's own king on `own` in check.
+#[cold]
+#[inline(never)]
+fn keep_own_king_safe(board: &Board, t: &BbTables, own: Square, moves: &mut Vec<Move>) {
+    let mover = board.turn;
+    let (checkers, pins) = checkers_and_pins(board, t, own, mover.opp());
+    moves.retain(|&mv| {
+        let bound = checkers != 0
+            || mv
+                .from
+                .is_some_and(|sq| sq == own || pins & bb_bit(sq) != 0);
+        !bound || !in_check(&board.apply(mv), mover)
+    });
+}
+
+/// The board moves of a (game-illegal) root where the opponent is in check
+/// already, and still is after them.
+#[cold]
+#[inline(never)]
+fn keep_checking(board: &Board, out: &mut Vec<Move>) {
+    out.extend(
+        (pseudo_legal_moves(board).into_iter())
+            .filter(|mv| mv.from.is_some() && in_check(&board.apply(*mv), board.turn.opp())),
+    );
 }
 
 /// Precomputed king-escape summary for fast, 100%-sound 1-ply mate
@@ -2030,18 +2186,7 @@ impl KingEscapeInfo {
         let ksq = board.king_sq(defender)?;
         let t = bb_tables();
         let occ_xray = board.occ_all() & !bb_bit(ksq);
-        let atk_king = board.king_sq(attacker).map_or(0, bb_bit);
-        let mut safe_bb: Bb = 0;
-        let mut rem = t.step_attack[PieceKind::King as usize][defender as usize][ksq as usize]
-            & !board.occ(defender)
-            & !atk_king;
-        while rem != 0 {
-            let sq = rem.trailing_zeros() as Square;
-            rem &= rem - 1;
-            if !attacked_under(board, t, sq, attacker, occ_xray) {
-                safe_bb |= bb_bit(sq);
-            }
-        }
+        let safe_bb = flights(board, t, ksq, defender);
         let mine = board.occ(attacker);
         let atk_diag = board.diag_sliders() & mine;
         let atk_ortho = board.ortho_sliders() & mine;
@@ -2542,17 +2687,17 @@ mod tests {
         assert_eq!(sorted, legal_checks, "checking_moves mismatch on {board:?}");
 
         let t = bb_tables();
-        let occ_all = board.occ(Color::Black) | board.occ(Color::White);
         flags.self_check |= in_check(board, board.turn);
         flags.promotion |= checks.iter().any(|m| m.promote);
+        let mine = board.occ(board.turn);
         if let Some(ksq) = board.king_sq(board.turn.opp()) {
-            let (_, _, blen) = discovered_check_blockers(board, ksq, board.turn, t, occ_all);
-            flags.discovered |= blen > 0;
+            let (_, blockers) = checkers_and_pins(board, t, ksq, board.turn);
+            flags.discovered |= blockers & mine != 0;
         }
         if !in_check(board, board.turn) {
             if let Some(own_ksq) = board.king_sq(board.turn) {
-                let (_, pin_len) = pinned_lines(board, own_ksq, board.turn, t, occ_all);
-                flags.pin |= pin_len > 0;
+                let (_, pins) = checkers_and_pins(board, t, own_ksq, board.turn.opp());
+                flags.pin |= pins & mine != 0;
             }
         }
     }
@@ -2627,6 +2772,47 @@ mod tests {
             }
         });
         assert!(mates > 0 && blocks > 0, "mates={mates} blocks={blocks}");
+    }
+
+    #[test]
+    fn a_check_view_counts_like_playing_the_check() {
+        let (mut seen, mut plain, mut blocks, mut double) = (0, 0, 0, 0);
+        let mut look = |board: &Board| {
+            let Some(view) = CheckView::new(board) else {
+                return;
+            };
+            for mv in checking_moves(board) {
+                let next = board.apply(mv);
+                let counts = count_attackers_both(&next, mv.to);
+                let backed = counts[board.turn as usize] >= counts[next.turn as usize];
+                let want = (count_evasions(&next), backed);
+                assert_eq!(view.replies(board, mv), want, "{mv:?} {}", board.to_sfen());
+                seen += 1;
+                let moved = mv.from.map_or(0, bb_bit) | bb_bit(mv.to) & !board.occ_all();
+                plain += usize::from(moved & view.lines == 0);
+                blocks += usize::from(want.0 .1 > 0);
+                let king = next.king_sq(next.turn).unwrap();
+                let checkers = attackers_bb(&next, bb_tables(), king, board.turn);
+                double += usize::from(checkers.count_ones() > 1);
+            }
+        };
+        walk_positions(0x0c4e_c011, 80, 15_000, |board| {
+            let turn = board.turn;
+            // As in most problems, the attacker has no king.
+            let mut squares = board.squares;
+            if let Some(own) = board.king_sq(turn) {
+                squares[own as usize] = None;
+            }
+            let hands = |atk, def| match turn {
+                Color::Black => Board::from_parts(squares, atk, def, turn),
+                Color::White => Board::from_parts(squares, def, atk, turn),
+            };
+            look(&hands(*board.hand(turn), *board.hand(turn.opp())));
+            look(&hands([1; 7], *board.hand(turn.opp())));
+            look(&hands([1; 7], [1, 1, 1, 0, 0, 0, 0]));
+        });
+        assert!(plain > 10_000 && seen - plain > 10_000, "{plain} of {seen}");
+        assert!(blocks > 1000 && double > 100, "{blocks} {double}");
     }
 
     #[test]
