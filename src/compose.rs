@@ -602,6 +602,7 @@ pub fn settle(
 ) -> Settled {
     const LINE_NODES: u64 = 50_000_000;
     const SOON: u32 = 5;
+    const LINE_SHARE: u32 = 10;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
     const DEFEND_NODES: u64 = 16_000_000;
@@ -628,6 +629,7 @@ pub fn settle(
     effort.pause = true;
     let mut proven = None;
     let mut reached = [None; 3];
+    let mut kept = None;
     let ms_now = || Some(started.elapsed().as_millis() as u32);
     let guess = old.len() as u16;
     let (length, done) = loop {
@@ -645,7 +647,13 @@ pub fn settle(
             let early = effort.put_off != length && !done && found < end;
             let limit = match early {
                 true => found + left / SOON,
-                false => started + length_time,
+                false => {
+                    // Taking back lengths may undo the mate that the line
+                    // needs, so take the line first.
+                    exact.allow(u64::MAX, Some(found + left / LINE_SHARE));
+                    kept = exact.line(root, n, &old, line_nodes);
+                    started + length_time
+                }
             };
             exact.allow(u64::MAX, Some(limit));
             match exact.confirm(root, n) {
@@ -659,13 +667,6 @@ pub fn settle(
                     continue;
                 }
                 None => {
-                    // Taking back lengths may have undone the mate that the
-                    // line needs.
-                    exact.assume(true);
-                    exact.allow(u64::MAX, Some(Instant::now() + time / 2));
-                    if let Ok(false) = exact.within(root, n) {
-                        break (proven, false);
-                    }
                     reached = [at, None, None];
                     break (length, done);
                 }
@@ -692,11 +693,14 @@ pub fn settle(
     let attack: Vec<Move> = (old.iter().enumerate())
         .map(|(i, &m)| if i % 2 == 0 { m } else { NO_MOVE })
         .collect();
-    let line = length
-        .and_then(|n| match stands {
-            true => exact.line(root, n, &attack, line_nodes),
-            false => (exact.line(root, n, &old, line_nodes))
-                .or_else(|| exact.conceded(root, n, &old, line_nodes)),
+    let line = kept
+        .filter(|l| !sure && !stands && length == Some(l.len() as u16))
+        .or_else(|| {
+            length.and_then(|n| match stands {
+                true => exact.line(root, n, &attack, line_nodes),
+                false => (exact.line(root, n, &old, line_nodes))
+                    .or_else(|| exact.conceded(root, n, &old, line_nodes)),
+            })
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {
