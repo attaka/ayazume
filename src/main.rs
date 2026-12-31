@@ -16,13 +16,14 @@ fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::
         },
         set.plies,
         variations.len(),
-        set.lines.len() - variations.len(),
+        set.lines.len() - variations.len() + set.others.len(),
         set.visits
     )?;
     for line in &variations {
         writeln!(out, "pvs-line {}", line.join(" "))?;
     }
-    for line in set.lines.iter().filter(|l| !variations.contains(l)) {
+    let twins = set.lines.iter().filter(|l| !variations.contains(l));
+    for line in twins.chain(&set.others) {
         writeln!(out, "pvs-twin {}", line.join(" "))?;
     }
     Ok(())

@@ -18,6 +18,9 @@ pub struct Pvs {
     /// Lines that differ only by an equal choice of the attacker are listed
     /// too. See [`Pvs::variations`].
     pub lines: BTreeSet<Vec<String>>,
+    /// Lines in which the attacker chooses another check of equal length on
+    /// the way of the seed itself.
+    pub others: BTreeSet<Vec<String>>,
     pub complete: bool,
     pub visits: u64,
 }
@@ -77,6 +80,7 @@ impl Seed {
         let mut set = Pvs {
             plies,
             lines: BTreeSet::new(),
+            others: BTreeSet::new(),
             complete: true,
             visits: 0,
         };
@@ -441,6 +445,7 @@ pub fn review_exact(
     let review = Review {
         pvs: Pvs {
             plies,
+            others: &found.others - &found.lines,
             lines: found.lines,
             complete: unfinished.is_empty(),
             visits: found.nodes,

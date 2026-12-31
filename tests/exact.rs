@@ -40,6 +40,8 @@ const Z177: &str = "2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1";
 static DEFENDED: AtomicU32 = AtomicU32::new(0);
 /// Positions where every longest line leaves a piece but a shorter one does not.
 static CONCEDED: AtomicU32 = AtomicU32::new(0);
+/// Lines with an equal check on the way.
+static OTHERS: AtomicU32 = AtomicU32::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -125,6 +127,7 @@ fn position(rng: &mut Rng) -> Option<Board> {
 fn one_line_for_each_defence(lines: BTreeSet<Vec<String>>) {
     let all: common::Lines = lines.iter().map(|l| (l.clone(), 0)).collect();
     let set = Pvs {
+        others: BTreeSet::new(),
         plies: 0,
         lines,
         complete: true,
@@ -233,6 +236,9 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         assert!(found.open.is_empty());
         let want = common::variations(&all, &seed);
         assert_eq!(found.lines, want, "{policy:?} {sfen}");
+        let want = common::others(&all, &seed);
+        assert_eq!(found.others, want, "{policy:?} {sfen}");
+        OTHERS.fetch_add(u32::from(!want.is_empty()), Relaxed);
         assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
         one_line_for_each_defence(found.lines);
     }
@@ -277,7 +283,19 @@ fn small_positions_agree_with_the_enumeration() {
     if !cfg!(debug_assertions) {
         assert!(CONCEDED.load(Relaxed) > 0);
         assert!(DEFENDED.load(Relaxed) > 0);
+        assert!(OTHERS.load(Relaxed) > 0);
     }
+}
+
+#[test]
+fn equal_checks_on_the_line_are_reported_apart() {
+    let b = parse("8k/6G2/9/9/9/9/9/9/9 b R 1", true).unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 1);
+    let (review, _) = review_exact(&b, "R*1c", &mut e, 100_000).unwrap();
+    assert!(review.pvs.complete);
+    assert_eq!(review.pvs.lines.len(), 1);
+    let others: Vec<_> = review.pvs.others.iter().map(|l| l.join(" ")).collect();
+    assert_eq!(others, ["R*1d", "R*1e", "R*1f", "R*1g", "R*1h", "R*1i"]);
 }
 
 #[test]
