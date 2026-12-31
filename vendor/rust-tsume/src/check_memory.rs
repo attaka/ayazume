@@ -9,6 +9,7 @@
 use crate::board::{piece_key, Board, Move};
 use crate::movegen::adjacent_squares;
 use crate::piece::PieceKind;
+use crate::tt_dfpn::prefetch;
 
 /// Checks kept for each kind of surroundings.
 const KEPT: usize = 4;
@@ -136,6 +137,14 @@ impl CheckMemory {
             let old = kept.iter().position(|&c| c == check).unwrap_or(KEPT - 1);
             kept.copy_within(..old, 1);
             kept[0] = check;
+        }
+    }
+
+    /// Hint what [`Self::recall`] reads into the cache.
+    #[inline]
+    pub(crate) fn prefetch(&self, at: &Surroundings) {
+        for &slot in at {
+            prefetch((&raw const self.slots[slot as usize]).cast());
         }
     }
 

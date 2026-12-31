@@ -213,26 +213,33 @@ pub struct Board {
     occ: [u128; 2],
     /// Occupancy by [`piece_class`], both colours together. Derived from
     /// `squares`, like `occ`.
-    class: [u128; 5],
+    class: [u128; 8],
 }
 
 const CLASS_DIAG: usize = 0;
 const CLASS_ORTHO: usize = 1;
 const CLASS_LANCE: usize = 2;
 const CLASS_PAWN: usize = 3;
-const CLASS_OTHER: usize = 4;
+const CLASS_KNIGHT: usize = 4;
+const CLASS_SILVER: usize = 5;
+const CLASS_GOLD: usize = 6;
+const CLASS_KING: usize = 7;
 
 /// Which `Board::class` bitboard holds a piece of `kind`.
 #[inline]
 fn piece_class(kind: PieceKind) -> usize {
     const CLASS: [u8; 14] = {
-        let mut c = [CLASS_OTHER as u8; 14];
+        // Gold and whatever moves like it.
+        let mut c = [CLASS_GOLD as u8; 14];
         c[PieceKind::Pawn as usize] = CLASS_PAWN as u8;
         c[PieceKind::Lance as usize] = CLASS_LANCE as u8;
         c[PieceKind::Bishop as usize] = CLASS_DIAG as u8;
         c[PieceKind::Horse as usize] = CLASS_DIAG as u8;
         c[PieceKind::Rook as usize] = CLASS_ORTHO as u8;
         c[PieceKind::Dragon as usize] = CLASS_ORTHO as u8;
+        c[PieceKind::Knight as usize] = CLASS_KNIGHT as u8;
+        c[PieceKind::Silver as usize] = CLASS_SILVER as u8;
+        c[PieceKind::King as usize] = CLASS_KING as u8;
         c
     };
     CLASS[kind as usize] as usize
@@ -488,6 +495,19 @@ impl Board {
         self.class[CLASS_PAWN]
     }
 
+    /// Unpromoted pawns, unpromoted knights, unpromoted silvers, golds with
+    /// all that moves like them, and kings, of both colours.
+    #[inline]
+    pub(crate) fn steppers(&self) -> [u128; 5] {
+        [
+            self.class[CLASS_PAWN],
+            self.class[CLASS_KNIGHT],
+            self.class[CLASS_SILVER],
+            self.class[CLASS_GOLD],
+            self.class[CLASS_KING],
+        ]
+    }
+
     /// On-board piece counts `B_count(s)` with promoted pieces counted as their
     /// unpromoted base kinds, in [`HandKind`] order (Pawn..Rook). Kings are
     /// excluded.
@@ -623,7 +643,7 @@ impl Board {
         turn: Color,
     ) -> Board {
         let mut occ = [0u128; 2];
-        let mut class = [0u128; 5];
+        let mut class = [0u128; 8];
         let mut king_sq_cache = [None; 2];
         let mut h = 0u64;
         let mut bh1 = 0u64;
@@ -719,7 +739,7 @@ impl Board {
             board_hash2: 0,
             king_sq_cache: [None; 2],
             occ: [0; 2],
-            class: [0; 5],
+            class: [0; 8],
         };
         let rows: Vec<&str> = parts[0].split('/').collect();
         if rows.len() != 9 {
