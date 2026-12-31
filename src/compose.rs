@@ -557,6 +557,12 @@ pub fn settle(
     const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
+    const NO_MOVE: Move = Move {
+        from: None,
+        to: 0,
+        promote: false,
+        drop_kind: None,
+    };
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
@@ -579,12 +585,15 @@ pub fn settle(
         let n = usize::from(n);
         clean && (n == old.len() || n > old.len() && !done) && !outlasted(exact, &old)
     });
+    // Which strict mate came first must not decide among equal replies.
+    let attack: Vec<Move> = (old.iter().enumerate())
+        .map(|(i, &m)| if i % 2 == 0 { m } else { NO_MOVE })
+        .collect();
     let line = length
-        .filter(|_| !stands)
-        .and_then(|n| {
-            exact
-                .line(root, n, &old, LINE_NODES)
-                .or_else(|| exact.conceded(root, n, &old, LINE_NODES))
+        .and_then(|n| match stands {
+            true => exact.line(root, n, &attack, LINE_NODES),
+            false => (exact.line(root, n, &old, LINE_NODES))
+                .or_else(|| exact.conceded(root, n, &old, LINE_NODES)),
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {
