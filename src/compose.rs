@@ -557,7 +557,7 @@ pub fn settle(
     const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
-    const DEFEND_NODES: u64 = 4_000_000;
+    const DEFEND_NODES: u64 = 16_000_000;
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
@@ -602,7 +602,8 @@ pub fn settle(
             }
             // The new replies are followed by any of the equal checks.
             let usual = exact.usual(root, &defended, PROMOTE_NODES);
-            if exact.defended(root, &usual, DEFEND_NODES) == usual && !outlasted(exact, &usual) {
+            let mut weak = |line| exact.weak(root, line).len();
+            if weak(&usual) <= weak(&defended) && !outlasted(exact, &usual) {
                 usual
             } else {
                 defended
