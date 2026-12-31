@@ -57,6 +57,47 @@ impl Solution {
             .collect()
     }
 }
+/// Collects the clean lines below a position in which no reply lets the
+/// attacker keep a piece. Returns whether the attacker can do so here. The
+/// lines are sorted and agree up to the given ply.
+fn spares<'a>(lines: &[&'a Line], ply: usize, out: &mut Vec<&'a Line>) -> bool {
+    if lines[0].moves.len() == ply {
+        out.push(lines[0]);
+        return lines[0].surplus > 0;
+    }
+    let (start, attack) = (out.len(), ply.is_multiple_of(2));
+    let mut result = !attack;
+    for group in lines.chunk_by(|a, b| a.moves[ply] == b.moves[ply]) {
+        let kept = out.len();
+        if spares(group, ply + 1, out) {
+            out.truncate(kept);
+            result |= attack;
+        } else {
+            result &= attack;
+        }
+    }
+    if result {
+        out.truncate(start);
+    }
+    result
+}
+
+impl Solution {
+    /// The clean lines that count as variations, for a solution whose first
+    /// `fixed` moves are given. If the attacker can keep a piece within the
+    /// same length after a reply, that reply is no variation, even if other
+    /// attacks would leave nothing.
+    pub fn variations(&self, fixed: usize) -> BTreeSet<Vec<String>> {
+        let mut lines: Vec<&Line> = self.lines.iter().collect();
+        lines.sort();
+        let mut out = vec![];
+        if !lines.is_empty() {
+            spares(&lines, fixed, &mut out);
+        }
+        out.into_iter().map(|l| l.moves.clone()).collect()
+    }
+}
+
 impl Search {
     /// Analyze only the subtree following a legal checking sequence.
     /// The length includes the fixed prefix. Earlier decisions are not certified.

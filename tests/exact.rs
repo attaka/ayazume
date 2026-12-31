@@ -4,7 +4,7 @@ use ayazume::{
     compose,
     exact::{Exact, Reply},
     parse,
-    pvs::review_exact,
+    pvs::{review_exact, Pvs},
     Generator, Outcome, Profile, Search,
 };
 use rust_tsume::{
@@ -21,6 +21,8 @@ use std::{
     time::Duration,
 };
 
+mod common;
+
 const RULES: [Profile; 5] = [
     Profile::Strict,
     Profile::TailV1,
@@ -32,6 +34,10 @@ const Z201: &str = "3p5/3n1s3/5p+ppS/2p1PkP+p1/3K2LP1/4RP1L1/4prS2/9/9 b 2B4gs3n
 const Z205: &str = "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1";
 const Z217: &str = "4+R1l2/9/4lk1p+B/6N2/8+P/3+B5/4N4/9/9 b r4g4s2n2l16p 1";
 
+const Z177: &str = "2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1";
+
+/// Lines in which a reply had to be replaced.
+static DEFENDED: AtomicU32 = AtomicU32::new(0);
 /// Positions where every longest line leaves a piece but a shorter one does not.
 static CONCEDED: AtomicU32 = AtomicU32::new(0);
 
@@ -114,6 +120,37 @@ fn position(rng: &mut Rng) -> Option<Board> {
     parse(&format!("{} b {hand} 1", rows.join("/")), true).ok()
 }
 
+/// The counted lines keep one attack and every reply, and no other choice of
+/// attacks would leave fewer.
+fn one_line_for_each_defence(lines: BTreeSet<Vec<String>>) {
+    let all: common::Lines = lines.iter().map(|l| (l.clone(), 0)).collect();
+    let set = Pvs {
+        plies: 0,
+        lines,
+        complete: true,
+        visits: 0,
+    };
+    let counted: common::Lines = set
+        .variations()
+        .into_iter()
+        .map(|l| (l.clone(), 0))
+        .collect();
+    assert!(counted.is_subset(&all));
+    if !all.is_empty() {
+        assert_eq!(counted.len(), common::ways(&all, &[]));
+    }
+    for (line, _) in &counted {
+        for i in 0..line.len() {
+            let kept = common::next(&counted, &line[..i]);
+            if i % 2 == 0 {
+                assert_eq!(kept.len(), 1);
+            } else {
+                assert_eq!(kept, common::next(&all, &line[..i]));
+            }
+        }
+    }
+}
+
 // Returns whether a mate was found.
 fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     let sfen = b.to_sfen();
@@ -140,8 +177,16 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         .filter(|l| l.surplus == 0)
         .map(|l| l.moves.clone())
         .collect();
+    let all: common::Lines = solution
+        .lines
+        .iter()
+        .map(|l| (l.moves.clone(), l.surplus))
+        .collect();
+    let keeps = |line: &[String]| common::keeps(&all, line);
+    let proper = |l: &Vec<String>| (1..l.len()).step_by(2).all(|i| !keeps(&l[..=i]));
     e.allow(3_000_000, None);
-    assert_eq!(e.all(b, n), Some(clean.clone()), "{policy:?} {sfen}");
+    let want: BTreeSet<_> = clean.iter().filter(|l| proper(l)).cloned().collect();
+    assert_eq!(e.all(b, n), Some(want), "{policy:?} {sfen}");
     let line = e.line(b, n, &[], 1_000_000);
     assert_eq!(line.is_some(), !clean.is_empty(), "{policy:?} {sfen}");
     let Some(line) = line else {
@@ -169,17 +214,28 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         .map(Move::to_usi)
         .collect();
     assert!(clean.contains(&usual), "{policy:?} {sfen} {usual:?}");
-    // Only the defender may leave the line first.
-    let first = |l: &Vec<String>| l.iter().zip(&seed).position(|(a, b)| a != b);
-    let want: BTreeSet<_> = clean
-        .into_iter()
-        .filter(|l| first(l).is_none_or(|i| i % 2 == 1))
-        .collect();
-    // With an empty table, so that replies take more than one round.
-    let found = Exact::new(b, policy, 1).variations(b, &line, 3_000_000);
-    assert!(found.open.is_empty());
-    assert_eq!(found.lines, want, "{policy:?} {sfen}");
-    assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
+    // A reply that lets the attacker keep a piece stays only if all do.
+    let defended = e.defended(b, &line, 1_000_000);
+    let moves: Vec<_> = defended.iter().map(Move::to_usi).collect();
+    assert!(clean.contains(&moves), "{policy:?} {sfen} {moves:?}");
+    for i in (1..moves.len()).step_by(2) {
+        let replies = common::next(&all, &moves[..i]);
+        assert!(
+            !keeps(&moves[..=i]) || replies.iter().all(|l| keeps(l)),
+            "{policy:?} {sfen} {moves:?}"
+        );
+    }
+    DEFENDED.fetch_add(u32::from(defended != line), Relaxed);
+    for line in [&line, &defended] {
+        let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+        // With an empty table, so that replies take more than one round.
+        let found = Exact::new(b, policy, 1).variations(b, line, 3_000_000);
+        assert!(found.open.is_empty());
+        let want = common::variations(&all, &seed);
+        assert_eq!(found.lines, want, "{policy:?} {sfen}");
+        assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
+        one_line_for_each_defence(found.lines);
+    }
     // Without nodes only the replay decides whether a move may promote.
     if policy == Profile::Strict {
         let mut plain = line.clone();
@@ -220,6 +276,7 @@ fn small_positions_agree_with_the_enumeration() {
     assert!(2 * mates > count, "{mates}");
     if !cfg!(debug_assertions) {
         assert!(CONCEDED.load(Relaxed) > 0);
+        assert!(DEFENDED.load(Relaxed) > 0);
     }
 }
 
@@ -262,32 +319,38 @@ fn shortening_ends_when_the_table_forgets() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
 fn lines_of_an_interrupted_round_do_not_hide_others() {
-    let sfen = "9/4R4/1Nk6/7L1/1+P1l5/9/9/9/9 b LB17pl3n4s4gbr 1";
-    let b = parse(sfen, true).unwrap();
-    let seed = "B*6b 7c8b 6b7a+ 8b7c 5b6b+ 7c8c L*8d";
-    let seed: Vec<_> = seed.split(' ').map(str::to_string).collect();
-    let line: Vec<_> = seed.iter().map(|m| Move::from_usi(m).unwrap()).collect();
-    for (policy, count) in [(Profile::Strict, 293), (Profile::MidV3, 1704)] {
-        let outcome = Search::new(&b, policy, Generator::Staged, 30_000_000)
+    for (sfen, seed, count) in [
+        (
+            "9/9/4N1k2/8n/5+BS2/9/9/9/9 b BR18p4l2n3s4gr 1",
+            "4e3d 3c4b R*5b 4b3a B*1c 3a2a 5b2b+",
+            975,
+        ),
+        (
+            "9/9/2k6/5+R3/2G6/9/+R8/9/9 b L18p3l4n4s3g2b 1",
+            "L*7d 7c6b 9g9b 6b6a 9b7b 6a5a 4d4b",
+            349,
+        ),
+    ] {
+        let b = parse(sfen, true).unwrap();
+        let seed: Vec<_> = seed.split(' ').map(str::to_string).collect();
+        let line: Vec<_> = seed.iter().map(|m| Move::from_usi(m).unwrap()).collect();
+        let outcome = Search::new(&b, Profile::MidV3, Generator::Staged, 30_000_000)
             .with_memo(true)
             .solve(&b, 7)
             .0;
         let Outcome::Found(solution) = outcome else {
-            panic!("{policy:?}");
+            panic!("{sfen}");
         };
-        let want: BTreeSet<_> = solution
+        let all = solution
             .lines
             .into_iter()
-            .filter(|l| l.surplus == 0)
-            .map(|l| l.moves)
-            .filter(|l| {
-                let first = l.iter().zip(&seed).position(|(a, b)| a != b);
-                first.is_none_or(|i| i % 2 == 1)
-            })
+            .map(|l| (l.moves, l.surplus))
             .collect();
+        let want = common::variations(&all, &seed);
         assert_eq!(want.len(), count);
-        let found = Exact::new(&b, policy, 16).variations(&b, &line, 4_000_000);
-        assert!(found.open.is_empty() && found.lines == want, "{policy:?}");
+        let found = Exact::new(&b, Profile::MidV3, 16).variations(&b, &line, 4_000_000);
+        assert!(found.rounds > 1);
+        assert!(found.open.is_empty() && found.lines == want, "{sfen}");
     }
 }
 
@@ -325,6 +388,27 @@ fn published_lengths_follow_from_the_third_rule() {
         let reference: Vec<_> = reference.split(' ').map(String::from).collect();
         assert!(r.pvs.lines.contains(&reference));
     }
+}
+
+/// After B*7d the attacker can take with 6c7d and is sure to keep a piece in
+/// the same seven plies. Taking with 6c7d+ leaves nothing, but the reply is no
+/// variation of the published solution all the same.
+#[test]
+fn a_reply_that_can_leave_a_piece_is_no_variation() {
+    let b = parse(Z177, false).unwrap();
+    let usi = |line: &str| -> Vec<Move> {
+        line.split(' ')
+            .map(|m| Move::from_usi(m).unwrap())
+            .collect()
+    };
+    let reference = usi("S*6e 7c6e R*9d B*8d 6c7d 8d6b 7d6c+");
+    let other = usi("S*6e 7c6e R*9d B*7d 6c7d+ 6d5d B*6c");
+    let mut e = Exact::new(&b, Profile::MidV3, 16);
+    let found = e.variations(&b, &reference, 2_000_000);
+    assert!(found.open.is_empty());
+    assert_eq!(found.lines.len(), 1);
+    let defended = e.defended(&b, &other, 1_000_000);
+    assert_eq!(defended[..4], reference[..4]);
 }
 
 #[test]

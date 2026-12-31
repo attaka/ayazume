@@ -5,20 +5,25 @@ use ayazume::{
 };
 
 fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::Result<()> {
+    let variations = set.variations();
     writeln!(
         out,
-        "pvs={} target_plies={} count={} pvs_nodes={}",
+        "pvs={} target_plies={} count={} twins={} pvs_nodes={}",
         if set.complete {
             "Complete"
         } else {
             "Incomplete"
         },
         set.plies,
-        set.lines.len(),
+        variations.len(),
+        set.lines.len() - variations.len(),
         set.visits
     )?;
-    for line in set.lines {
+    for line in &variations {
         writeln!(out, "pvs-line {}", line.join(" "))?;
+    }
+    for line in set.lines.iter().filter(|l| !variations.contains(l)) {
+        writeln!(out, "pvs-twin {}", line.join(" "))?;
     }
     Ok(())
 }

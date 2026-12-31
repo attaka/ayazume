@@ -20,8 +20,8 @@ class Diagnosis(unittest.TestCase):
 
     @patch('diagnose.subprocess.check_output')
     def test_review_excludes_pending_lines(self, run):
-        run.return_value = ('pvs=Incomplete target_plies=3 count=1 pvs_nodes=20\n'
-                            'pvs-line a b c\nreview_rounds=3 pending_lines=1\npending-line a B c\n')
+        run.return_value = ('pvs=Incomplete target_plies=3 count=1 twins=1 pvs_nodes=20\n'
+                            'pvs-line a b c\npvs-twin a d e\nreview_rounds=3 pending_lines=1\npending-line a B c\n')
         result = measure('ayazume', 'board', ['a', 'b', 'c'], 20, True, 3)
         self.assertEqual(run.call_args.args[0][-3:], ['--mid', '--level', '3'])
-        self.assertEqual(result, ([['a', 'b', 'c']], False, 20))
+        self.assertEqual(result, ([['a', 'b', 'c']], [['a', 'd', 'e']], False, 20))

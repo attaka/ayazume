@@ -6,9 +6,9 @@ use rust_tsume::{
     movegen::{captures_on, checking_moves, evasion_moves, in_check, legal_moves},
     piece::Color,
 };
+mod common;
+use common::{variations, Lines};
 use std::collections::BTreeSet;
-
-type Lines = BTreeSet<(Vec<String>, u16)>;
 
 fn block(b: &Board, m: Move) -> bool {
     b.squares[m.to as usize].is_none() && m.from != b.king_sq(b.turn)
@@ -221,27 +221,15 @@ fn compare_position(root: &Board, depth: u16, profile: Profile) -> Option<Lines>
                 .collect();
             assert_eq!(&got, all, "{}", root.to_sfen());
             for (seed, _) in all {
-                // Only a defence can be the first deviation from the seed.
-                let clean: BTreeSet<_> = all
-                    .iter()
-                    .filter(|(line, extra)| {
-                        *extra == 0
-                            && seed
-                                .iter()
-                                .zip(line)
-                                .position(|(a, b)| a != b)
-                                .is_none_or(|i| i % 2 == 1)
-                    })
-                    .map(|(line, _)| line.clone())
-                    .collect();
+                let want = variations(all, seed);
                 for nodes in [0, budget] {
                     let r = review(root, &seed.join(" "), None, nodes, profile, 3).unwrap();
-                    assert!(r.pvs.lines.is_subset(&clean));
+                    assert!(r.pvs.lines.is_subset(&want));
                     if nodes == budget {
                         assert!(r.pvs.complete);
                     }
                     if r.pvs.complete {
-                        assert_eq!(r.pvs.lines, clean);
+                        assert_eq!(r.pvs.lines, want);
                     }
                 }
             }

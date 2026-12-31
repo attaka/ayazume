@@ -562,6 +562,7 @@ pub fn settle(
     const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
+    const DEFEND_NODES: u64 = 16_000_000;
     const NO_MOVE: Move = Move {
         from: None,
         to: 0,
@@ -605,10 +606,22 @@ pub fn settle(
         .map(|line| {
             let usual = exact.usual(root, &line, PROMOTE_NODES);
             // Not every promotion is proven there.
-            if usual != line && outlasted(exact, &usual) && !outlasted(exact, &line) {
+            let line = if usual != line && outlasted(exact, &usual) && !outlasted(exact, &line) {
                 line
             } else {
                 usual
+            };
+            let defended = exact.defended(root, &line, DEFEND_NODES);
+            if defended == line {
+                return line;
+            }
+            // The new replies are followed by any of the equal checks.
+            let usual = exact.usual(root, &defended, PROMOTE_NODES);
+            let mut weak = |line| exact.weak(root, line).len();
+            if weak(&usual) <= weak(&defended) && !outlasted(exact, &usual) {
+                usual
+            } else {
+                defended
             }
         });
     let mut replaced = false;

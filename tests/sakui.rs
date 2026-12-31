@@ -3,6 +3,7 @@ use ayazume::{
     strict::{self, Strict},
     Generator, Outcome, Profile, Search, Solution,
 };
+mod common;
 const TAIL: &str = "7lk/9/7G1/6R2/9/9/9/9/9 b - 1";
 const FIVE: &str = "7g1/6Sk1/8n/9/9/9/9/9/9 b G 1";
 const MANY: &str = "8k/9/9/7SB/9/9/9/9/9 b 2S 1";
@@ -287,20 +288,16 @@ fn cache_keeps_all_lines_and_cutoffs() {
 
 #[test]
 fn pvs_matches_full_enumeration_at_every_defender_fork() {
-    use std::collections::BTreeSet;
     let board = parse(MANY, false).unwrap();
     let all = solve(MANY, Profile::TailV1, 5);
-    // Include seeds with surplus: only the clean alternatives may remain.
+    let lines = all
+        .lines
+        .iter()
+        .map(|l| (l.moves.clone(), l.surplus))
+        .collect();
+    // Include seeds with surplus: only the variations may remain.
     for seed in &all.lines {
-        let expected: BTreeSet<_> = all
-            .lines
-            .iter()
-            .filter(|line| {
-                let first = line.moves.iter().zip(&seed.moves).position(|(a, b)| a != b);
-                line.surplus == 0 && first.is_none_or(|i| i % 2 == 1)
-            })
-            .map(|line| line.moves.clone())
-            .collect();
+        let expected = common::variations(&lines, &seed.moves);
         let set = ayazume::pvs::enumerate(&board, &seed.moves.join(" "), 200000).unwrap();
         assert!(set.complete);
         assert_eq!(set.plies, 5);
@@ -314,7 +311,7 @@ fn pvs_budget_and_invalid_seed() {
     let run = |pv, n| ayazume::pvs::enumerate(&b, pv, n);
     let seed = "S*1b 1a1b 1d2c+ 1b2a S*2b";
     let full = run(seed, 200000).unwrap();
-    assert_eq!(full.lines.len(), 10);
+    assert_eq!(full.lines.len(), 3);
     for n in [0, full.visits - 1] {
         let partial = run(seed, n).unwrap();
         assert!(!partial.complete);

@@ -370,13 +370,10 @@ impl StrategyLines {
             {
                 ctl.charge_nodes(visits);
                 if let Outcome::Found(s) = result {
-                    if let Some(l) = s
-                        .lines
-                        .iter()
-                        .find(|l| l.surplus == 0 && s.length as usize != n)
-                    {
+                    let first = s.variations(1).pop_first();
+                    if let Some(l) = first.filter(|_| s.length as usize != n) {
                         replacement = Some((
-                            l.moves.iter().map(|m| Move::from_usi(m).unwrap()).collect(),
+                            l.iter().map(|m| Move::from_usi(m).unwrap()).collect(),
                             "AfterCheck",
                         ));
                     }
@@ -533,17 +530,12 @@ impl StrategyLines {
                             _ => None,
                         }
                     };
-                    if let Some(first) =
-                        solve(original).filter(|s| s.lines.iter().all(|l| l.surplus != 0))
-                    {
+                    if let Some(first) = solve(original).filter(|s| s.variations(2).is_empty()) {
                         for reply in alternatives {
                             if let Some(other) = solve(reply).filter(|s| s.length == first.length) {
-                                if let Some(l) = other.lines.iter().find(|l| l.surplus == 0) {
+                                if let Some(l) = other.variations(2).first() {
                                     replacement = Some((
-                                        l.moves
-                                            .iter()
-                                            .map(|m| Move::from_usi(m).unwrap())
-                                            .collect(),
+                                        l.iter().map(|m| Move::from_usi(m).unwrap()).collect(),
                                         "CleanDefence",
                                     ));
                                     break;
@@ -670,12 +662,7 @@ impl StrategyLines {
         if solution.length as usize != target {
             return None;
         }
-        let clean: std::collections::BTreeSet<_> = solution
-            .lines
-            .into_iter()
-            .filter(|l| l.surplus == 0)
-            .map(|l| l.moves)
-            .collect();
+        let clean = solution.variations(pivot);
         let witness = sweep.lines.iter().find(|l| {
             l[..pivot] == line[..pivot]
                 && clean.contains(&l.iter().map(Move::to_usi).collect::<Vec<_>>())

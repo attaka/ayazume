@@ -109,7 +109,13 @@ fn cli_level_zero_preserves_output() {
     let r = run(&["--level", "3", "--nodes", "200000"]);
     assert!(r.status.success());
     let s = String::from_utf8(r.stdout).unwrap();
-    assert!(s.contains("pvs=Complete target_plies=5 count=10"), "{s}");
+    assert!(
+        s.contains("pvs=Complete target_plies=5 count=2 twins=1 "),
+        "{s}"
+    );
+    // The attacker drops on either square after 1b1a. That is one variation.
+    assert!(s.contains("pvs-line S*1b 1a1b 1d2c+ 1b1a S*1b\n"), "{s}");
+    assert!(s.contains("pvs-twin S*1b 1a1b 1d2c+ 1b1a S*2b\n"), "{s}");
     assert!(s.contains("unresolved_forks=0"));
     assert!(!run(&["--level", "51"]).status.success());
 }
@@ -229,7 +235,8 @@ fn rebuild_uses_the_proof_but_preserves_other_defences() {
     }
     let r = review(&b, &new, Some(&scan), 200000, Profile::TailV1, 3).unwrap();
     assert!(r.pvs.complete);
-    assert!(r.pvs.lines.iter().any(|l| l.join(" ") == seq));
+    // 2d2c+ mates 1a2b in the same five plies and always keeps a silver.
+    assert!(!r.pvs.lines.iter().any(|l| l.join(" ") == seq));
     assert!(r.pvs.visits <= 200000);
 }
 

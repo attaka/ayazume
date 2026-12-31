@@ -15,9 +15,40 @@ pub const MAX_PLIES: usize = 2048;
 #[derive(Debug, PartialEq, Eq)]
 pub struct Pvs {
     pub plies: u16,
+    /// Lines that differ only by an equal choice of the attacker are listed
+    /// too. See [`Pvs::variations`].
     pub lines: BTreeSet<Vec<String>>,
     pub complete: bool,
     pub visits: u64,
+}
+
+impl Pvs {
+    /// One line for each way to defend. Where the attacker has equal choices
+    /// in a variation, only the one that leaves the fewest lines is followed,
+    /// and a promotion before the same move without it.
+    pub fn variations(&self) -> BTreeSet<&Vec<String>> {
+        let lines: Vec<_> = self.lines.iter().collect();
+        one_attack(&lines, 0).into_iter().collect()
+    }
+}
+
+// The lines are sorted and agree up to the given ply.
+fn one_attack<'a>(lines: &[&'a Vec<String>], mut ply: usize) -> Vec<&'a Vec<String>> {
+    while let [first, .., last] = lines {
+        if first[ply] == last[ply] {
+            ply += 1;
+            continue;
+        }
+        let groups = lines.chunk_by(|a, b| a[ply] == b[ply]);
+        let kept = groups.map(|group| one_attack(group, ply + 1));
+        return if ply % 2 == 1 {
+            kept.flatten().collect()
+        } else {
+            kept.min_by_key(|kept| (kept.len(), !kept[0][ply].ends_with('+')))
+                .unwrap_or_default()
+        };
+    }
+    lines.to_vec()
 }
 
 struct Seed {
@@ -122,12 +153,7 @@ pub fn enumerate_with_overruns(
         seed.set.visits += used;
         match outcome {
             Outcome::Found(s) if s.length == seed.set.plies => {
-                seed.set.lines.extend(
-                    s.lines
-                        .into_iter()
-                        .filter(|l| l.surplus == 0)
-                        .map(|l| l.moves),
-                );
+                seed.set.lines.extend(s.variations(f.i + 1));
             }
             Outcome::Beyond(_) => overruns.push((f.i, f.reply)),
             Outcome::Interrupted { .. } => {
@@ -312,12 +338,7 @@ pub fn review(
                     reductions.push((f.i + 1, f.reply.to_usi(), (f.i + 1) as u16 + depth));
                 }
                 Ok(Some(sol)) if sol.lines.is_empty() => overruns.push((f.i, f.reply)),
-                Ok(Some(sol)) => seed.set.lines.extend(
-                    sol.lines
-                        .into_iter()
-                        .filter(|l| l.surplus == 0)
-                        .map(|l| l.moves),
-                ),
+                Ok(Some(sol)) => seed.set.lines.extend(sol.variations(f.i + 1)),
                 Err(_) => pending.push((f, stage)),
             }
             pool -= branch.visits;

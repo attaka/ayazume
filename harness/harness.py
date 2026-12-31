@@ -236,7 +236,7 @@ def check_search(work, base, task):
         notes.append(f"{x}->{y}")
         if y > x:
             raise GateFail(f"more unresolved replies ({x} -> {y}) for {args}")
-        lines = [sorted(re.findall(r"^pvs-line .+$", o, re.M)) for o in (a, b)]
+        lines = [sorted(re.findall(r"^pvs-(?:line|twin) .+$", o, re.M)) for o in (a, b)]
         if re.search(r"^pvs=Complete", a, re.M) and lines[0] != lines[1]:
             raise GateFail(f"a completed result changed for {args}")
         better |= y < x

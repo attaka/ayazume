@@ -166,6 +166,10 @@ pub struct Exact {
     pub nodes: u64,
     path: Vec<(Key, u16)>,
     tails: FastMap<u64, bool>,
+    /// Answers of [`Exact::spares`] by position and length, and the questions
+    /// left open for want of nodes.
+    spared: FastMap<u64, bool>,
+    unsettled: std::collections::HashSet<u64>,
     /// Lengths taken over from a strict mate, for when the table drops them.
     learned: FastMap<Key, u16>,
     children: Vec<Vec<Child>>,
@@ -188,6 +192,8 @@ impl Exact {
             nodes: 0,
             path: vec![],
             tails: FastMap::default(),
+            spared: FastMap::default(),
+            unsettled: Default::default(),
             learned: FastMap::default(),
             children: vec![],
             moves: vec![],
@@ -218,12 +224,29 @@ impl Exact {
         if let Some(known) = self.known(b, m, h) {
             return Some(known);
         }
-        let limit = self.budget;
+        self.tried(&b.apply(m), h, nodes).ok().flatten()
+    }
+
+    // Is there a mate within h plies from b? None if undecided after the
+    // given number of nodes.
+    fn tried(&mut self, b: &Board, h: u16, nodes: u64) -> Step<Option<bool>> {
+        let known = self.look(self.key(b), h);
+        if let Some(r) = known.filter(|r| r.pn == 0 || r.dn == 0) {
+            return Ok(Some(r.pn == 0));
+        }
+        let (limit, depth) = (self.budget, self.path.len());
         self.budget = limit.min(self.nodes.saturating_add(nodes));
-        let r = self.prove(&mut b.apply(m), h).ok().map(|r| r.pn == 0);
-        self.path.clear();
+        let r = self.prove(&mut b.clone(), h);
+        self.path.truncate(depth);
         self.budget = limit;
-        r
+        match r {
+            Err(Stop) if self.over() => Err(Stop),
+            r => Ok(r.ok().map(|r| r.pn == 0)),
+        }
+    }
+
+    fn over(&self) -> bool {
+        self.nodes >= self.budget || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn known(&self, b: &Board, m: Move, h: u16) -> Option<bool> {
@@ -725,6 +748,96 @@ impl Exact {
         line
     }
 
+    /// The replies of a mate that are soon seen to let the attacker keep a
+    /// piece in time, the last one first. Some may be missed.
+    pub fn weak(&mut self, root: &Board, line: &[Move]) -> Vec<usize> {
+        const NODES: u64 = 4_000_000;
+        const SHARES: [u64; 3] = [1 << 14, 1 << 16, 1 << 18];
+        let boards = replay(root, line);
+        let limit = self.budget;
+        let end = limit.min(self.nodes.saturating_add(NODES));
+        let mut open: Vec<_> = (1..line.len()).step_by(2).rev().collect();
+        let mut weak = vec![];
+        for share in SHARES {
+            open.retain(|&i| {
+                self.path.clear();
+                self.budget = end.min(self.nodes.saturating_add(share));
+                let h = (line.len() - i - 1) as u16;
+                let r = self.spares(&mut boards[i + 1].clone(), h);
+                if matches!(r, Ok(true)) {
+                    weak.push(i);
+                }
+                r.is_err()
+            });
+        }
+        self.path.clear();
+        self.budget = limit;
+        weak.sort_unstable_by(|a, b| b.cmp(a));
+        weak
+    }
+
+    /// The line with each weak reply replaced by one that lasts as long and
+    /// does not let the attacker keep a piece, if one is found.
+    pub fn defended(&mut self, root: &Board, line: &[Move], nodes: u64) -> Vec<Move> {
+        let mut line = line.to_vec();
+        let boards = replay(root, &line);
+        let limit = self.budget;
+        let end = limit.min(self.nodes.saturating_add(nodes));
+        for i in self.weak(root, &line) {
+            let h = (line.len() - i - 1) as u16;
+            if let Some(tail) = self.stronger(&boards[..=i], line[i], h, end) {
+                line.truncate(i);
+                line.extend(tail);
+            }
+        }
+        self.path.clear();
+        self.budget = limit;
+        line
+    }
+
+    // A clean line that starts with another reply than m, is mated h plies
+    // later, and never lets the attacker keep a piece.
+    fn stronger(&mut self, past: &[Board], m: Move, h: u16, end: u64) -> Option<Vec<Move>> {
+        let b = past.last()?;
+        let mut open = self.moves_from(b);
+        open.retain(|&other| other != m && !past.contains(&b.apply(other)));
+        let mut share = 4096;
+        self.budget = end;
+        while !open.is_empty() && !self.over() {
+            let mut left = vec![];
+            for other in open {
+                self.path.clear();
+                self.budget = end.min(self.nodes.saturating_add(share));
+                let mut child = b.apply(other);
+                let mut lines = Default::default();
+                let mut found = || {
+                    Ok(self.prove(&mut child, h)?.pn == 0
+                        && !self.spares(&mut child, h)?
+                        && self.gather(
+                            &mut child,
+                            h,
+                            &mut vec![other],
+                            &mut Default::default(),
+                            1,
+                            &mut lines,
+                        )?)
+                };
+                match found() {
+                    Ok(true) => {
+                        let line = lines.pop_first()?;
+                        return line.iter().map(|m| Move::from_usi(m)).collect();
+                    }
+                    Ok(false) => {}
+                    Err(Stop) => left.push(other),
+                }
+            }
+            open = left;
+            share = share.saturating_mul(2);
+            self.budget = end;
+        }
+        None
+    }
+
     // The checks to be preferred to m if they are as good, best first. A
     // piece that slides goes no farther than it has to.
     fn twins(&self, b: &Board, m: Move) -> Vec<Move> {
@@ -966,14 +1079,92 @@ impl Exact {
         }
     }
 
-    // All optimal lines from b, mated in exactly h plies. Each line is
-    // complete by itself, so an interrupted call leaves valid lines.
+    // Given a mate within h: can the attacker mate sooner or keep a piece in
+    // hand, whatever the defender does? A reply that allows this is no
+    // variation, even if other attacks would leave nothing.
+    fn spares(&mut self, b: &mut Board, h: u16) -> Step<bool> {
+        let mut share = 1024;
+        loop {
+            self.unsettled.clear();
+            if let Some(known) = self.spares_with(b, h, share)? {
+                return Ok(known);
+            }
+            share = share.saturating_mul(8);
+        }
+    }
+
+    // The same with at most `share` nodes for each question about a length.
+    // To keep a piece often takes few of them, whereas the refutation of a
+    // shorter mate and of the other checks takes many. None if still open.
+    fn spares_with(&mut self, b: &mut Board, h: u16, share: u64) -> Step<Option<bool>> {
+        const KEPT: usize = 1 << 22;
+        self.tick()?;
+        if h == 0 {
+            return Ok(Some(b.hand(self.attacker).iter().any(|&n| n > 0)));
+        }
+        let key = b.hash ^ u64::from(h);
+        if let Some(&known) = self.spared.get(&key) {
+            return Ok(Some(known));
+        }
+        if self.unsettled.contains(&key) {
+            return Ok(None);
+        }
+        let attack = b.turn == self.attacker;
+        let sooner = if h > 1 {
+            self.tried(b, h - 2, share)?
+        } else {
+            Some(false)
+        };
+        // Holds unless a move shows otherwise.
+        let mut result = if attack { sooner } else { Some(true) };
+        if sooner != Some(true) {
+            for m in self.moves_from(b) {
+                let spares = self.after(b, m, |s, b| match s.tried(b, h - 1, share)? {
+                    Some(true) => s.spares_with(b, h - 1, share),
+                    // For the defender this is a block that the profile skips.
+                    Some(false) => Ok(Some(!attack)),
+                    None => Ok(None),
+                })?;
+                if spares == Some(attack) {
+                    result = spares;
+                    break;
+                }
+                if spares.is_none() {
+                    result = None;
+                }
+            }
+        }
+        if let Some(known) = result {
+            if self.spared.len() >= KEPT {
+                self.spared.clear();
+            }
+            self.spared.insert(key, known);
+        } else {
+            self.unsettled.insert(key);
+        }
+        Ok(result)
+    }
+
+    fn moves_from(&self, b: &Board) -> Vec<Move> {
+        if b.turn == self.attacker {
+            return self.checks(b);
+        }
+        let (mut moves, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut moves, &mut blocks);
+        moves.append(&mut blocks);
+        moves
+    }
+
+    // The clean lines from b, mated in exactly h plies, in which no reply
+    // lets the attacker keep a piece. Each line is complete by itself, so an
+    // interrupted call leaves valid lines. Stops once out holds `most`.
     fn gather(
         &mut self,
         b: &mut Board,
         h: u16,
         prefix: &mut Vec<Move>,
         barren: &mut std::collections::HashSet<(u64, u16)>,
+        most: usize,
         out: &mut std::collections::BTreeSet<Vec<String>>,
     ) -> Step<bool> {
         self.tick()?;
@@ -989,21 +1180,16 @@ impl Exact {
         }
         // The size of out does not tell: an earlier try may have left lines.
         let (mut any, attack) = (false, b.turn == self.attacker);
-        let mut moves = vec![];
-        if attack {
-            checking_moves_into(b, &mut moves);
-        } else {
-            let mut blocks = vec![];
-            evasion_moves_into(b, &mut moves, &mut blocks);
-            moves.extend(blocks);
-        }
-        for m in moves {
+        for m in self.moves_from(b) {
+            if out.len() >= most {
+                break;
+            }
             let kept = self.after(b, m, |s, b| {
-                Ok(s.prove(b, h - 1)?.pn == 0 && (attack || h < 3 || s.prove(b, h - 3)?.pn != 0))
+                Ok(s.prove(b, h - 1)?.pn == 0 && (attack || !s.spares(b, h - 1)?))
             })?;
             if kept {
                 prefix.push(m);
-                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, out))?;
+                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, most, out))?;
                 prefix.pop();
             }
         }
@@ -1013,7 +1199,8 @@ impl Exact {
         Ok(any)
     }
 
-    /// Every clean line of exactly h plies, or None if the limits run out.
+    /// Every clean line of exactly h plies in which no reply lets the attacker
+    /// keep a piece. None if the limits run out.
     pub fn all(&mut self, root: &Board, h: u16) -> Option<std::collections::BTreeSet<Vec<String>>> {
         let mut out = Default::default();
         self.path.clear();
@@ -1022,6 +1209,7 @@ impl Exact {
             h,
             &mut vec![],
             &mut Default::default(),
+            usize::MAX,
             &mut out,
         )
         .ok()?;
@@ -1033,10 +1221,7 @@ impl Exact {
     /// doubles each round, and the table keeps what was learnt.
     pub fn variations(&mut self, root: &Board, line: &[Move], nodes: u64) -> Variations {
         let plies = line.len() as u16;
-        let mut boards = vec![root.clone()];
-        for &m in line {
-            boards.push(boards[boards.len() - 1].apply(m));
-        }
+        let boards = replay(root, line);
         let mut out = Variations::default();
         if boards[line.len()]
             .hand(self.attacker)
@@ -1076,13 +1261,17 @@ impl Exact {
                         let mut prefix = line[..i].to_vec();
                         prefix.push(m);
                         let mut b = boards[i].apply(m);
-                        let r = self.gather(
-                            &mut b,
-                            h,
-                            &mut prefix,
-                            &mut Default::default(),
-                            &mut out.lines,
-                        );
+                        let r = self.spares(&mut b, h).and_then(|spares| {
+                            Ok(!spares
+                                && self.gather(
+                                    &mut b,
+                                    h,
+                                    &mut prefix,
+                                    &mut Default::default(),
+                                    usize::MAX,
+                                    &mut out.lines,
+                                )?)
+                        });
                         if r.is_err() {
                             open.push((i, m));
                         }
@@ -2120,6 +2309,15 @@ impl Exact {
         }
         Ok(true)
     }
+}
+
+/// The positions of a line, from the first to the one after the last move.
+fn replay(root: &Board, line: &[Move]) -> Vec<Board> {
+    let mut boards = vec![root.clone()];
+    for &m in line {
+        boards.push(boards[boards.len() - 1].apply(m));
+    }
+    boards
 }
 
 fn quiet(b: &Board, m: Move) -> bool {
