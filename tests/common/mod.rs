@@ -50,3 +50,18 @@ pub fn variations(all: &Lines, seed: &[String]) -> BTreeSet<Vec<String>> {
         .map(|(line, _)| line.clone())
         .collect()
 }
+
+/// The number of ways to defend after `start`: every reply counts, but of
+/// equal attacks only the one with the fewest ways to defend.
+#[allow(dead_code)]
+pub fn ways(all: &Lines, start: &[String]) -> usize {
+    let next = next(all, start);
+    let ways = next.iter().map(|start| ways(all, start));
+    if next.is_empty() {
+        1
+    } else if start.len().is_multiple_of(2) {
+        ways.min().unwrap()
+    } else {
+        ways.sum()
+    }
+}

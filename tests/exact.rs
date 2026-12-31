@@ -4,7 +4,7 @@ use ayazume::{
     compose,
     exact::{Exact, Reply},
     parse,
-    pvs::review_exact,
+    pvs::{review_exact, Pvs},
     Generator, Outcome, Profile, Search,
 };
 use rust_tsume::{
@@ -120,6 +120,37 @@ fn position(rng: &mut Rng) -> Option<Board> {
     parse(&format!("{} b {hand} 1", rows.join("/")), true).ok()
 }
 
+/// The counted lines keep one attack and every reply, and no other choice of
+/// attacks would leave fewer.
+fn one_line_for_each_defence(lines: BTreeSet<Vec<String>>) {
+    let all: common::Lines = lines.iter().map(|l| (l.clone(), 0)).collect();
+    let set = Pvs {
+        plies: 0,
+        lines,
+        complete: true,
+        visits: 0,
+    };
+    let counted: common::Lines = set
+        .variations()
+        .into_iter()
+        .map(|l| (l.clone(), 0))
+        .collect();
+    assert!(counted.is_subset(&all));
+    if !all.is_empty() {
+        assert_eq!(counted.len(), common::ways(&all, &[]));
+    }
+    for (line, _) in &counted {
+        for i in 0..line.len() {
+            let kept = common::next(&counted, &line[..i]);
+            if i % 2 == 0 {
+                assert_eq!(kept.len(), 1);
+            } else {
+                assert_eq!(kept, common::next(&all, &line[..i]));
+            }
+        }
+    }
+}
+
 // Returns whether a mate was found.
 fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     let sfen = b.to_sfen();
@@ -203,6 +234,7 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         let want = common::variations(&all, &seed);
         assert_eq!(found.lines, want, "{policy:?} {sfen}");
         assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
+        one_line_for_each_defence(found.lines);
     }
     // Without nodes only the replay decides whether a move may promote.
     if policy == Profile::Strict {
