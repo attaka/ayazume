@@ -296,6 +296,7 @@ pub struct DfpnSolver {
     /// Group and defer redundant AND-node drop interpositions behind one
     /// cheapest representative drop per blocking square (Phase T-2).
     delayed_interpositions: bool,
+    wide_retry: bool,
     /// For AND nodes under `delayed_interpositions`: index in `moves` where
     /// deferred redundant interpositions begin.
     and_inter_start: HashMap<usize, usize>,
@@ -1035,6 +1036,7 @@ impl DfpnSolver {
             delayed_interpositions: std::env::var("RT_DELAYED_INTER")
                 .map(|v| !(v == "0" || v.eq_ignore_ascii_case("false")))
                 .unwrap_or(true),
+            wide_retry: false,
             and_inter_start: HashMap::new(),
             t_estimate_ns: 0,
             t_expand_ns: 0,
@@ -1260,6 +1262,11 @@ impl DfpnSolver {
 
     pub fn delayed_interpositions(&self) -> bool {
         self.delayed_interpositions
+    }
+
+    /// Change the switching margin on a repeated fixed-budget TT search.
+    pub fn set_wide_retry(&mut self, wide: bool) {
+        self.wide_retry = wide;
     }
 
     pub fn set_use_tt_engine(&mut self, on: bool) {
@@ -1846,6 +1853,7 @@ impl DfpnSolver {
         use crate::tt_dfpn::{verify_disproof_certificate, TtSolver, TtVerifiedVerdict};
 
         let mut engine = TtSolver::new(self.tt_mb);
+        engine.wide_retry = self.wide_retry;
         engine.configure(
             self.use_dominance,
             self.delayed_interpositions,

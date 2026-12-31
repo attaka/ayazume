@@ -4,12 +4,13 @@
 //! length. A result never depends on the path: within a zero-cost chain
 //! (block, recapture) a repetition refutes, and a refutation that relied on
 //! it is not stored below the repeated position.
+use crate::pvs::Longer;
 use crate::{Board, Color, FastMap, Move, Profile};
 use rust_tsume::{
     board::{file_of, make_sq, rank_of, MoveUndo, Square},
     movegen::{
         attackers_of, captures_on, checking_moves_into, count_evasions, evasion_moves_into,
-        in_check, is_attacked,
+        in_check, is_attacked, CheckView,
     },
     piece::PieceKind,
     proof::{ProofDag, ProofDagNode, ProofId},
@@ -195,14 +196,54 @@ pub enum Reply {
     Longer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inspection {
+    Shorten,
+    Prove,
+    Block,
+    Surplus,
+    Collect,
+}
+
+impl Inspection {
+    fn first(h: u16) -> Self {
+        if h > 2 {
+            Self::Shorten
+        } else {
+            Self::Prove
+        }
+    }
+}
+
+/// How the length of a line compares with the least one from its start.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Target {
+    #[default]
+    Open,
+    /// A mate within it is proven, and a shorter one is refuted.
+    Least,
+    Shorter,
+    /// No mate within it, as when a longer defence always leaves a piece.
+    Longer,
+}
+
 /// Result of [`Exact::variations`]. Replies are zero-based offsets.
 #[derive(Default, Debug)]
 pub struct Variations {
+    /// Every reply in these is known to last as long as any and to leave the
+    /// attacker no piece, those of the given line included.
     pub lines: std::collections::BTreeSet<Vec<String>>,
+    /// The same but for some reply of the given line that is still open.
+    pub pending: std::collections::BTreeSet<Vec<String>>,
     pub replies: Vec<(usize, Move, Reply)>,
     pub open: Vec<(usize, Move)>,
+    /// Last incomplete operation for each entry of open, in the same order.
+    pub stages: Vec<Inspection>,
     /// Lines that differ from the given one by an equal check first.
     pub others: std::collections::BTreeSet<Vec<String>>,
+    /// Checks beside those of the line that may still mate as soon.
+    pub open_checks: usize,
+    pub target: Target,
     pub rounds: u8,
     pub nodes: u64,
 }
@@ -1348,15 +1389,18 @@ impl Exact {
     }
 
     // The first question about a reply that is still open.
-    fn settle(&mut self, b: &mut Board, m: Move, h: u16) -> Step<Reply> {
+    fn settle(&mut self, b: &mut Board, m: Move, h: u16, stage: &mut Inspection) -> Step<Reply> {
+        *stage = Inspection::first(h);
         if h > 2 && self.after(b, m, |s, b| Ok(s.prove(b, h - 2)?.pn == 0))? {
             let mut child = b.apply(m);
             let n = self.longest(&mut child, h - 2, &mut FastMap::default());
             return Ok(Reply::Shorter(n));
         }
+        *stage = Inspection::Prove;
         if self.after(b, m, |s, b| Ok(s.prove(b, h)?.pn == 0))? {
             return Ok(Reply::Equal);
         }
+        *stage = Inspection::Block;
         Ok(if self.answered(b, m, h + 1)? {
             Reply::Futile
         } else {
@@ -1549,58 +1593,205 @@ impl Exact {
     pub fn variations(&mut self, root: &Board, line: &[Move], nodes: u64) -> Variations {
         let plies = line.len() as u16;
         let boards = replay(root, line);
+        let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
         let mut out = Variations::default();
-        if boards[line.len()]
-            .hand(self.attacker)
-            .iter()
-            .all(|&n| n == 0)
-        {
-            out.lines.insert(line.iter().map(Move::to_usi).collect());
+        let left = boards[line.len()].hand(self.attacker);
+        if left.iter().all(|&n| n == 0) {
+            out.lines.insert(seed.clone());
         }
+        let start = self.nodes;
+        let budget = self.budget;
+        let end = budget.min(start.saturating_add(nodes));
+        // The last part is for the questions about the attacker.
+        let mut own = vec![None; line.len()];
+        let mut open = self.forks(
+            &boards,
+            line,
+            end - (end - start) / 8,
+            &mut out,
+            Some(&mut own),
+        );
+        self.path.clear();
+        self.budget = end - (end.saturating_sub(self.nodes)) / 2;
+        out.target = self.target(root, plies).unwrap_or(Target::Open);
+        self.budget = end;
+        let wrong = own.iter().position(|x| *x == Some(false));
+        let known = wrong.unwrap_or(line.len());
+        self.others(&line[..known], plies, &boards, &mut out);
+        // A replay certifies only the moves made. What a reply of the given
+        // line allows also holds for all lines that share it.
+        let through = |i: usize| move |l: &Vec<String>, seed: &[String]| l.starts_with(&seed[..=i]);
+        if let Some(i) = wrong {
+            out.lines.retain(|l| !through(i)(l, &seed));
+        }
+        // An open reply matters only if something depends on it.
+        open.retain(|&(i, m, _)| {
+            m != line[i]
+                || out.lines.iter().any(|l| through(i)(l, &seed))
+                || out.others.iter().any(|l| through(i)(l, &seed))
+        });
+        if let Some(i) = open.iter().filter(|x| x.1 == line[x.0]).map(|x| x.0).min() {
+            for set in [&mut out.lines, &mut out.others] {
+                let all = std::mem::take(set);
+                let (held, sure) = all.into_iter().partition(|l| through(i)(l, &seed));
+                *set = sure;
+                out.pending.extend::<std::collections::BTreeSet<_>>(held);
+            }
+        }
+        (out.open, out.stages) = open.into_iter().map(|(i, m, s)| ((i, m), s)).unzip();
+        out.nodes = self.nodes - start;
+        self.path.clear();
+        self.budget = budget;
+        out
+    }
+
+    /// Is some reply to a line known to last longer than the line?
+    pub fn outlasted(&mut self, root: &Board, line: &[Move], nodes: u64) -> bool {
+        let boards = replay(root, line);
+        let budget = self.budget;
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        let mut out = Variations::default();
+        self.forks(&boards, line, end, &mut out, None);
+        self.path.clear();
+        self.budget = budget;
+        out.replies.iter().any(|r| r.2 == Reply::Longer)
+    }
+
+    /// How the replies that outlast a line compare with it, and the nodes
+    /// spent on each. None if still open when the common budget is used up.
+    pub fn excess(
+        &mut self,
+        root: &Board,
+        line: &[Move],
+        forks: &[(usize, Move)],
+        nodes: u64,
+    ) -> Vec<(Option<Longer>, u64)> {
+        let boards = replay(root, line);
+        let budget = self.budget;
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        let mut out = vec![(None, 0); forks.len()];
+        let mut share = 4096;
+        while self.nodes < end && out.iter().any(|x| x.0.is_none()) {
+            for (&(i, m), (known, used)) in forks.iter().zip(&mut out) {
+                if known.is_some() || self.nodes >= end {
+                    continue;
+                }
+                let before = self.nodes;
+                self.path.clear();
+                self.budget = end.min(before.saturating_add(share));
+                let left = (line.len() - i + 2) as u16;
+                *known = self.longer(&mut boards[i].clone(), m, left).ok();
+                *used += self.nodes - before;
+            }
+            share = share.saturating_mul(2);
+        }
+        self.path.clear();
+        self.budget = budget;
+        out
+    }
+
+    // The reply m at b lasts longer than h - 2 plies from b on.
+    fn longer(&mut self, b: &mut Board, m: Move, h: u16) -> Step<Longer> {
+        let mut child = b.apply(m);
+        if self.prove(&mut child, h - 1)?.pn == 0 {
+            return Ok(if self.spares(&mut child, h - 1)? {
+                Longer::Surplus
+            } else {
+                Longer::Clean
+            });
+        }
+        Ok(if self.answered(b, m, h)? {
+            Longer::Futile
+        } else {
+            Longer::Beyond
+        })
+    }
+
+    fn target(&mut self, root: &Board, plies: u16) -> Step<Target> {
+        if plies > 2 && self.within(root, plies - 2)? {
+            return Ok(Target::Shorter);
+        }
+        Ok(if self.within(root, plies)? {
+            Target::Least
+        } else {
+            Target::Longer
+        })
+    }
+
+    // Settle the replies beside a line and, if asked for, its own ones. For
+    // these `own` tells whether they can stand in a variation. Returns what
+    // is left open.
+    fn forks(
+        &mut self,
+        boards: &[Board],
+        line: &[Move],
+        end: u64,
+        out: &mut Variations,
+        mut own: Option<&mut Vec<Option<bool>>>,
+    ) -> Vec<(usize, Move, Inspection)> {
+        let plies = line.len() as u16;
         let mut todo = vec![];
         for i in (1..line.len()).step_by(2).rev() {
             let (mut real, mut blocks) = (vec![], vec![]);
             evasion_moves_into(&boards[i], &mut real, &mut blocks);
             real.extend(blocks);
+            let stage = Inspection::first(plies - i as u16 - 1);
+            if own.is_some() {
+                todo.push((i, line[i], stage));
+            }
             for m in real {
                 if m != line[i] && !boards[..=i].contains(&boards[i].apply(m)) {
-                    todo.push((i, m));
+                    todo.push((i, m, stage));
                 }
             }
         }
         let start = self.nodes;
-        let budget = self.budget;
-        let end = budget.min(start.saturating_add(nodes));
+        let nodes = end.saturating_sub(start);
         let mut share = 4096;
         // Too much for the short questions of a settled line.
-        const MANY_NODES: u64 = 4_000_000;
+        const MANY_NODES: u64 = 3_000_000;
         let mut late = nodes >= MANY_NODES;
         while !todo.is_empty() && self.nodes < end {
             if late && self.nodes - start >= nodes / 2 {
                 late = false;
-                for (j, &(i, m)) in todo.iter().enumerate() {
+                let stuck = |x: &&(usize, Move, Inspection)| x.2 == Inspection::Prove;
+                let stuck: Vec<_> = todo.iter().filter(stuck).copied().collect();
+                for (j, &(i, m, _)) in stuck.iter().enumerate() {
                     let left = end.saturating_sub(self.nodes) * 3 / 4;
                     self.budget = end;
-                    let part = left / (todo.len() - j) as u64;
+                    let part = left / (stuck.len() - j) as u64;
                     self.within_by_steps(&boards[i].apply(m), plies - i as u16 - 1, part);
                 }
             }
             out.rounds = out.rounds.saturating_add(1);
             let mut open = vec![];
-            for (i, m) in todo {
+            for (i, m, mut stage) in todo {
                 if self.nodes >= end {
-                    open.push((i, m));
+                    open.push((i, m, stage));
                     continue;
                 }
                 self.path.clear();
                 self.budget = end.min(self.nodes.saturating_add(share));
                 let h = plies - i as u16 - 1;
-                match self.settle(&mut boards[i].clone(), m, h) {
+                if m == line[i] {
+                    match self.stands(boards, line, i, &mut stage) {
+                        Ok(good) => {
+                            if let Some(own) = &mut own {
+                                own[i] = Some(good);
+                            }
+                        }
+                        Err(Stop) => open.push((i, m, stage)),
+                    }
+                    continue;
+                }
+                match self.settle(&mut boards[i].clone(), m, h, &mut stage) {
                     Ok(Reply::Equal) => {
                         let mut prefix = line[..i].to_vec();
                         prefix.push(m);
                         let mut b = boards[i].apply(m);
+                        stage = Inspection::Surplus;
                         let r = self.spares(&mut b, h).and_then(|spares| {
+                            stage = Inspection::Collect;
                             Ok(!spares
                                 && self.gather(
                                     &mut b,
@@ -1612,23 +1803,72 @@ impl Exact {
                                 )?)
                         });
                         if r.is_err() {
-                            open.push((i, m));
+                            open.push((i, m, stage));
                         }
                     }
                     Ok(reply) => out.replies.push((i, m, reply)),
-                    Err(Stop) => open.push((i, m)),
+                    Err(Stop) => open.push((i, m, stage)),
                 }
+            }
+            // Nothing after a reply that cannot stand is a variation.
+            let wrong = own
+                .iter()
+                .flat_map(|x| x.iter().position(|x| *x == Some(false)));
+            if let Some(wrong) = wrong.min() {
+                open.retain(|x| x.0 < wrong || x.0 == wrong && x.1 != line[wrong]);
             }
             todo = open;
             share = share.saturating_mul(2);
         }
-        out.open = todo;
-        out.nodes = self.nodes - start;
-        self.budget = budget.min(self.nodes.saturating_add(nodes / 4));
-        self.others(line, &boards, &mut out);
-        self.path.clear();
-        self.budget = budget;
-        out
+        todo
+    }
+
+    // Can the reply at i in a line stand in a variation? Not if the attacker
+    // can mate sooner or keep a piece after it. One that outlasts the line
+    // does so by a later reply, which is reported by itself.
+    fn stands(
+        &mut self,
+        boards: &[Board],
+        line: &[Move],
+        i: usize,
+        stage: &mut Inspection,
+    ) -> Step<bool> {
+        let h = (line.len() - i - 1) as u16;
+        match self.settle(&mut boards[i].clone(), line[i], h, stage)? {
+            Reply::Equal => {
+                *stage = Inspection::Surplus;
+                Ok(!self.spares(&mut boards[i + 1].clone(), h)?)
+            }
+            reply => Ok(reply == Reply::Longer),
+        }
+    }
+
+    pub(crate) fn check_prefix(
+        &mut self,
+        boards: &[Board],
+        line: &[Move],
+        lines: &mut std::collections::BTreeSet<Vec<String>>,
+    ) -> Option<(usize, Inspection)> {
+        // A replay certifies only the moves made. A forced spare or shorter
+        // win after a seed reply also invalidates later forks sharing it.
+        let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+        for i in (1..line.len()).step_by(2) {
+            if !lines.iter().any(|l| l.starts_with(&seed[..=i])) {
+                break;
+            }
+            let mut stage = Inspection::first((line.len() - i - 1) as u16);
+            self.path.clear();
+            let checked = if self.nodes >= self.budget {
+                Err(Stop)
+            } else {
+                self.stands(boards, line, i, &mut stage)
+            };
+            if !matches!(checked, Ok(true)) {
+                lines.retain(|l| !l.starts_with(&seed[..=i]));
+                return checked.is_err().then_some((i, stage));
+            }
+        }
+        None
     }
 
     // Look for a mate within h plies the way a whole problem is solved: take
@@ -1649,7 +1889,8 @@ impl Exact {
             let mut n = self.learn(b, &mate.strategy);
             let mut trail = Trail::new(50_000);
             self.assume(true);
-            while n > h && !self.over() {
+            // Without a mate within h this would go on without a single node.
+            while n > h && !self.over() && self.look(k, h).is_none_or(|r| r.dn > 0) {
                 n = self.refine(b, n, h, &mut trail).unwrap_or(n);
             }
             // The last pass may have been cut off after some success.
@@ -1664,7 +1905,7 @@ impl Exact {
 
     // The clean lines behind the checks that mate as soon as the ones of the
     // line. What the allowance leaves open is passed over.
-    fn others(&mut self, line: &[Move], boards: &[Board], out: &mut Variations) {
+    fn others(&mut self, line: &[Move], plies: u16, boards: &[Board], out: &mut Variations) {
         let end = self.budget;
         let mut open = vec![];
         for i in (0..line.len()).step_by(2).rev() {
@@ -1679,7 +1920,7 @@ impl Exact {
             open.retain(|&(i, m)| {
                 self.path.clear();
                 self.budget = end.min(self.nodes.saturating_add(share));
-                let h = (line.len() - i - 1) as u16;
+                let h = plies - i as u16 - 1;
                 let mut b = boards[i].apply(m);
                 let mut prefix = line[..i].to_vec();
                 prefix.push(m);
@@ -1699,15 +1940,16 @@ impl Exact {
             });
             share *= 4;
         }
+        out.open_checks = open.len();
     }
 
     fn tick(&mut self) -> Step<()> {
-        self.nodes += 1;
         if self.nodes >= self.budget
             || self.nodes.is_multiple_of(1024) && self.deadline.is_some_and(|d| Instant::now() >= d)
         {
             return Err(Stop);
         }
+        self.nodes += 1;
         Ok(())
     }
 
@@ -2086,7 +2328,16 @@ impl Exact {
         }
         if h == 1 {
             let mut res = LOST;
+            // A flight or capture rules out mate even under the block
+            // conventions. Only the remaining checks need a child position.
+            let view = CheckView::new(b);
             for &m in &moves {
+                if let Some(v) = &view {
+                    let ((real, _), _) = v.replies(b, m);
+                    if real > 0 {
+                        continue;
+                    }
+                }
                 let undo = b.make_move(m);
                 let won = self.finished(b);
                 b.unmake_move(m, undo);
@@ -2119,6 +2370,11 @@ impl Exact {
             c.res = self
                 .look(c.key, h - 1)
                 .unwrap_or_else(|| self.guess(b, c.mv, c.key));
+            if c.res.pn == 0 {
+                let win = c.res;
+                self.children.push(kids);
+                return Ok(win);
+            }
         }
         let res = loop {
             let (mut best, mut second) = (None::<usize>, INF);

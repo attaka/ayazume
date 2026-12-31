@@ -46,6 +46,29 @@ class AuditTest(TestCase):
         with self.assertRaisesRegex(ValueError, 'inconsistent PV'):
             score(output.replace('twins=1', 'twins=0'), pv, twin)
 
+    def test_lines_beside_the_seed_are_told_apart(self):
+        pv, other, held = 'a b c'.split(), 'x b c'.split(), 'a y c'.split()
+        output = ('pvs=Incomplete target_plies=3 count=1 twins=0 pvs_nodes=20\n'
+                  'pvs-line a b c\n'
+                  'target_state=Open others=1 open_checks=2 others_state=Incomplete\n'
+                  'pvs-other x b c\nunresolved_forks=1\n'
+                  'unresolved-fork ply=2 reply=b stage=Shorten total_limit=1\n'
+                  'pending-line a y c\n')
+        r = score(output, pv, other)
+        self.assertEqual((r['status'], r['others'], r['others_state'], r['target_state']),
+                         ('OtherAttack', 1, 'Incomplete', 'Open'))
+        self.assertEqual(score(output, pv, held)['status'], 'Pending')
+        # A search for other checks that was cut off rules nothing out.
+        done = ('pvs=Complete target_plies=3 count=1 twins=0 pvs_nodes=20\npvs-line a b c\n'
+                'target_state=Least others=0 open_checks=1 others_state=Incomplete\n'
+                'unresolved_forks=0\n')
+        self.assertEqual(score(done, pv, other)['status'], 'Undecided')
+        done = done.replace('open_checks=1 others_state=Incomplete',
+                            'open_checks=0 others_state=Complete')
+        self.assertEqual(score(done, pv, other)['status'], 'Absent')
+        with self.assertRaisesRegex(ValueError, 'beside the seed'):
+            score(output.replace('others=1', 'others=0'), pv, other)
+
     def test_first_difference_diagnostics_are_specific_to_the_reply_and_ply(self):
         pv = 'a b c d e'.split()
         output = ('pvs=Incomplete target_plies=5 count=1 pvs_nodes=20\n'

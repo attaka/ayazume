@@ -49,6 +49,16 @@ def score(output, pv, ref):
     unresolved = int(re.search(r'\bunresolved_forks=(\d+)', output)[1])
     if len(forks) != unresolved or (header[1] == 'Complete') != (unresolved == 0):
         raise ValueError('inconsistent fork diagnostics or outdated binary')
+    # Lines that leave the seed by another check of equal length. Only the
+    # exact search looks for them, and tells whether it is through.
+    attack = re.search(r'^target_state=(\w+) others=(\d+) open_checks=(\d+) others_state=(\w+)$',
+                       output, re.M)
+    others = set(re.findall(r'^pvs-other (.+)$', output, re.M))
+    pending = set(re.findall(r'^pending-line (.+)$', output, re.M))
+    if len(others) != int(attack[2] if attack else 0) or others & lines or pending & lines:
+        raise ValueError('inconsistent lines beside the seed')
+    if attack and (attack[4] == 'Complete') != (attack[3] == '0'):
+        raise ValueError('inconsistent state of the other checks')
     overruns = re.findall(r'^overrun-fork ply=(\d+) reply=(\S+) result=(\w+) nodes=\d+$',
                           output, re.M)
     longer = {(ply, reply): kind for ply, reply, kind in re.findall(
@@ -65,9 +75,13 @@ def score(output, pv, ref):
         status = 'LongerWithSurplus'
     elif ' '.join(ref) in lines:
         status = 'Included'
+    elif ' '.join(ref) in others:
+        status = 'OtherAttack'
+    elif ' '.join(ref) in pending:
+        status = 'Pending'
     elif len(pv) != len(ref):
         status = 'LengthMismatch'
-    elif header[1] == 'Complete':
+    elif header[1] == 'Complete' and (not attack or attack[4] == 'Complete'):
         status = 'Absent'
     else:
         status = 'Undecided'
@@ -85,7 +99,8 @@ def score(output, pv, ref):
                          if side == 'Defender' and int(i) == first + 1
                          and reference_move == m), ('', ''))
     return dict(status=status, enumeration=header[1], count=count, twins=len(twins),
-                unresolved=unresolved,
+                unresolved=unresolved, pending=len(pending), others=len(others),
+                target_state=attack[1] if attack else '', others_state=attack[4] if attack else '',
                 divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
                 divergence_side=side, pv_move=pv_move, reference_move=reference_move,
                 total_upper=upper,

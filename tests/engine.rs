@@ -423,6 +423,7 @@ fn z003_finds_and_keeps_the_official_line() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
     let log = String::from_utf8(out.stdout).unwrap();
+    assert!(log.contains("line_length_relation="), "{log}");
     assert!(
         log.contains(&format!("proposal=Replayed plies=17 surplus=0 pv={LINE}")),
         "{log}"
