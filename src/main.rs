@@ -735,10 +735,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 out,
                 "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={}",
                 s.length.map_or("Unknown".into(), |n| n.to_string()),
-                match (s.length, s.exact) {
-                    (Some(_), true) => "Exact",
-                    (Some(_), false) => "Upper",
-                    (None, _) => "Unknown",
+                match s.length {
+                    Some(_) if s.exact => "Exact",
+                    Some(_) if s.sure => "Upper",
+                    Some(_) => "Assumed",
+                    None => "Unknown",
                 },
                 s.nodes,
                 if s.replaced { "Replaced" } else { "Kept" }

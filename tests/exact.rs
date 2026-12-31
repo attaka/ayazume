@@ -42,6 +42,8 @@ static DEFENDED: AtomicU32 = AtomicU32::new(0);
 static CONCEDED: AtomicU32 = AtomicU32::new(0);
 /// Lines with an equal check on the way.
 static OTHERS: AtomicU32 = AtomicU32::new(0);
+/// Positions where the known lengths of the replies are not the least ones.
+static ASSUMED: AtomicU32 = AtomicU32::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -174,6 +176,19 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     };
     let n = solution.length;
     assert_eq!((length, exact), (Some(n), true), "{policy:?} {sfen}");
+    // Assumed lengths are never too long, and wrong ones are not confirmed.
+    let mut quick = Exact::new(b, policy, 1);
+    quick.allow(3_000_000, None);
+    quick.assume(true);
+    let (length, exact) = quick.minimize(b, max, 0);
+    let short = length.unwrap();
+    assert!(exact && short <= n, "{policy:?} {sfen} {short}");
+    let holds = quick.confirm(b, short);
+    assert_eq!(holds, Some(short == n), "{policy:?} {sfen} {short}");
+    if short < n {
+        ASSUMED.fetch_add(1, Relaxed);
+        assert_eq!(quick.minimize(b, max, 0), (Some(n), true), "{sfen}");
+    }
     let clean: BTreeSet<_> = solution
         .lines
         .iter()
@@ -284,6 +299,7 @@ fn small_positions_agree_with_the_enumeration() {
         assert!(CONCEDED.load(Relaxed) > 0);
         assert!(DEFENDED.load(Relaxed) > 0);
         assert!(OTHERS.load(Relaxed) > 0);
+        println!("assumed {}", ASSUMED.load(Relaxed));
     }
 }
 

@@ -536,8 +536,10 @@ pub fn shorten_proof(root: &Board, mate: &mut Mate, ms: u32, nodes: u64, check: 
 /// Outcome of [`settle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled {
-    /// Shortest length proven under the profile of the search.
+    /// Shortest length found under the profile of the search.
     pub length: Option<u16>,
+    /// A mate within that length is proven without assumptions.
+    pub sure: bool,
     /// Every shorter length is refuted.
     pub exact: bool,
     pub replaced: bool,
@@ -571,12 +573,28 @@ pub fn settle(
     };
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
+    // More time is of use only with more nodes.
+    let line_nodes = LINE_NODES.max(u64::from(ms) * 200);
     let time = Duration::from_millis(ms.into());
     let length_time = Duration::from_millis(length_ms.into());
-    exact.allow(u64::MAX, Some(Instant::now() + length_time));
+    let started = Instant::now();
+    exact.allow(u64::MAX, Some(started + length_time * 2 / 3));
     const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
     let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
-    let (length, done) = exact.minimize(root, upper, old.len() as u16);
+    // First a search that takes the known lengths of the replies for the
+    // least ones. It is much faster, and its result is proven afterwards.
+    exact.assume(true);
+    let (mut length, mut done) = exact.minimize(root, upper, old.len() as u16);
+    exact.allow(u64::MAX, Some(started + length_time));
+    let sure = match length.map(|n| exact.confirm(root, n)) {
+        Some(Some(true)) => true,
+        Some(Some(false)) => {
+            (length, done) = exact.minimize(root, upper, old.len() as u16);
+            true
+        }
+        _ => false,
+    };
+    exact.assume(!sure);
     exact.allow(u64::MAX, Some(Instant::now() + time));
     // Without surplus and with nothing shorter known, keep the attack of the
     // old line unless a reply is seen to outlast it.
@@ -598,9 +616,9 @@ pub fn settle(
         .collect();
     let line = length
         .and_then(|n| match stands {
-            true => exact.line(root, n, &attack, LINE_NODES),
-            false => (exact.line(root, n, &old, LINE_NODES))
-                .or_else(|| exact.conceded(root, n, &old, LINE_NODES)),
+            true => exact.line(root, n, &attack, line_nodes),
+            false => (exact.line(root, n, &old, line_nodes))
+                .or_else(|| exact.conceded(root, n, &old, line_nodes)),
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {
@@ -634,9 +652,11 @@ pub fn settle(
             }
         }
     }
+    exact.assume(false);
     Settled {
         length,
-        exact: done && length.is_some(),
+        sure: sure && length.is_some(),
+        exact: sure && done && length.is_some(),
         replaced,
         nodes: exact.nodes - before,
     }

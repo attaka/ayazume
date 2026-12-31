@@ -75,6 +75,11 @@ impl Key {
         let s = (salt + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         Key(self.0 ^ s, self.1 ^ (s >> 29) as u32, self.2)
     }
+
+    /// Where a proof that rests on no assumption is kept.
+    fn sure(self) -> Self {
+        Key(self.0 ^ 0xA076_1D64_78BD_642F, self.1 ^ 0xE703_7ED1, self.2)
+    }
 }
 
 /// The tags of a set fill one cache line.
@@ -135,6 +140,15 @@ struct Child {
     pending: bool,
 }
 
+/// What a kept length rests on.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trust {
+    Assumed,
+    Sure,
+    /// A strict mate, which a better hand keeps.
+    Strict,
+}
+
 /// How another reply compares with the one in the line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reply {
@@ -175,9 +189,13 @@ pub struct Exact {
     /// left open for want of nodes.
     spared: FastMap<u64, bool>,
     unsettled: std::collections::HashSet<u64>,
-    /// Lengths of known mates, for when the table drops them, and whether a
-    /// better hand keeps them.
-    learned: FastMap<Key, (u16, bool)>,
+    /// Lengths of known mates, for when the table drops them, and how many
+    /// to keep at most.
+    learned: FastMap<Key, (u16, Trust)>,
+    room: usize,
+    /// Take the known lengths of the replies for the least ones when a block
+    /// is judged. Mates found so are assumed, and refutations hold anyway.
+    bold: bool,
     children: Vec<Vec<Child>>,
     moves: Vec<Vec<Move>>,
 }
@@ -201,6 +219,8 @@ impl Exact {
             spared: FastMap::default(),
             unsettled: Default::default(),
             learned: FastMap::default(),
+            room: (table_mb << 14).min(1 << 23),
+            bold: false,
             children: vec![],
             moves: vec![],
         }
@@ -238,9 +258,13 @@ impl Exact {
     // Is there a mate within h plies from b? None if undecided after the
     // given number of nodes.
     fn tried(&mut self, b: &Board, h: u16, nodes: u64) -> Step<Option<bool>> {
-        let known = self.look(self.key(b), h);
+        let k = self.key(b);
+        let known = self.look(k, h);
         if let Some(r) = known.filter(|r| r.pn == 0 || r.dn == 0) {
             return Ok(Some(r.pn == 0));
+        }
+        if self.kept(k).is_some_and(|x| x.0 <= h) {
+            return Ok(Some(true));
         }
         let (limit, depth) = (self.budget, self.path.len());
         self.budget = limit.min(self.nodes.saturating_add(nodes));
@@ -343,16 +367,18 @@ impl Exact {
         if self.least(k, n).is_none() {
             self.store(k, n, WON, LEARNED);
         }
-        if self.learned.len() < 1 << 22 {
-            self.learned.insert(k, (n, true));
+        // Short mates are soon found again, and there are many of them.
+        if n > 4 && self.learned.len() < self.room / 2 {
+            self.learned.insert(k, (n, Trust::Strict));
         }
         n
     }
 
     // Shorten a known mate from its end: ask of the positions on the longest
     // line, last first, for a mate two plies shorter, and go on with the new
-    // longest line after each success. Returns the length reached.
-    fn refine(&mut self, root: &Board, mut n: u16, share: u64) -> Step<u16> {
+    // longest line after each success. Returns the length reached, which need
+    // not be the least once it is small enough.
+    fn refine(&mut self, root: &Board, mut n: u16, enough: u16, share: u64) -> Step<u16> {
         const NEAR: usize = 8;
         let budget = self.budget;
         let mut failed = std::collections::HashSet::new();
@@ -412,6 +438,9 @@ impl Exact {
             let (b, h) = line.pop().expect("a line has a first position");
             line.extend(self.spine(&b, h, share));
             n = line[0].1;
+            if n <= enough {
+                return Ok(n);
+            }
         }
     }
 
@@ -427,12 +456,24 @@ impl Exact {
                 return out;
             }
             self.recall(&b);
-            let mut next = if b.turn == self.attacker {
-                self.shortest(&mut b, h)
-            } else {
-                self.slowest(&b, h, share / 4).0
-            };
-            if next.is_none() && b.turn == self.attacker {
+            if b.turn != self.attacker {
+                let Some((d, next, _)) = self.slowest(&b, h, share / 4).0 else {
+                    return out;
+                };
+                // Taking blocks to and fro may lead back.
+                if out
+                    .iter()
+                    .rev()
+                    .take_while(|x| x.1 <= d)
+                    .any(|x| x.0 == next)
+                {
+                    return out;
+                }
+                (b, h) = (next, d);
+                continue;
+            }
+            let mut next = self.shortest(&mut b, h);
+            if next.is_none() {
                 // The table lost the way: search below b once more.
                 let budget = self.budget;
                 self.budget = budget.min(self.nodes.saturating_add(share));
@@ -453,32 +494,53 @@ impl Exact {
         }
     }
 
-    // The reply with the largest horizon proven below h, and whether all of
-    // them are proven. A lost entry is worth some nodes, a block need not be
-    // proven.
-    fn slowest(&mut self, b: &Board, h: u16, nodes: u64) -> (Option<(u16, Move)>, bool) {
+    // The position after the reply that lasts longest, with its horizon, how
+    // long b lasts by that, and whether nothing but the known lengths of the
+    // next positions counts. A lost entry is worth some nodes. A block may be
+    // taken instead, which leads to a position with the same horizon.
+    fn slowest(&mut self, b: &Board, h: u16, nodes: u64) -> (Option<(u16, Board, u16)>, bool) {
         let (mut real, mut blocks) = (vec![], vec![]);
         evasion_moves_into(b, &mut real, &mut blocks);
-        let first_block = real.len();
-        real.extend(blocks);
         let mut all = true;
         let mut worst: Option<(u16, Move)> = None;
-        for (i, m) in real.into_iter().enumerate() {
+        for m in real {
             let k = self.child_key(b, m);
             let mut d = self.proven(k, h - 1);
-            if d.is_none() && i < first_block && nodes > 0 {
+            if d.is_none() && nodes > 0 {
                 self.asked(&mut b.clone(), m, h - 1, nodes);
                 d = self.proven(k, h - 1);
             }
             // Proven with b, whatever the table still knows.
-            if d.is_none() && i < first_block {
-                d = Some(h - 1);
-                all = false;
+            all &= d.is_some();
+            let d = d.unwrap_or(h - 1);
+            if worst.is_none_or(|w| d > w.0) {
+                worst = Some((d, m));
             }
-            match d {
-                Some(d) if worst.is_none_or(|w| d > w.0) => worst = Some((d, m)),
-                Some(_) => {}
-                None => all = false,
+        }
+        // Without other replies no block is taken for nothing.
+        let most = worst.map_or(0, |w| w.0 + 1);
+        let mut worst = worst.map(|(d, m)| (d, b.apply(m), d + 1));
+        for m in blocks {
+            let after = b.apply(m);
+            let d = self.proven(self.key(&after), h - 1);
+            let mut one = d.map(|d| (d, after.clone(), d + 1));
+            if d.is_none_or(|d| d >= most) {
+                for next in self.recaptures(&after, m) {
+                    let t = self.proven(self.key(&next), h);
+                    let t = t.filter(|&t| {
+                        one.as_ref()
+                            .is_none_or(|x| t < x.2 && (d.is_none() || t <= most))
+                    });
+                    if let Some(t) = t {
+                        one = Some((t, next, t));
+                    }
+                }
+            }
+            all &= one.as_ref().is_some_and(|x| x.0 < x.2);
+            if let Some(x) = one {
+                if worst.as_ref().is_none_or(|w| x.2 > w.2) {
+                    worst = Some(x);
+                }
             }
         }
         (worst, all)
@@ -486,18 +548,19 @@ impl Exact {
 
     // Lower the proven horizon h of b to what the next positions show.
     fn lift(&mut self, b: &Board, h: u16) -> bool {
-        let (next, all) = if b.turn == self.attacker {
-            (self.shortest(&mut b.clone(), h), true)
+        let (n, all) = if b.turn == self.attacker {
+            (self.shortest(&mut b.clone(), h).map(|x| x.0 + 1), true)
         } else {
-            self.slowest(b, h, 0)
+            let (next, all) = self.slowest(b, h, 0);
+            (next.map(|x| x.2), all)
         };
-        let n = next.map_or(h, |x| x.0 + 1);
+        let n = n.unwrap_or(h);
         if n >= h {
             return false;
         }
         if all {
             self.store(self.key(b), n, Res { mono: false, ..WON }, 1);
-            self.learned.insert(self.key(b), (n, false));
+            self.learned.insert(self.key(b), (n, self.trust()));
             return true;
         }
         let budget = self.budget;
@@ -523,44 +586,65 @@ impl Exact {
         }
         for m in moves {
             let k = self.child_key(b, m);
-            if let Some(&(n, mono)) = self.learned.get(&k) {
+            if let Some((n, trust)) = self.kept(k) {
                 if self.least(k, n).is_none() {
+                    let mono = trust == Trust::Strict;
                     self.store(k, n, Res { mono, ..WON }, LEARNED);
                 }
             }
         }
     }
 
+    fn trust(&self) -> Trust {
+        if self.bold {
+            Trust::Assumed
+        } else {
+            Trust::Sure
+        }
+    }
+
+    // The kept length of a position, if it can be used now.
+    fn kept(&self, k: Key) -> Option<(u16, Trust)> {
+        let x = self.learned.get(&k).copied();
+        x.filter(|x| x.1 >= self.trust())
+    }
+
     // The least horizon up to h proven for a position, by the table or by the
     // strategy kept apart from it.
     fn proven(&self, k: Key, h: u16) -> Option<u16> {
-        let kept = self.learned.get(&k).map(|x| x.0).filter(|&n| n <= h);
+        let kept = self.kept(k).map(|x| x.0).filter(|&n| n <= h);
         let own = self.least(k, h);
         own.map_or(kept, |n| Some(kept.map_or(n, |m| m.min(n))))
     }
 
     // Keep the lengths behind a proof of h plies, which the table may drop.
     fn keep(&mut self, b: &mut Board, h: u16) -> u16 {
-        const MOST: usize = 1 << 23;
         let k = self.key(b);
-        if let Some(x) = self.learned.get(&k).filter(|x| x.0 <= h) {
+        if let Some(x) = self.kept(k).filter(|x| x.0 <= h) {
             return x.0;
         }
         let mut n = self.least(k, h).unwrap_or(h);
-        if n > 0 && b.turn == self.attacker {
+        if n < 5 || self.learned.len() >= self.room {
+            return n;
+        }
+        // Blocks and takes to and fro may come back here.
+        self.learned.insert(k, (n, self.trust()));
+        if b.turn == self.attacker {
             if let Some((d, m)) = self.shortest(b, n) {
                 let undo = b.make_move(m);
                 n = n.min(self.keep(b, d) + 1);
                 b.unmake_move(m, undo);
             }
-        } else if n > 0 {
-            let (mut real, mut blocks) = (vec![], vec![]);
-            evasion_moves_into(b, &mut real, &mut blocks);
-            real.append(&mut blocks);
+        } else {
             let (mut most, mut all) = (0, true);
-            for m in real {
+            for m in self.moves_from(b) {
                 let Some(d) = self.proven(self.child_key(b, m), n - 1) else {
                     all = false;
+                    for mut next in self.recaptures(&b.apply(m), m) {
+                        if let Some(d) = self.proven(self.key(&next), n) {
+                            self.keep(&mut next, d);
+                        }
+                    }
                     continue;
                 };
                 let undo = b.make_move(m);
@@ -571,9 +655,7 @@ impl Exact {
                 n = n.min(most);
             }
         }
-        if self.learned.len() < MOST {
-            self.learned.insert(k, (n, false));
-        }
+        self.learned.insert(k, (n, self.trust()));
         n
     }
 
@@ -599,20 +681,31 @@ impl Exact {
 
     // The least horizon up to h proven for a position.
     fn least(&self, k: Key, h: u16) -> Option<u16> {
+        let own = self.written(k, self.bold);
+        let n = if self.bold {
+            own
+        } else {
+            own.min(self.written(k.sure(), true))
+        };
+        (n <= h as i16).then_some(n as u16)
+    }
+
+    // The least proven horizon in the entries of a position. Without `any`
+    // only what holds for every better hand, which rests on no allowance.
+    fn written(&self, k: Key, any: bool) -> i16 {
         let (i, tag) = self.place(k);
         self.tagged(i, tag)
             .map(|j| &self.table[i][j])
             .filter(|s| s.key == k.0 && s.key2 == k.1)
             .filter_map(|s| {
                 if s.hand == k.2 {
-                    Some(s.proven)
+                    Some(if any { s.proven } else { s.up })
                 } else {
                     (self.dominance && hand_geq(k.2, s.hand)).then_some(s.up)
                 }
             })
             .min()
-            .filter(|&n| n <= h as i16)
-            .map(|n| n as u16)
+            .unwrap_or(i16::MAX)
     }
 
     /// The least odd horizon up to `upper` with a mate, and whether every
@@ -633,9 +726,13 @@ impl Exact {
             let mut short = low;
             self.budget = budget;
             if let Some(n) = best {
-                match self.refine(root, n, share) {
+                match self.refine(root, n, 0, share) {
                     Ok(n) => best = Some(n),
-                    Err(Stop) => return (best, false),
+                    // What was reached on the way is not lost.
+                    Err(Stop) => {
+                        self.budget = budget;
+                        return (self.proven(self.key(root), n).or(best), false);
+                    }
                 }
             }
             loop {
@@ -680,6 +777,45 @@ impl Exact {
         }
     }
 
+    /// From now on take the known lengths of the replies for the least ones,
+    /// or stop doing so. What was found before stays known.
+    pub fn assume(&mut self, bold: bool) {
+        self.bold = bold;
+        self.spared.clear();
+        self.unsettled.clear();
+    }
+
+    /// Prove a mate within h plies that was found with [`Exact::assume`],
+    /// from the end of its longest line. None if the limits run out.
+    pub fn confirm(&mut self, root: &Board, h: u16) -> Option<bool> {
+        self.assume(true);
+        let line = self.spine(root, h, 50_000);
+        self.assume(false);
+        let budget = self.budget;
+        let mut share = 50_000;
+        loop {
+            let mut left = 0;
+            for (b, n) in line.iter().rev() {
+                self.budget = budget.min(self.nodes.saturating_add(share));
+                let r = self.within(b, *n);
+                self.budget = budget;
+                match r {
+                    Ok(false) => return Some(false),
+                    Ok(true) => {}
+                    Err(Stop) if self.over() => return None,
+                    Err(Stop) => left += 1,
+                }
+                if left == 3 {
+                    break;
+                }
+            }
+            if left == 0 {
+                return Some(true);
+            }
+            share *= 4;
+        }
+    }
+
     /// A line of exactly h plies through the proof that leaves the attacker
     /// nothing in hand: proven attacks, and replies that are not known to be
     /// mated sooner. Ties follow the hint.
@@ -689,18 +825,60 @@ impl Exact {
         let mut probe = 20_000;
         let mut found = None;
         // Moves left open by a small probe may hide the only clean line.
-        while found.is_none() && self.nodes < end && probe <= nodes {
+        while self.nodes < end && probe <= nodes {
             let mut line = vec![];
             self.path.clear();
             self.budget = end;
             let mut b = root.clone();
             if self.walk(&mut b, h, hint, probe, &mut line, &mut Default::default()) {
+                let slow = self.hasten(root, &line, nodes / 200);
                 found = Some(line);
+                if !slow {
+                    break;
+                }
+                continue;
+            }
+            // All lines found so far were too slow.
+            if self.nodes < end {
+                found = None;
             }
             probe *= 5;
         }
         self.budget = budget;
         found
+    }
+
+    // Is a position on the line, the last ones first, mated sooner than the
+    // line says? Then the reply before it is not the longest one.
+    fn hasten(&mut self, root: &Board, line: &[Move], share: u64) -> bool {
+        let budget = self.budget;
+        let mut at = vec![root.clone()];
+        for &m in line {
+            at.push(at[at.len() - 1].apply(m));
+        }
+        let mut misses = 0;
+        for (i, b) in at.iter().enumerate().skip(2).step_by(2).rev() {
+            let left = (line.len() - i) as u16;
+            if left < 3 {
+                continue;
+            }
+            self.path.clear();
+            self.budget = budget.min(self.nodes.saturating_add(share));
+            let r = self.within(b, left - 2);
+            self.budget = budget;
+            match r {
+                Ok(true) => {
+                    self.keep(&mut b.clone(), left - 2);
+                    return true;
+                }
+                Ok(false) => {}
+                Err(Stop) => misses += 1,
+            }
+            if misses == 8 || self.over() {
+                break;
+            }
+        }
+        false
     }
 
     /// A line two plies below the length h, for when every line of h plies
@@ -715,11 +893,19 @@ impl Exact {
         nodes: u64,
     ) -> Option<Vec<Move>> {
         let budget = self.budget;
-        self.budget = budget.min(self.nodes.saturating_add(nodes));
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        self.budget = end;
+        let mut probe = 100_000;
         let mut line = vec![];
-        let mut dead = Default::default();
-        let found = self.concede(&mut root.clone(), h, hint, &mut line, &mut dead);
-        self.path.clear();
+        let mut found = false;
+        // Moves left open by a small probe may hide the only line.
+        while !found && self.nodes < end && probe <= nodes {
+            let mut dead = Default::default();
+            line.clear();
+            found = self.concede(&mut root.clone(), h, hint, probe, &mut line, &mut dead);
+            self.path.clear();
+            probe *= 5;
+        }
         self.budget = budget;
         found.then_some(line)
     }
@@ -729,10 +915,10 @@ impl Exact {
         b: &mut Board,
         h: u16,
         hint: &[Move],
+        probe: u64,
         line: &mut Vec<Move>,
         dead: &mut std::collections::HashSet<(u64, u16)>,
     ) -> bool {
-        const PROBE: u64 = 100_000;
         if h < 4 || self.nodes >= self.budget || !dead.insert((b.hash, h)) {
             return false;
         }
@@ -748,16 +934,16 @@ impl Exact {
         }
         let next = hint.get(line.len()).copied();
         moves.sort_by_key(|m| Some(*m) != next);
-        moves.retain(|&m| self.asked(b, m, h - 1, PROBE) == Some(true));
+        moves.retain(|&m| self.asked(b, m, h - 1, probe) == Some(true));
         let mut sooner = vec![];
         for m in moves {
-            if !attacks && self.asked(b, m, h - 3, PROBE) == Some(true) {
+            if !attacks && self.asked(b, m, h - 3, probe) == Some(true) {
                 sooner.push(m);
                 continue;
             }
             let undo = b.make_move(m);
             line.push(m);
-            let found = self.concede(b, h - 1, hint, line, dead);
+            let found = self.concede(b, h - 1, hint, probe, line, dead);
             b.unmake_move(m, undo);
             if found {
                 return true;
@@ -765,11 +951,11 @@ impl Exact {
             line.pop();
         }
         for m in sooner {
-            if h > 5 && self.asked(b, m, h - 5, PROBE) == Some(true) {
+            if h > 5 && self.asked(b, m, h - 5, probe) == Some(true) {
                 continue;
             }
             let rest = hint.get(line.len() + 1..).unwrap_or(&[]);
-            if let Some(tail) = self.line(&b.apply(m), h - 3, rest, 5 * PROBE) {
+            if let Some(tail) = self.line(&b.apply(m), h - 3, rest, 5 * probe) {
                 line.push(m);
                 line.extend(tail);
                 return true;
@@ -1324,7 +1510,19 @@ impl Exact {
         let budget = self.budget;
         let end = budget.min(start.saturating_add(nodes));
         let mut share = 4096;
+        // Too much for the short questions of a settled line.
+        const MANY_NODES: u64 = 4_000_000;
+        let mut late = nodes >= MANY_NODES;
         while !todo.is_empty() && self.nodes < end {
+            if late && self.nodes - start >= nodes / 2 {
+                late = false;
+                for (j, &(i, m)) in todo.iter().enumerate() {
+                    let left = end.saturating_sub(self.nodes) * 3 / 4;
+                    self.budget = end;
+                    let part = left / (todo.len() - j) as u64;
+                    self.within_by_steps(&boards[i].apply(m), plies - i as u16 - 1, part);
+                }
+            }
             out.rounds = out.rounds.saturating_add(1);
             let mut open = vec![];
             for (i, m) in todo {
@@ -1369,6 +1567,38 @@ impl Exact {
         self.path.clear();
         self.budget = budget;
         out
+    }
+
+    // Look for a mate within h plies the way a whole problem is solved: take
+    // any strict mate and shorten it. The result is left in the table.
+    fn within_by_steps(&mut self, b: &Board, h: u16, nodes: u64) {
+        let k = self.key(b);
+        if self.look(k, h).is_some_and(|r| r.pn == 0 || r.dn == 0) {
+            return;
+        }
+        let budget = self.budget;
+        let end = budget.min(self.nodes.saturating_add(nodes));
+        let time = u32::MAX / 2;
+        let (mate, d) = crate::compose::derive_proof_first(b, nodes / 4, true, (time, 0), 0, false);
+        self.nodes += d.work;
+        self.budget = end;
+        if let Some(mate) = mate {
+            let bold = self.bold;
+            let mut n = self.learn(b, &mate.strategy);
+            let mut share = 50_000;
+            self.assume(true);
+            while n > h && !self.over() {
+                n = self.refine(b, n, h, share).unwrap_or(n);
+                share *= 4;
+            }
+            // The last pass may have been cut off after some success.
+            if let Some(n) = self.proven(k, n).filter(|&n| n <= h) {
+                self.confirm(b, n);
+            }
+            self.assume(bold);
+        }
+        self.path.clear();
+        self.budget = budget;
     }
 
     // The clean lines behind the checks that mate as soon as the ones of the
@@ -1519,6 +1749,16 @@ impl Exact {
     }
 
     fn look(&self, k: Key, h: u16) -> Option<Res> {
+        let any = self.read(k, h);
+        if self.bold || any.is_some_and(|r| r.dn == 0 || r.pn == 0 && r.mono) {
+            return any;
+        }
+        // An assumed mate is likely to hold.
+        let likely = |r: Res| if r.pn == 0 { open(1, 4) } else { r };
+        self.read(k.sure(), h).or(any.map(likely))
+    }
+
+    fn read(&self, k: Key, h: u16) -> Option<Res> {
         let h = h as i16;
         let (i, tag) = self.place(k);
         let mut found = None;
@@ -1566,6 +1806,10 @@ impl Exact {
         if r.dn == 0 && r.rep != FREE {
             return;
         }
+        // A refutation that holds with a loose allowance holds with the right
+        // one, and so does what depends on none.
+        let shared = self.bold || r.dn == 0 || r.pn == 0 && r.mono;
+        let k = if shared { k } else { k.sure() };
         let h = h as i16;
         let work = work.min(u32::MAX as u64) as u32;
         let (i, tag) = self.place(k);
@@ -1997,8 +2241,16 @@ impl Exact {
                     self.extend(k, h, self.outlasts(kids[j].key));
                     break kids[j].res;
                 }
-                if !settled || self.policy != Profile::MidV3 {
+                if limit == h || self.policy != Profile::MidV3 {
                     break kids[j].res;
+                }
+                if !settled {
+                    settled = true;
+                    limit = self.baseline(b, &real, h)?;
+                    for c in kids.iter_mut().filter(|c| c.pending) {
+                        c.pending = false;
+                        c.res = self.block_look(c, h, limit);
+                    }
                 }
                 // Taking this block fails at the present allowance, but a
                 // block that is not futile may raise it.
@@ -2016,8 +2268,19 @@ impl Exact {
                 }
                 // The non-blocks are mated and every other block can be
                 // taken in time. Now the exact allowance decides.
-                settled = true;
-                let base = self.baseline(b, &real, h)?;
+                if self.allowed(b, &real, &kids, h)? {
+                    break Res { mono: false, ..WON };
+                }
+                let base = match self.assumed(b, &real, h) {
+                    Some(n) if self.bold || n < limit => {
+                        settled = self.bold;
+                        n
+                    }
+                    _ => {
+                        settled = true;
+                        self.baseline(b, &real, h)?
+                    }
+                };
                 if base == h {
                     break Res { mono: false, ..WON };
                 }
@@ -2196,6 +2459,59 @@ impl Exact {
         }
     }
 
+    // The longest non-block defence by the known lengths.
+    fn assumed(&self, b: &Board, real: &[Move], h: u16) -> Option<u16> {
+        let known = |&m: &Move| self.least(self.child_key(b, m), h - 1).unwrap_or(h - 1) + 1;
+        real.iter().map(known).max().map(|n| n.max(2))
+    }
+
+    // Can every pending block be taken within the allowance? That can often
+    // be told without the exact allowance: it is enough that one reply lasts
+    // as long as the longest of these mates.
+    fn allowed(&mut self, b: &mut Board, real: &[Move], kids: &[Child], h: u16) -> Step<bool> {
+        let mut need = 2;
+        for c in kids.iter().filter(|c| c.pending) {
+            let takes = self.recaptures(&b.apply(c.mv), c.mv);
+            match takes
+                .iter()
+                .filter_map(|t| self.least(self.key(t), h))
+                .min()
+            {
+                Some(n) => need = need.max(n),
+                None => return Ok(false),
+            }
+        }
+        let Some(most) = self.assumed(b, real, h) else {
+            return Ok(false);
+        };
+        if need < 4 || self.bold || need > most {
+            return Ok(need <= most);
+        }
+        // A reply lasts for n plies if it is not mated within n - 3 more.
+        let short = need - 3;
+        let mut order = vec![];
+        for &m in real {
+            let k = self.child_key(b, m);
+            if self.refuted(k) >= short as i16 {
+                return Ok(true);
+            }
+            let known = self.least(k, h - 1).unwrap_or(h);
+            if known > short {
+                order.push((known, m));
+            }
+        }
+        order.sort_by_key(|x| std::cmp::Reverse(x.0));
+        for (_, m) in order {
+            let undo = b.make_move(m);
+            let r = self.prove(b, short);
+            b.unmake_move(m, undo);
+            if r?.pn != 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     // Longest non-block defence, given that all of them are mated within h.
     fn baseline(&mut self, b: &mut Board, real: &[Move], h: u16) -> Step<u16> {
         if real.is_empty() {
@@ -2267,6 +2583,22 @@ impl Exact {
     // first. Can kids[j], which outlasts h, be taken at the final one?
     fn raise(&mut self, b: &mut Board, kids: &[Child], j: usize, base: u16, h: u16) -> Step<Res> {
         let mut rep = kids[j].res.rep;
+        if self.bold {
+            // At most any block that is mated in time raises the allowance.
+            // What fails even so fails with the right one.
+            let mut d = base;
+            for (_, c) in kids.iter().enumerate().filter(|x| x.0 != j && x.1.block) {
+                let undo = b.make_move(c.mv);
+                let r = self.prove(b, h - 1);
+                b.unmake_move(c.mv, undo);
+                if r?.pn == 0 {
+                    d = d.max(self.least(c.key, h - 1).unwrap_or(h - 1) + 1);
+                }
+            }
+            let r = self.taken(b, kids[j].mv, d)?;
+            rep = rep.min(r.rep);
+            return Ok(if r.pn == 0 { r } else { Res { rep, ..r } });
+        }
         let mut last = vec![];
         for (i, c) in kids.iter().enumerate() {
             if i == j || !c.block {
