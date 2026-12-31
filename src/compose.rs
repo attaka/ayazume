@@ -578,22 +578,34 @@ pub fn settle(
     let time = Duration::from_millis(ms.into());
     let length_time = Duration::from_millis(length_ms.into());
     let started = Instant::now();
-    exact.allow(u64::MAX, Some(started + length_time * 2 / 3));
+    exact.allow(u64::MAX, Some(started + length_time));
     const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
     let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
-    // First a search that takes the known lengths of the replies for the
-    // least ones. It is much faster, and its result is proven afterwards.
-    exact.assume(true);
-    let (mut length, mut done) = exact.minimize(root, upper, old.len() as u16);
-    exact.allow(u64::MAX, Some(started + length_time));
-    let sure = match length.map(|n| exact.confirm(root, n)) {
-        Some(Some(true)) => true,
-        Some(Some(false)) => {
-            (length, done) = exact.minimize(root, upper, old.len() as u16);
-            true
+    // Search with the known lengths of the replies taken for the least ones.
+    // It is much faster, and what it finds is proven afterwards. A wrong
+    // length found then is known in the next round.
+    let mut effort = crate::exact::Effort::default();
+    let mut proven = None;
+    let guess = old.len() as u16;
+    let (length, done) = loop {
+        let now = Instant::now();
+        let left = (started + length_time).saturating_duration_since(now);
+        exact.assume(true);
+        exact.allow(u64::MAX, Some(now + left * 2 / 3));
+        let (length, done) = exact.minimize_on(root, upper, guess, &mut effort);
+        exact.allow(u64::MAX, Some(started + length_time));
+        if length.is_some() && length != proven {
+            match length.and_then(|n| exact.confirm(root, n)) {
+                Some(true) => proven = length,
+                Some(false) => continue,
+                None => break (length, done),
+            }
         }
-        _ => false,
+        if done || left.is_zero() {
+            break (length, done);
+        }
     };
+    let sure = length.is_some() && length == proven;
     exact.assume(!sure);
     exact.allow(u64::MAX, Some(Instant::now() + time));
     // Without surplus and with nothing shorter known, keep the attack of the

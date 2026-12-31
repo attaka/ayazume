@@ -149,6 +149,41 @@ enum Trust {
     Strict,
 }
 
+/// What [`Exact::refine`] tried on the longest lines with one share of nodes.
+struct Trail {
+    share: u64,
+    failed: std::collections::HashSet<(u64, u16)>,
+    shortened: std::collections::HashSet<(u64, u16)>,
+}
+
+impl Trail {
+    fn new(share: u64) -> Self {
+        Self {
+            share,
+            failed: Default::default(),
+            shortened: Default::default(),
+        }
+    }
+}
+
+/// How far [`Exact::minimize_on`] has come.
+pub struct Effort {
+    /// Horizons are 2k - 1. All up to low are refuted.
+    low: u16,
+    share: u64,
+    trail: Trail,
+}
+
+impl Default for Effort {
+    fn default() -> Self {
+        Self {
+            low: 0,
+            share: 50_000,
+            trail: Trail::new(50_000),
+        }
+    }
+}
+
 /// How another reply compares with the one in the line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Reply {
@@ -378,13 +413,19 @@ impl Exact {
     // line, last first, for a mate two plies shorter, and go on with the new
     // longest line after each success. Returns the length reached, which need
     // not be the least once it is small enough.
-    fn refine(&mut self, root: &Board, mut n: u16, enough: u16, share: u64) -> Step<u16> {
+    fn refine(&mut self, root: &Board, mut n: u16, enough: u16, trail: &mut Trail) -> Step<u16> {
         const NEAR: usize = 8;
+        const PATIENCE: u64 = 40;
         let budget = self.budget;
-        let mut failed = std::collections::HashSet::new();
-        let mut shortened = std::collections::HashSet::new();
+        let share = trail.share;
         let mut line = self.spine(root, n, share);
+        let mut since = self.nodes;
         loop {
+            // The end of the line can take any time without a gain at its
+            // start, which may be within reach by itself.
+            if self.nodes - since > PATIENCE * share {
+                return Ok(n);
+            }
             let (mut misses, mut skip) = (0, 0);
             let mut better = None;
             for (i, (b, h)) in line.iter().enumerate().rev() {
@@ -396,7 +437,7 @@ impl Exact {
                     continue;
                 }
                 let mut r = Err(Stop);
-                if !failed.contains(&(b.hash, *h)) {
+                if !trail.failed.contains(&(b.hash, *h)) {
                     self.budget = budget.min(self.nodes.saturating_add(share));
                     r = self.within(b, h - 2);
                     let out = r.is_err() && (self.nodes < self.budget || self.budget == budget);
@@ -410,14 +451,14 @@ impl Exact {
                     // twice could go on forever, so look further up instead.
                     Ok(true) => {
                         self.keep(&mut b.clone(), h - 2);
-                        if shortened.insert((b.hash, *h)) {
+                        if trail.shortened.insert((b.hash, *h)) {
                             better = Some(i);
                             break;
                         }
                     }
                     Ok(false) => {}
                     Err(Stop) => {
-                        failed.insert((b.hash, *h));
+                        trail.failed.insert((b.hash, *h));
                         // Harder with every ply from here on, so take
                         // samples of the rest only.
                         misses += 1;
@@ -426,6 +467,7 @@ impl Exact {
                 }
             }
             let Some(i) = better else {
+                *trail = Trail::new(share * 4);
                 return Ok(n);
             };
             // The line stays the same up to the last position that keeps its
@@ -437,6 +479,9 @@ impl Exact {
             line.truncate(at.max(1));
             let (b, h) = line.pop().expect("a line has a first position");
             line.extend(self.spine(&b, h, share));
+            if line[0].1 < n {
+                since = self.nodes;
+            }
             n = line[0].1;
             if n <= enough {
                 return Ok(n);
@@ -711,22 +756,30 @@ impl Exact {
     /// The least odd horizon up to `upper` with a mate, and whether every
     /// smaller one is refuted. `guess` is tried first.
     pub fn minimize(&mut self, root: &Board, upper: u16, guess: u16) -> (Option<u16>, bool) {
+        self.minimize_on(root, upper, guess, &mut Effort::default())
+    }
+
+    /// [`Exact::minimize`], going on where an earlier call was cut off.
+    pub fn minimize_on(
+        &mut self,
+        root: &Board,
+        upper: u16,
+        guess: u16,
+        effort: &mut Effort,
+    ) -> (Option<u16>, bool) {
         // Proving a horizon costs about the same however far it is above the
         // length, and refuting one just below the length costs much more. So
         // look for the least horizon within reach of a share, then raise it.
         let budget = self.budget;
         let mut guess = Some(guess);
-        let known = self.look(self.key(root), upper).is_some_and(|r| r.pn == 0);
-        let mut best = known.then_some(upper);
-        // Horizons are 2k - 1. All up to low are refuted.
-        let mut low = 0;
-        let mut share = 50_000;
+        let mut best = self.proven(self.key(root), upper);
+        let Effort { low, share, trail } = effort;
         loop {
             // The largest k not reached with this share.
-            let mut short = low;
+            let mut short = *low;
             self.budget = budget;
             if let Some(n) = best {
-                match self.refine(root, n, 0, share) {
+                match self.refine(root, n, 0, trail) {
                     Ok(n) => best = Some(n),
                     // What was reached on the way is not lost.
                     Err(Stop) => {
@@ -737,7 +790,7 @@ impl Exact {
             }
             loop {
                 let goal = best.map_or(upper.div_ceil(2), |n| n.div_ceil(2) - 1);
-                if low >= goal {
+                if *low >= goal {
                     self.budget = budget;
                     return (best, true);
                 }
@@ -750,22 +803,22 @@ impl Exact {
                     .filter(|k| (short + 1..=goal).contains(k))
                     .unwrap_or(short + ((goal - short) * 3).div_ceil(4));
                 let h = 2 * k - 1;
-                self.budget = budget.min(self.nodes.saturating_add(share));
+                self.budget = budget.min(self.nodes.saturating_add(*share));
                 match self.within(root, h) {
                     Ok(true) => {
                         // The strategy found is often shorter than h. A
                         // lost table entry could hide a reply, so ask again.
                         let n = self.longest(&mut root.clone(), h, &mut FastMap::default());
                         best = Some(h);
-                        if n < h && 2 * low < n {
-                            self.budget = budget.min(self.nodes.saturating_add(share));
+                        if n < h && 2 * *low < n {
+                            self.budget = budget.min(self.nodes.saturating_add(*share));
                             if let Ok(true) = self.within(root, n) {
                                 best = Some(n);
                             }
                         }
                         self.keep(&mut root.clone(), best.unwrap_or(h));
                     }
-                    Ok(false) => (low, short) = (k, k),
+                    Ok(false) => (*low, short) = (k, k),
                     Err(Stop) if self.nodes >= self.budget && self.budget < budget => short = k,
                     Err(Stop) => {
                         self.budget = budget;
@@ -773,7 +826,10 @@ impl Exact {
                     }
                 }
             }
-            share *= 4;
+            *share *= 4;
+            if best.is_some() {
+                *share = (*share).min(trail.share * 4);
+            }
         }
     }
 
@@ -800,7 +856,13 @@ impl Exact {
                 let r = self.within(b, *n);
                 self.budget = budget;
                 match r {
-                    Ok(false) => return Some(false),
+                    // The position above it may be mated in another way.
+                    Ok(false) => {
+                        self.learned.remove(&self.key(b));
+                        if b == root {
+                            return Some(false);
+                        }
+                    }
                     Ok(true) => {}
                     Err(Stop) if self.over() => return None,
                     Err(Stop) => left += 1,
@@ -1585,11 +1647,10 @@ impl Exact {
         if let Some(mate) = mate {
             let bold = self.bold;
             let mut n = self.learn(b, &mate.strategy);
-            let mut share = 50_000;
+            let mut trail = Trail::new(50_000);
             self.assume(true);
             while n > h && !self.over() {
-                n = self.refine(b, n, h, share).unwrap_or(n);
-                share *= 4;
+                n = self.refine(b, n, h, &mut trail).unwrap_or(n);
             }
             // The last pass may have been cut off after some success.
             if let Some(n) = self.proven(k, n).filter(|&n| n <= h) {
@@ -1853,6 +1914,13 @@ impl Exact {
             s.refuted = s.refuted.max(h);
             if r.mono {
                 s.low = s.low.max(h);
+            }
+            // A shorter mate was assumed wrongly.
+            for j in self.tagged(i, tag) {
+                let s = &mut self.table[i][j];
+                if s.key == k.0 && s.key2 == k.1 && s.hand == k.2 && s.proven <= h {
+                    s.proven = EMPTY.proven;
+                }
             }
         } else {
             (s.h, s.pn, s.dn) = (h, r.pn, r.dn);
