@@ -178,6 +178,9 @@ struct Doubts {
     seen: std::collections::HashSet<(u64, u16)>,
     /// The strategy has a gap.
     stale: bool,
+    /// Positions with a block that no known mate answers. The mate may have
+    /// been taken back since, or the block sends the attacker back.
+    loose: std::collections::HashSet<(u64, u16)>,
 }
 
 /// How far [`Exact::minimize_on`] has come.
@@ -723,18 +726,35 @@ impl Exact {
         }
     }
 
-    // Drop what was found for a position with assumed lengths.
+    // Drop what was found with assumed lengths for a position.
     fn forget(&mut self, b: &Board) {
         let k = self.key(b);
+        self.take_back(k);
+        if self.learned.get(&k).is_some_and(|x| x.1 == Trust::Assumed) {
+            self.learned.remove(&k);
+        }
+    }
+
+    // The same for each block at a defender node, up to h plies.
+    fn forget_blocks(&mut self, b: &Board, h: u16) {
+        let (mut real, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut real, &mut blocks);
+        for m in blocks {
+            let k = self.child_key(b, m);
+            for limit in 0..=h {
+                self.take_back(k.salted(Self::block_salt(m, limit)));
+                self.take_back(k.salted(Self::taken_salt(m, limit)));
+            }
+        }
+    }
+
+    fn take_back(&mut self, k: Key) {
         let (i, tag) = self.place(k);
         for j in self.tagged(i, tag) {
             let s = &mut self.table[i][j];
             if s.key == k.0 && s.key2 == k.1 && s.hand == k.2 {
                 s.proven = s.safe;
             }
-        }
-        if self.learned.get(&k).is_some_and(|x| x.1 == Trust::Assumed) {
-            self.learned.remove(&k);
         }
     }
 
@@ -963,34 +983,49 @@ impl Exact {
     /// Prove a mate within h plies that was found with [`Exact::assume`]
     /// without assumed lengths. Proofs that used none stand as they are, so
     /// only the others are looked at, the last ones first. None if the limits
-    /// run out, and false if there is no such mate.
+    /// run out, and false if there is no such mate or its proof fell apart
+    /// and is not found again soon.
     pub fn confirm(&mut self, root: &Board, h: u16) -> Option<bool> {
+        const REPAIR: u64 = 200_000;
+        const PATIENCE: u64 = 10_000;
         let budget = self.budget;
         let (mut share, mut force) = (2_000, false);
+        let mut again = std::collections::HashSet::new();
         let r = loop {
             self.assume(true);
             // Where a wrong length was taken back, look for another way.
-            match self.within(root, h) {
+            self.budget = budget.min(self.nodes.saturating_add(REPAIR));
+            let found = self.within(root, h);
+            self.budget = budget;
+            match found {
                 Ok(true) => {}
                 Ok(false) => break Some(false),
-                Err(Stop) => break None,
+                Err(Stop) if self.over() => break None,
+                Err(Stop) => {
+                    self.forget(root);
+                    break Some(false);
+                }
             }
             let mut doubts = Doubts::default();
             self.path.clear();
             self.doubts(&mut root.clone(), h, &mut doubts);
             self.assume(false);
             let (mut wrong, before) = (doubts.stale, self.nodes);
-            for (b, n) in doubts.list.iter().filter(|_| !doubts.stale) {
-                if self.is_sure(b, *n) {
-                    continue;
-                }
-                if wrong || !force && !self.ready(b, *n) {
+            for (b, n) in &doubts.list {
+                if wrong || self.is_sure(b, *n) || !force && !self.ready(b, *n) {
                     continue;
                 }
                 self.budget = budget.min(self.nodes.saturating_add(share));
                 let r = self.within(b, *n);
                 self.budget = budget;
                 wrong = matches!(r, Ok(false));
+                let at = (b.hash, *n);
+                if r.is_err() && share > PATIENCE && doubts.loose.contains(&at) && again.insert(at)
+                {
+                    // Nothing known supports it, so find it once more.
+                    self.forget_blocks(b, *n);
+                    wrong = true;
+                }
                 if self.over() {
                     break;
                 }
@@ -1050,8 +1085,11 @@ impl Exact {
                 }
                 let takes = self.recaptures(&after, m).into_iter();
                 let known = takes.filter_map(|t| Some((self.proven(self.key(&t), h)?, t)));
-                if let Some((d, mut next)) = known.min_by_key(|x| x.0) {
-                    self.doubts(&mut next, d, out);
+                match known.min_by_key(|x| x.0) {
+                    Some((d, mut next)) => self.doubts(&mut next, d, out),
+                    None => {
+                        out.loose.insert((b.hash, h));
+                    }
                 }
             }
         }
@@ -2860,6 +2898,10 @@ impl Exact {
         way * 4096 + u64::from(limit) + 1
     }
 
+    fn taken_salt(m: Move, limit: u16) -> u64 {
+        Self::block_salt(m, limit) + (1 << 40)
+    }
+
     fn block_look(&self, c: &mut Child, h: u16, limit: u16) -> Res {
         c.taken = false;
         if let Some(r) = self.look(c.key, h - 1).filter(|r| r.pn == 0) {
@@ -3118,7 +3160,7 @@ impl Exact {
 
     fn taken(&mut self, b: &mut Board, m: Move, d: u16) -> Step<Res> {
         let key = self.child_key(b, m);
-        let salt = key.salted(Self::block_salt(m, d) + (1 << 40));
+        let salt = key.salted(Self::taken_salt(m, d));
         if let Some(r) = self.look(salt, d).filter(|r| r.pn == 0 || r.dn == 0) {
             return Ok(r);
         }
@@ -3182,6 +3224,9 @@ impl Exact {
                 Res { rep, ..r }
             });
         }
+        if let Some(r) = self.raised(b, kids, j, base, h)? {
+            return Ok(r);
+        }
         let mut last = vec![];
         for (i, c) in kids.iter().enumerate() {
             if i == j || !c.block {
@@ -3229,6 +3274,66 @@ impl Exact {
             mono: false,
             ..LOST
         })
+    }
+
+    // The allowance reaches d if some other block outlasts d - 2 plies and
+    // cannot be taken within them: when its turn comes, either the allowance
+    // is there already or this block raises it. So kids[j] can often be taken
+    // without the exact length of every block.
+    fn raised(
+        &mut self,
+        b: &mut Board,
+        kids: &[Child],
+        j: usize,
+        base: u16,
+        h: u16,
+    ) -> Step<Option<Res>> {
+        const TRIES: u64 = 20_000;
+        let known = |s: &Self, c: &Child| {
+            let n = s.written(c.key, |s| s.proven);
+            (n < h as i16).then_some(n as u16 + 1)
+        };
+        let mut others: Vec<(u16, usize)> = (kids.iter().enumerate())
+            .filter(|(i, c)| *i != j && c.block)
+            .filter_map(|(i, c)| Some((known(self, c)?, i)))
+            .collect();
+        others.sort_by_key(|x| std::cmp::Reverse(x.0));
+        let Some(&(most, _)) = others.first() else {
+            return Ok(None);
+        };
+        let budget = self.budget;
+        for d in (base + 2..=most.min(h)).step_by(2) {
+            self.budget = budget.min(self.nodes.saturating_add(TRIES));
+            let r = self.taken(b, kids[j].mv, d);
+            self.budget = budget;
+            if self.over() {
+                return Err(Stop);
+            }
+            let Some(won) = r.ok().filter(|r| r.pn == 0) else {
+                continue;
+            };
+            for &(_, i) in others.iter().take_while(|x| x.0 >= d) {
+                self.budget = budget.min(self.nodes.saturating_add(TRIES));
+                let holds = self.reaches(b, &kids[i], d, h);
+                self.budget = budget;
+                match holds {
+                    Ok(true) => return Ok(Some(won)),
+                    Ok(false) => {}
+                    Err(Stop) if self.over() => return Err(Stop),
+                    Err(Stop) => {}
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    // Is this block mated in time, but not within d - 2 plies in any way?
+    fn reaches(&mut self, b: &mut Board, c: &Child, d: u16, h: u16) -> Step<bool> {
+        let undo = b.make_move(c.mv);
+        let r =
+            (|| Ok(self.prove(b, d.saturating_sub(3))?.pn != 0 && self.prove(b, h - 1)?.pn == 0))();
+        b.unmake_move(c.mv, undo);
+        Ok(r? && self.taken(b, c.mv, d - 2)?.pn != 0)
     }
 
     // Board follows from after by taking the block m. The test repeats on
