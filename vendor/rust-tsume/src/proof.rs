@@ -840,6 +840,24 @@ impl ExactBoardKey {
         &self.hand_white
     }
 
+    /// Whether this is the position `other` or one with the same board and
+    /// side to move where the attacker holds at least as much and the
+    /// defender at most. Then a mate from `other` also works from here: the
+    /// attacker has every move of it, and the defender no reply that it does
+    /// not meet. Whether a pawn dropped with check mates does not depend on
+    /// the hands, since nothing can be put in between.
+    pub(crate) fn covers(&self, other: &Self, attacker: Color) -> bool {
+        let more = |a: &[u8; 7], b: &[u8; 7]| a.iter().zip(b).all(|(a, b)| a >= b);
+        let (atk, def) = match attacker {
+            Color::Black => ((self, other), (other, self)),
+            Color::White => ((other, self), (self, other)),
+        };
+        self.turn == other.turn
+            && self.squares == other.squares
+            && more(&atk.0.hand_black, &atk.1.hand_black)
+            && more(&def.0.hand_white, &def.1.hand_white)
+    }
+
     pub(crate) fn turn(&self) -> Color {
         self.turn
     }

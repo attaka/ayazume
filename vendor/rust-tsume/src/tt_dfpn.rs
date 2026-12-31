@@ -40,8 +40,6 @@ const EST_CLAMP: u32 = 1_000_000;
 /// What one more unsettled child adds to a proof or disproof number. The
 /// estimates of unseen positions differ by fractions of it.
 const UNIT: u32 = 8;
-/// How far a threshold exceeds the value it has to pass.
-const TH_STEP: u32 = UNIT / 2;
 /// Attacker nodes a first visit may spend on remembered checks.
 const FIRST_RECALL: i64 = 19;
 /// A refuted reply that took this many visits is worth trying its checks on
@@ -50,6 +48,22 @@ const RECALL_AFTER: u64 = 8;
 /// The least number of attacker nodes for that, per reply.
 const MIN_RECALL: i64 = 16;
 pub(crate) const MAX_HAND: [u8; 7] = [18, 4, 4, 4, 4, 2, 2];
+
+/// Visits a check of the first position may take before they count against
+/// it. From then on, twice as many cost it as much as one more unsettled
+/// reply. If the search has gone wrong at the first move, all its visits go
+/// there otherwise: what it finds later fits in with what it has.
+const FIRST_TURN: u64 = 1 << 17;
+/// The least number of visits in one go.
+const MIN_TURN: u64 = 32;
+
+/// How far a threshold exceeds `value`, which it has to pass. The values of
+/// moves that lead back to each other rise together for as long as nothing
+/// else decides them. In steps of one size this would take forever.
+#[inline]
+fn step(value: u32) -> u32 {
+    (UNIT / 2).max(value / 64)
+}
 
 /// Maximum recursion depth (in AND/OR node levels) for certificate
 /// extraction (`extract_rec` / `extract_disproof_rec`). Extraction is
@@ -872,6 +886,28 @@ impl TtTable {
         LookupHit::Miss { floor }
     }
 
+    /// The reply recorded as refuting the defender node with these keys.
+    fn refutation(
+        &self,
+        (key_lo, key_hi): (u64, u64),
+        (atk, def): HandPair,
+        use_dominance: bool,
+    ) -> Option<Move> {
+        self.clusters[self.cluster_idx(key_lo)]
+            .iter()
+            .filter(|e| e.valid() && !e.is_or() && e.dn == 0 && e.pn != 0)
+            .filter(|e| e.key_lo == key_lo && e.key_hi == key_hi)
+            .filter(|e| {
+                (e.hand_atk, e.hand_def) == (atk, def)
+                    || use_dominance && hand_geq(e.hand_atk, atk) && hand_geq(def, e.hand_def)
+            })
+            .find_map(|e| e.best_mv())
+    }
+
+    fn bytes(&self) -> usize {
+        self.clusters.len() * size_of::<Cluster>()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn store(
         &mut self,
@@ -1307,7 +1343,8 @@ struct LineResult {
     won: bool,
     /// Of a loss, only the hands count.
     win: Win,
-    /// The winning check of an attacker node, as `pack_move` gives it.
+    /// The move that decides the node, as `pack_move` gives it: the winning
+    /// check of an attacker node or the refuting reply of a defender node.
     mv: u16,
 }
 
@@ -1463,7 +1500,8 @@ pub struct TtSearchStats {
 /// every legal checking move at attacker (OR) nodes and under one chosen
 /// legal evasion at defender (AND) nodes. Cycles are permitted: following
 /// the recorded choices, the defender avoids mate forever or reaches an
-/// OR position with no checking move. Verify with
+/// OR position with no checking move. A move may also lead to a position
+/// that one of the set covers (see [`ExactBoardKey::covers`]). Verify with
 /// [`verify_disproof_certificate`]; the certificate is self-contained and
 /// its verification never consults a transposition table.
 #[derive(Clone)]
@@ -1539,9 +1577,9 @@ pub struct TtVerifiedStats {
 }
 
 /// Independently verify a [`DisproofCertificate`] for `root` by replaying
-/// real board transitions. Uses no transposition table, no hand
-/// dominance, and no hash-only identity: child positions are rebuilt with
-/// `Board::apply` and re-keyed with `ExactBoardKey::from_board`.
+/// real board transitions. Uses no transposition table and no hash-only
+/// identity: child positions are rebuilt with `Board::apply` and re-keyed
+/// with `ExactBoardKey::from_board`.
 ///
 /// Checks, for the strategy rooted at `root`:
 /// - every OR position is attacker-to-move and every one of its legal
@@ -1551,6 +1589,13 @@ pub struct TtVerifiedStats {
 ///   certificate (in particular a checkmated AND position, which has no
 ///   legal evasion, can never be certified);
 /// - every certificate position is reachable from `root` this way.
+///
+/// A position that is not in the certificate may be covered by one that is.
+/// This is sound: suppose the attacker could mate from a position that is
+/// in the certificate or covered by one of it, and take the one with the
+/// fewest moves to mate. The covering position is mated in as few moves, by
+/// the same moves. So its first move leads to a position with fewer, which
+/// is in the certificate or covered again.
 pub fn verify_disproof_certificate(
     root: &Board,
     cert: &DisproofCertificate,
@@ -1563,6 +1608,24 @@ pub fn verify_disproof_certificate(
     if !cert.or_nodes.contains(&root_key) {
         return Ok(false);
     }
+    let mut same_board: HashMap<(u64, u64), Vec<ExactBoardKey>> = HashMap::new();
+    for key in cert.or_nodes.iter().chain(&cert.and_nodes) {
+        same_board.entry(key.board_hashes()).or_default().push(*key);
+    }
+    // The position of the certificate that stands for `child`.
+    let find = |mut child: Board, nodes: &HashSet<ExactBoardKey>| {
+        let key = ExactBoardKey::from_board(&child);
+        if nodes.contains(&key) {
+            return Some((key, child));
+        }
+        let covering = (same_board.get(&key.board_hashes())?.iter())
+            .find(|other| nodes.contains(other) && other.covers(&key, cert.attacker))?;
+        child.hand_black = *covering.hand_black();
+        child.hand_white = *covering.hand_white();
+        child.rehash();
+        debug_assert!(ExactBoardKey::from_board(&child) == *covering);
+        Some((*covering, child))
+    };
     let mut boards: HashMap<ExactBoardKey, Board> = HashMap::new();
     boards.insert(root_key, root.clone());
     let mut seen: HashSet<ExactBoardKey> = HashSet::new();
@@ -1589,11 +1652,9 @@ pub fn verify_disproof_certificate(
                 return Ok(false);
             }
             for mv in checking_moves(&board) {
-                let child = board.apply(mv);
-                let ck = ExactBoardKey::from_board(&child);
-                if !cert.and_nodes.contains(&ck) {
+                let Some((ck, child)) = find(board.apply(mv), &cert.and_nodes) else {
                     return Ok(false);
-                }
+                };
                 boards.entry(ck).or_insert(child);
                 stack.push((ck, false));
             }
@@ -1608,11 +1669,9 @@ pub fn verify_disproof_certificate(
             if !real.contains(&mv) && !inter.contains(&mv) {
                 return Ok(false);
             }
-            let child = board.apply(mv);
-            let ck = ExactBoardKey::from_board(&child);
-            if !cert.or_nodes.contains(&ck) {
+            let Some((ck, child)) = find(board.apply(mv), &cert.or_nodes) else {
                 return Ok(false);
-            }
+            };
             boards.entry(ck).or_insert(child);
             stack.push((ck, true));
         }
@@ -1691,6 +1750,11 @@ pub struct TtSolver {
     barred: KeySet<u64>,
     memory: CheckMemory,
     child_arena: Vec<ChildState>,
+    /// Visits spent on each check of the first position.
+    efforts: Vec<u64>,
+    /// The visits at which the search is to come back undecided, to give
+    /// another check of the first position its turn.
+    turn_ends: u64,
     /// Emptied move lists of finished nodes, kept for their allocations.
     move_buffers: Vec<Vec<Move>>,
     /// Scratch for generating a defender node's interpositions.
@@ -1737,6 +1801,8 @@ impl TtSolver {
             barred: KeySet::default(),
             memory: CheckMemory::with_mb(tt_mb),
             child_arena: Vec::with_capacity(2048),
+            efforts: Vec::new(),
+            turn_ends: u64::MAX,
             move_buffers: Vec::new(),
             interpositions: Vec::new(),
             depth_visits: vec![0; 256],
@@ -2015,32 +2081,183 @@ impl TtSolver {
 
     /// Extract a positional defender strategy (see
     /// [`DisproofCertificate`]) for a position the raw search reported as
-    /// `NoMate`. The TT is used only to order candidate evasions; the
-    /// extracted certificate stands on its own and must still pass
+    /// `NoMate`. It follows the replies the search refuted the checks with;
+    /// the certificate stands on its own and must still pass
     /// [`verify_disproof_certificate`]. Returns `None` when no strategy
-    /// can be extracted (e.g. the raw disproof depended on the search
-    /// path, or the control budget ran out mid-extraction without an
-    /// abort being signalled through `ctl`).
+    /// can be extracted.
     pub fn extract_disproof_certificate(
         &mut self,
         root: &Board,
         ctl: &mut Control,
     ) -> Result<Option<DisproofCertificate>, StopReason> {
         self.attacker_color = root.turn;
-        let attacker = self.attacker_color;
-        let use_dom = self.use_dominance;
-        let tt = &self.tt;
-        extract_disproof_certificate_guided(root, ctl, |board| {
-            match tt.lookup(board, attacker, true, use_dom) {
-                LookupHit::Disproven { .. } => 0,
-                LookupHit::Proven { .. } => u32::MAX,
-                LookupHit::Exact { pn, dn, .. } => 1u32
-                    .saturating_add(dn.min(1_000_000))
-                    .saturating_sub(pn.min(1000) / 1000),
-                LookupHit::Miss { .. } => 10_000,
+        let mut work = root.clone();
+        work.rehash();
+        let mut x = Losses {
+            cert: DisproofCertificate {
+                attacker: root.turn,
+                choices: HashMap::new(),
+                or_nodes: HashSet::new(),
+                and_nodes: HashSet::new(),
+            },
+            hands: KeyMap::default(),
+            visits: 0,
+        };
+        let path = std::mem::take(&mut self.path);
+        let path_counts = std::mem::replace(&mut self.path_counts, [0u16; 256]);
+        let found = self.extract_loss(&mut work, true, &mut x, ctl);
+        self.path = path;
+        self.path_counts = path_counts;
+        Ok(found?.then_some(x.cert))
+    }
+
+    /// Add a strategy that saves the defender at `board` to `x`. `Ok(false)`
+    /// if the search cannot find one.
+    fn extract_loss(
+        &mut self,
+        board: &mut Board,
+        is_or: bool,
+        x: &mut Losses,
+        ctl: &mut Control,
+    ) -> Result<bool, StopReason> {
+        if self.is_covered(board, x) {
+            return Ok(true);
+        }
+        let bytes = disproof_cert_bytes(&x.cert);
+        ctl.step()?;
+        ctl.check_memory(bytes)?;
+        if self.path.len() > MAX_EXTRACT_DEPTH || bytes > self.tt.bytes() / 4 {
+            return Ok(false);
+        }
+        let mut moves = self.move_buffers.pop().unwrap_or_default();
+        self.enter(board);
+        let mut found = Ok(true);
+        if is_or {
+            checking_moves_into(board, &mut moves);
+        } else {
+            let reply = self.refutation(board, &mut moves, x, ctl);
+            moves.clear();
+            moves.extend(reply.as_ref().ok().copied().flatten());
+            found = reply.map(|mv| mv.is_some());
+        }
+        for &mv in &moves {
+            if found != Ok(true) {
+                break;
             }
+            let undo = board.make_move(mv);
+            found = self.extract_loss(board, !is_or, x, ctl);
+            board.unmake_move(mv, undo);
+        }
+        self.leave();
+        if found == Ok(true) {
+            let key = ExactBoardKey::from_replay(board);
+            if is_or {
+                x.cert.or_nodes.insert(key);
+            } else {
+                x.cert.and_nodes.insert(key);
+                x.cert.choices.insert(key, moves[0]);
+            }
+            x.hands
+                .entry((board.board_hash, board.board_hash2))
+                .or_default()
+                .push(self.packed_hands(board));
+        }
+        self.move_buffers.push(moves);
+        found
+    }
+
+    /// Whether a position of the certificate, or of the current line, which
+    /// is about to become one, covers `board`.
+    fn is_covered(&self, board: &Board, x: &Losses) -> bool {
+        let (atk, def) = self.packed_hands(board);
+        self.circle(board.board_hash, atk, false).is_some()
+            || (x.hands.get(&(board.board_hash, board.board_hash2))).is_some_and(|known| {
+                (known.iter()).any(|&(a, d)| hand_geq(a, atk) && hand_geq(def, d))
+            })
+    }
+
+    fn packed_hands(&self, board: &Board) -> HandPair {
+        (
+            pack_hand(board.hand(self.attacker_color)),
+            pack_hand(board.hand(self.attacker_color.opp())),
+        )
+    }
+
+    /// A reply that saves the defender at `board`, the end of the current
+    /// line: one that adds nothing to `x`, or the one the search has found or
+    /// finds now. `replies` is only a buffer.
+    #[inline(never)]
+    fn refutation(
+        &mut self,
+        board: &mut Board,
+        replies: &mut Vec<Move>,
+        x: &mut Losses,
+        ctl: &mut Control,
+    ) -> Result<Option<Move>, StopReason> {
+        evasion_moves_into(board, replies, &mut self.interpositions);
+        replies.append(&mut self.interpositions);
+        for &mv in replies.iter() {
+            let undo = board.make_move(mv);
+            let covered = self.is_covered(board, x);
+            board.unmake_move(mv, undo);
+            if covered {
+                return Ok(Some(mv));
+            }
+        }
+        let mut reply = self.known_refutation(board);
+        if reply.is_none() {
+            let saved_budget = self.visit_budget;
+            let saved_deadline = self.deadline;
+            let saved_aborted = self.aborted;
+            let saved_depth_limited = self.depth_limited;
+            let saved_visits = self.visits;
+            self.visit_budget = (REPROVE_VISITS.0.saturating_sub(x.visits))
+                .min(REPROVE_VISITS.1)
+                .min(ctl.remaining_budget().unwrap_or(u64::MAX));
+            self.deadline = ctl.deadline().or(saved_deadline);
+            self.visits = 0;
+            self.aborted = false;
+            let dn = self
+                .search_inner(board, false, INF, INF, ctl.stop_flag())
+                .dn;
+            let lost = !self.aborted && dn == 0;
+            x.visits += self.visits;
+            ctl.charge_nodes(self.visits);
+            self.visit_budget = saved_budget;
+            self.deadline = saved_deadline;
+            self.aborted = saved_aborted;
+            self.depth_limited = saved_depth_limited;
+            self.visits = saved_visits;
+            if !lost {
+                ctl.check_now()?;
+                return Ok(None);
+            }
+            reply = self.known_refutation(board);
+        }
+        Ok(reply.filter(|mv| replies.contains(mv)))
+    }
+
+    /// The reply that the search has refuted the defender node `board` with,
+    /// the end of the current line.
+    fn known_refutation(&self, board: &Board) -> Option<Move> {
+        let keys = (board.board_hash, board.board_hash2);
+        let known = (self.tt).refutation(keys, self.packed_hands(board), self.use_dominance);
+        known.or_else(|| {
+            let (line, slot, tag) = self.line_slot();
+            let r = &self.line_results[slot];
+            let mv = (self.line_tags[slot] == tag && r.line == line && !r.won).then_some(r.mv)?;
+            unpack_move(mv)
         })
     }
+}
+
+/// A defender's strategy on its way from the search into a certificate.
+struct Losses {
+    cert: DisproofCertificate,
+    /// The hands with which a board is in the certificate.
+    hands: KeyMap<(u64, u64), Vec<HandPair>>,
+    /// Visits spent on finding again what the table lost.
+    visits: u64,
 }
 
 /// Extract a positional defender strategy (`DisproofCertificate`) using a
@@ -2335,7 +2552,7 @@ impl TtSolver {
     }
 
     /// Likewise its loss.
-    fn keep_loss(&mut self, anchor: Anchor, hands: HandPair) {
+    fn keep_loss(&mut self, anchor: Anchor, hands: HandPair, mv: Option<Move>) {
         let (line, slot, tag) = self.line_slot();
         self.line_tags[slot] = tag;
         self.line_results[slot] = LineResult {
@@ -2346,7 +2563,7 @@ impl TtSolver {
                 hands,
                 ..Win::default()
             },
-            mv: 0,
+            mv: pack_move(mv),
         };
     }
 
@@ -3143,6 +3360,11 @@ impl TtSolver {
         let mut reply_recall = MIN_RECALL;
         let mut expanded_any = false;
         let mut last_best_mv: Option<Move> = hint_mv;
+        if here == 0 {
+            self.efforts.clear();
+            self.efforts.resize(moves.len(), 0);
+            self.turn_ends = u64::MAX;
+        }
 
         loop {
             if self.aborted {
@@ -3408,7 +3630,7 @@ impl TtSolver {
                     ((cap, need), None)
                 };
                 if anchor < here {
-                    self.keep_loss(anchor, hands);
+                    self.keep_loss(anchor, hands, best_mv);
                     return self.lost(hands, anchor);
                 }
                 let amount = self
@@ -3435,7 +3657,8 @@ impl TtSolver {
                 return self.lost(hands, FREE);
             }
 
-            if pn_n >= thpn || dn_n >= thdn {
+            let turn_is_over = expanded_any && self.visits >= self.turn_ends;
+            if pn_n >= thpn || dn_n >= thdn || turn_is_over {
                 let mut tca_raised = false;
                 if self.use_tca
                     && !expanded_any
@@ -3445,11 +3668,11 @@ impl TtSolver {
                     && dn_n < INF
                 {
                     if pn_n >= thpn && thpn < INF {
-                        thpn = sat_add(pn_n, TH_STEP);
+                        thpn = sat_add(pn_n, step(pn_n));
                         tca_raised = true;
                     }
                     if dn_n >= thdn && thdn < INF {
-                        thdn = sat_add(dn_n, TH_STEP);
+                        thdn = sat_add(dn_n, step(dn_n));
                         tca_raised = true;
                     }
                 }
@@ -3477,7 +3700,7 @@ impl TtSolver {
 
             // The child to search next with its thresholds, if any is left
             // that the thresholds let in.
-            let next = best_i.and_then(|best_i| {
+            let in_order = best_i.and_then(|best_i| {
                 let second_val = if min1_idx == Some(best_i) {
                     min2_val
                 } else {
@@ -3500,13 +3723,13 @@ impl TtSolver {
                 };
                 let (thpn_c, thdn_c) = if is_or {
                     (
-                        thpn.min(sat_add(second_val, TH_STEP)),
+                        thpn.min(sat_add(second_val, step(second_val))),
                         share(thdn, dn_n, b.dn),
                     )
                 } else {
                     (
                         share(thpn, pn_n, b.pn),
-                        thdn.min(sat_add(second_val, TH_STEP)),
+                        thdn.min(sat_add(second_val, step(second_val))),
                     )
                 };
                 if self.agg_maxcount {
@@ -3514,6 +3737,12 @@ impl TtSolver {
                 }
                 (b.pn < thpn_c && b.dn < thdn_c).then_some((best_i, thpn_c, thdn_c))
             });
+            let first = is_or && here == 0;
+            let next = if first {
+                self.next_turn(child_start)
+            } else {
+                in_order
+            };
             let Some((best_i, thpn_c, thdn_c)) = next else {
                 if !is_or && deferred_remaining > 0 {
                     self.init_children(
@@ -3561,7 +3790,11 @@ impl TtSolver {
                 if cpn == 0 || cdn == 0 {
                     b.win = self.win;
                 }
-                b.blocked = cpn == bpn && cdn == bdn;
+                b.blocked = cpn == bpn && cdn == bdn && self.visits < self.turn_ends;
+            }
+            if first {
+                self.efforts[best_i] += self.visits - visits_before;
+                self.turn_ends = u64::MAX;
             }
 
             if self.use_dominance && !is_or && cpn == 0 {
@@ -3647,6 +3880,42 @@ impl TtSolver {
                 }
             }
         }
+    }
+
+    /// The check of the first position to search next, with its thresholds.
+    /// Sets the end of its turn.
+    fn next_turn(&mut self, child_start: usize) -> Option<(usize, u32, u32)> {
+        // UNIT * log2(1 + effort / FIRST_TURN), straight between powers of 2.
+        let unit = u64::from(UNIT);
+        let handicap = |effort: u64| {
+            let doublings = (1 + effort / FIRST_TURN).ilog2();
+            let whole = FIRST_TURN << doublings;
+            (unit * u64::from(doublings) + unit * (FIRST_TURN + effort - whole) / whole) as u32
+        };
+        let (mut least, mut second, mut best) = (INF, INF, None);
+        for (i, c) in self.child_arena[child_start..].iter().enumerate() {
+            if c.pn == 0 || c.dn == 0 || c.blocked {
+                continue;
+            }
+            let key = c.pn + handicap(self.efforts[i]);
+            if key < least {
+                (second, least, best) = (least, key, Some(i));
+            } else {
+                second = second.min(key);
+            }
+        }
+        let best = best?;
+        if second == INF {
+            return Some((best, INF, INF));
+        }
+        let (pn, effort) = (self.child_arena[child_start + best].pn, self.efforts[best]);
+        let limit = second + step(second);
+        // The effort that alone puts it behind the second one.
+        let left = u64::from(limit - pn);
+        let whole = FIRST_TURN << (left / unit).min(40);
+        let end = whole + (whole * (left % unit)).div_ceil(unit) - FIRST_TURN;
+        self.turn_ends = self.visits + end.saturating_sub(effort).max(MIN_TURN);
+        Some((best, (limit - handicap(effort)).max(pn + 1), INF))
     }
 
     /// Extract a strictly acyclic `ProofDag` rooted at `root` from the table,
@@ -4175,6 +4444,130 @@ mod tests {
     fn verify(root: &Board, cert: &DisproofCertificate) -> bool {
         verify_disproof_certificate(root, cert, &mut Control::unlimited())
             .expect("verification under unlimited control must not abort")
+    }
+
+    #[test]
+    fn moves_that_lead_back_to_each_other_do_not_count_up_forever() {
+        // Here, thresholds that rise in steps of one size take 0.3 to 2
+        // million visits over a few thousand positions.
+        for sfen in [
+            "9/9/9/9/9/9/6+B2/7sL/4R1sk1 b rb4g2s4n3l18p 1",
+            "9/9/9/k8/9/9/9/9/1+R7 b L2Pr2b4g4s4n3l16p 1",
+            "k2gp4/p1pr5/n4S3/1+R7/1+pS6/1N7/8B/9/9 b b3g2s2n4l14p 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut engine = TtSolver::new(8);
+            engine.configure(true, true, 20_000, None, None);
+            assert_eq!(engine.solve(&board).verdict, TtRawVerdict::NoMate, "{sfen}");
+        }
+    }
+
+    #[test]
+    fn checks_of_the_first_position_take_turns() {
+        let sfen = "1R3S3/5l+P+p1/4Pl1n1/1+pp1p3S/4kp1+N1/3+n1N3/2R6/7b1/5+B+p2 b 2G2S2g2l10p 1";
+        let mut board = Board::from_sfen(sfen).unwrap();
+        let mut engine = TtSolver::new(64);
+        let moves = checking_moves(&board);
+        let (atk, def) = engine.packed_hands(&board);
+        engine.init_children(
+            &mut board,
+            &moves[..3],
+            false,
+            atk,
+            def,
+            &Recalled::default(),
+            None,
+        );
+        for (child, pn) in engine.child_arena.iter_mut().zip([10, 12, 30]) {
+            (child.pn, child.dn, child.blocked) = (pn, 1, false);
+        }
+        engine.efforts = vec![0; 3];
+        // The first one leads until 98304 visits have cost it 6.
+        assert_eq!(engine.next_turn(0), Some((0, 16, INF)));
+        assert_eq!(engine.turn_ends, 98_304);
+        engine.efforts[0] = 98_304;
+        assert_eq!(engine.next_turn(0), Some((1, 20, INF)));
+        assert_eq!(engine.turn_ends, 131_072);
+        engine.efforts[1] = 131_072;
+        assert_eq!(engine.next_turn(0), Some((0, 18, INF)));
+        assert_eq!(engine.turn_ends, 229_376);
+        engine.child_arena[0].pn = 40;
+        engine.child_arena[1].blocked = true;
+        assert_eq!(engine.next_turn(0).map(|next| next.0), Some(2));
+
+        // The search does come back when a turn is over.
+        engine.configure(true, true, 600_000, None, None);
+        engine.solve(&board);
+        let turn = FIRST_TURN..FIRST_TURN + 1000;
+        assert!(
+            engine.efforts.iter().any(|n| turn.contains(n)),
+            "{:?}",
+            engine.efforts
+        );
+    }
+
+    #[test]
+    fn losses_that_rest_on_fewer_pieces_are_certified() {
+        // The search counts coming back to a board with fewer pieces as lost
+        // without going on from there. The certificate has to do the same:
+        // following these positions until they repeat exactly takes forever.
+        for sfen in [
+            "B8/3nL4/L1+l+pSg2p/3p+ppp2/1SP1p+P2G/G3P3L/3NBS3/1P5p1/1k3+p1PN b GN2rs4p 1",
+            "5s3/1lpp1p2k/2s6/1PP+p+sN+p2/1l+pB+P1Nl1/1pN+p3p1/1l2r+ps2/3PNP3/9 b Prb4g2p 1",
+            "5+p+pl1/k1P3P2/5+P3/+P2L2+p2/1+p7/5pn1G/9/+P2N2S1L/1+P5G1 b 2P2r2b2g3s2nl5p 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut engine = TtSolver::new(8);
+            engine.configure(true, true, 10_000, None, None);
+            let mut ctl = Control::new(None, None, Some(10_000));
+            match engine.solve_verified(&board, &mut ctl).unwrap().verdict {
+                TtVerifiedVerdict::NoMate(cert) => {
+                    assert!(cert.len() < 100, "{} positions: {sfen}", cert.len());
+                }
+                _ => panic!("not certified: {sfen}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_certificate_covers_only_fewer_attacker_pieces() {
+        let sfen = |hands: &str| format!("4k4/9/4+P4/9/9/9/9/9/9 b {hands} 1");
+        let position = |hands: &str| Board::from_sfen(&sfen(hands)).unwrap();
+        let key = |hands: &str| ExactBoardKey::from_board(&position(hands));
+        let more = key("GP2rb");
+        for (hands, covered) in [
+            ("GP2rb", true),
+            ("P2rbg", true),
+            ("G2rbp", true),
+            ("GPS2rb", false),
+            ("GP2r", false),
+            ("G2P2rb", false),
+        ] {
+            assert_eq!(more.covers(&key(hands), Color::Black), covered, "{hands}");
+            assert_eq!(key(hands).covers(&more, Color::White), covered, "{hands}");
+        }
+        let mut other_turn = position("GP2rb");
+        other_turn.turn = Color::White;
+        assert!(!more.covers(&ExactBoardKey::from_board(&other_turn), Color::Black));
+
+        // A certificate must not pass off a position as covered by one where
+        // the defender holds more.
+        let (root, cert) = rich_valid_cert();
+        let boards = cert_boards(&root, &cert);
+        let victim = *cert.and_nodes.iter().next().unwrap();
+        let mut board = boards[&victim].clone();
+        match root.turn {
+            Color::Black => board.hand_white[1] += 1,
+            Color::White => board.hand_black[1] += 1,
+        }
+        board.rehash();
+        let other = ExactBoardKey::from_board(&board);
+        let mut c = cert.clone();
+        let choice = c.choices.remove(&victim).unwrap();
+        c.and_nodes.remove(&victim);
+        c.and_nodes.insert(other);
+        c.choices.insert(other, choice);
+        assert!(!verify(&root, &c), "accepted a position that covers nothing");
     }
 
     #[test]
