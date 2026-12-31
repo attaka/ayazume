@@ -7,3 +7,7 @@ publish = false
 
 [dependencies]
 rust-tsume = { path = "vendor/rust-tsume" }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

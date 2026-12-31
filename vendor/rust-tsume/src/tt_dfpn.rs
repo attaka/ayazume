@@ -849,7 +849,8 @@ impl TtTable {
             let i = cand.trailing_zeros() as usize;
             cand &= cand - 1;
             let e = &cluster[i];
-            if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
+            // The tag already carries the valid and is_or bits.
+            if e.key_lo != key_lo || e.key_hi != key_hi {
                 continue;
             }
             if use_dominance {
@@ -989,7 +990,7 @@ impl TtTable {
         while same != 0 {
             let e = &mut cluster[same.trailing_zeros() as usize];
             same &= same - 1;
-            if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
+            if e.key_lo == key_lo && e.key_hi == key_hi {
                 if e.hand_atk == hand_atk && e.hand_def == hand_def {
                     if (e.pn == 0 && pn > 0) || (e.dn == 0 && dn > 0) {
                         return;

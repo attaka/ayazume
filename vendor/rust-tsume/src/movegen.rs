@@ -1,4 +1,7 @@
-use crate::board::{file_of, make_sq, rank_of, Board, Move, Square};
+use crate::board::{
+    file_of, make_sq, rank_of, Board, Move, Square, CLASS_GOLD, CLASS_KING, CLASS_KNIGHT,
+    CLASS_PAWN, CLASS_SILVER,
+};
 use crate::piece::{Color, HandKind, Piece, PieceKind};
 
 const STEP_PAWN_B: &[(i32, i32)] = &[(0, -1)];
@@ -261,16 +264,19 @@ fn attackers_impl(
 }
 
 /// `by` pieces whose step attacks reach `target`.
-#[inline]
+#[inline(always)]
 fn step_attackers(board: &Board, t: &BbTables, target: Square, by: Color) -> Bb {
     let row = &t.steps_to[by as usize][target as usize];
-    let mut found: Bb = 0;
-    for (pieces, from) in board.steppers().iter().zip(&row.from) {
-        found |= pieces & from;
-    }
+    let classes = board.piece_classes();
+    let mut found = classes[CLASS_PAWN] & row.from[0]
+        | classes[CLASS_KNIGHT] & row.from[1]
+        | classes[CLASS_SILVER] & row.from[2]
+        | classes[CLASS_GOLD] & row.from[3]
+        | classes[CLASS_KING] & row.from[4];
     // Of the sliders, horses step to the side and dragons diagonally.
+    let occ_by = board.occ(by);
     let mut cand =
-        (board.diag_sliders() & row.beside | board.ortho_sliders() & row.corner) & board.occ(by);
+        (board.diag_sliders() & row.beside | board.ortho_sliders() & row.corner) & occ_by;
     while cand != 0 {
         let sq = cand.trailing_zeros() as Square;
         cand &= cand - 1;
@@ -279,7 +285,7 @@ fn step_attackers(board: &Board, t: &BbTables, target: Square, by: Color) -> Bb 
             found |= bb_bit(sq);
         }
     }
-    found & board.occ(by)
+    found & occ_by
 }
 
 /// The number of squares in `set`, which are few.
@@ -344,11 +350,11 @@ fn attacked_under(board: &Board, t: &BbTables, target: Square, by: Color, occ: B
     step_attackers(board, t, target, by) != 0
 }
 
-/// What the slider `kind` of `by` on `sq` attacks along the rays that lead to
-/// `ksq` or to a square next to it.
-#[inline]
-fn rays_around(t: &BbTables, kind: PieceKind, by: Color, sq: Square, ksq: Square, occ: Bb) -> Bb {
-    let mut dirs = slide_dir_bits(kind, by) & t.near_rays[sq as usize][ksq as usize];
+/// What a slider on `sq` attacks along the allowed rays that lead to `ksq`
+/// or to a square next to it.
+#[inline(always)]
+fn rays_around_dirs(t: &BbTables, allowed: u8, sq: Square, ksq: Square, occ: Bb) -> Bb {
+    let mut dirs = allowed & t.near_rays[sq as usize][ksq as usize];
     let mut rays = 0;
     while dirs != 0 {
         let dir = dirs.trailing_zeros() as usize;
@@ -399,12 +405,28 @@ fn attacks_around(
         let p = board.squares[sq as usize].unwrap();
         around.add(t.step_attack[p.kind as usize][by as usize][sq as usize] & near);
     }
-    let mut cand = (board.diag_sliders() | board.ortho_sliders() | board.lances()) & mine;
-    while cand != 0 {
-        let sq = cand.trailing_zeros() as Square;
-        cand &= cand - 1;
-        let kind = board.squares[sq as usize].unwrap().kind;
-        let rays = rays_around(t, kind, by, sq, ksq, occ);
+    let mut diag = board.diag_sliders() & mine;
+    while diag != 0 {
+        let sq = diag.trailing_zeros() as Square;
+        diag &= diag - 1;
+        let rays = rays_around_dirs(t, 0b0000_1111, sq, ksq, occ);
+        around.add(rays & near);
+        around.rays |= rays;
+    }
+    let mut ortho = board.ortho_sliders() & mine;
+    while ortho != 0 {
+        let sq = ortho.trailing_zeros() as Square;
+        ortho &= ortho - 1;
+        let rays = rays_around_dirs(t, 0b1111_0000, sq, ksq, occ);
+        around.add(rays & near);
+        around.rays |= rays;
+    }
+    let lance_ray = 1u8 << lance_dir(by.opp());
+    let mut lances = board.lances() & mine;
+    while lances != 0 {
+        let sq = lances.trailing_zeros() as Square;
+        lances &= lances - 1;
+        let rays = rays_around_dirs(t, lance_ray, sq, ksq, occ);
         around.add(rays & near);
         around.rays |= rays;
     }
@@ -433,12 +455,24 @@ fn attacks_around_once(
         let p = board.squares[sq as usize].unwrap();
         once |= t.step_attack[p.kind as usize][by as usize][sq as usize] & near;
     }
-    let mut cand = (board.diag_sliders() | board.ortho_sliders() | board.lances()) & mine;
-    while cand != 0 {
-        let sq = cand.trailing_zeros() as Square;
-        cand &= cand - 1;
-        let kind = board.squares[sq as usize].unwrap().kind;
-        once |= rays_around(t, kind, by, sq, ksq, occ) & near;
+    let mut diag = board.diag_sliders() & mine;
+    while diag != 0 {
+        let sq = diag.trailing_zeros() as Square;
+        diag &= diag - 1;
+        once |= rays_around_dirs(t, 0b0000_1111, sq, ksq, occ) & near;
+    }
+    let mut ortho = board.ortho_sliders() & mine;
+    while ortho != 0 {
+        let sq = ortho.trailing_zeros() as Square;
+        ortho &= ortho - 1;
+        once |= rays_around_dirs(t, 0b1111_0000, sq, ksq, occ) & near;
+    }
+    let lance_ray = 1u8 << lance_dir(by.opp());
+    let mut lances = board.lances() & mine;
+    while lances != 0 {
+        let sq = lances.trailing_zeros() as Square;
+        lances &= lances - 1;
+        once |= rays_around_dirs(t, lance_ray, sq, ksq, occ) & near;
     }
     once
 }

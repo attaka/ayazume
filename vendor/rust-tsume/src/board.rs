@@ -219,11 +219,11 @@ pub struct Board {
 const CLASS_DIAG: usize = 0;
 const CLASS_ORTHO: usize = 1;
 const CLASS_LANCE: usize = 2;
-const CLASS_PAWN: usize = 3;
-const CLASS_KNIGHT: usize = 4;
-const CLASS_SILVER: usize = 5;
-const CLASS_GOLD: usize = 6;
-const CLASS_KING: usize = 7;
+pub(crate) const CLASS_PAWN: usize = 3;
+pub(crate) const CLASS_KNIGHT: usize = 4;
+pub(crate) const CLASS_SILVER: usize = 5;
+pub(crate) const CLASS_GOLD: usize = 6;
+pub(crate) const CLASS_KING: usize = 7;
 
 /// Which `Board::class` bitboard holds a piece of `kind`.
 #[inline]
