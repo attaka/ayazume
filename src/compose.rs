@@ -580,6 +580,9 @@ pub struct Settled {
     pub exact: bool,
     pub replaced: bool,
     pub nodes: u64,
+    /// Milliseconds until the search with assumed lengths ended at this
+    /// length, it was proven without them, and it was known to be the least.
+    pub reached: [Option<u32>; 3],
 }
 
 /// Look for the length under a block rule and put a line of that length in
@@ -598,6 +601,8 @@ pub fn settle(
     check: u64,
 ) -> Settled {
     const LINE_NODES: u64 = 50_000_000;
+    const SOON: u32 = 5;
+    const LINE_SHARE: u32 = 10;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
     const DEFEND_NODES: u64 = 16_000_000;
@@ -621,23 +626,54 @@ pub fn settle(
     // It is much faster, and what it finds is proven afterwards. A wrong
     // length found then is known in the next round.
     let mut effort = crate::exact::Effort::default();
+    effort.pause = true;
     let mut proven = None;
+    let mut reached = [None; 3];
+    let mut kept = None;
+    let ms_now = || Some(started.elapsed().as_millis() as u32);
     let guess = old.len() as u16;
     let (length, done) = loop {
         let now = Instant::now();
         let left = (started + length_time).saturating_duration_since(now);
         exact.assume(true);
-        exact.allow(u64::MAX, Some(now + left * 2 / 3));
+        let end = now + left * 2 / 3;
+        exact.allow(u64::MAX, Some(end));
         let (length, done) = exact.minimize_on(root, upper, guess, &mut effort);
-        exact.allow(u64::MAX, Some(started + length_time));
-        if length.is_some() && length != proven {
-            match length.and_then(|n| exact.confirm(root, n)) {
-                Some(true) => proven = length,
-                Some(false) => continue,
-                None => break (length, done),
+        if let Some(n) = length.filter(|_| length != proven) {
+            let at = ms_now();
+            // A new length is looked at right away, which mostly takes a
+            // moment. One that takes longer waits for the end.
+            let found = Instant::now();
+            let early = effort.put_off != length && !done && found < end;
+            let limit = match early {
+                true => found + left / SOON,
+                false => {
+                    // Taking back lengths may undo the mate that the line
+                    // needs, so take the line first.
+                    exact.allow(u64::MAX, Some(found + left / LINE_SHARE));
+                    kept = exact.line(root, n, &old, line_nodes);
+                    started + length_time
+                }
+            };
+            exact.allow(u64::MAX, Some(limit));
+            match exact.confirm(root, n) {
+                Some(true) => (proven, reached) = (length, [at, ms_now(), None]),
+                Some(false) => {
+                    effort.put_off = None;
+                    continue;
+                }
+                None if early => {
+                    effort.put_off = length;
+                    continue;
+                }
+                None => {
+                    reached = [at, None, None];
+                    break (length, done);
+                }
             }
         }
         if done || left.is_zero() {
+            reached[2] = ms_now().filter(|_| done && length.is_some());
             break (length, done);
         }
     };
@@ -657,11 +693,14 @@ pub fn settle(
     let attack: Vec<Move> = (old.iter().enumerate())
         .map(|(i, &m)| if i % 2 == 0 { m } else { NO_MOVE })
         .collect();
-    let line = length
-        .and_then(|n| match stands {
-            true => exact.line(root, n, &attack, line_nodes),
-            false => (exact.line(root, n, &old, line_nodes))
-                .or_else(|| exact.conceded(root, n, &old, line_nodes)),
+    let line = kept
+        .filter(|l| !sure && !stands && length == Some(l.len() as u16))
+        .or_else(|| {
+            length.and_then(|n| match stands {
+                true => exact.line(root, n, &attack, line_nodes),
+                false => (exact.line(root, n, &old, line_nodes))
+                    .or_else(|| exact.conceded(root, n, &old, line_nodes)),
+            })
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {
@@ -702,5 +741,6 @@ pub fn settle(
         exact: sure && done && length.is_some(),
         replaced,
         nodes: exact.nodes - before,
+        reached,
     }
 }
