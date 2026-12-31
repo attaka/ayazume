@@ -730,9 +730,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             let strict = full.as_ref().map(|m| &*m.strategy);
             let s = compose::settle(&b, solver, &mut found, strict, (left, limit), check);
+            // Comparing lengths alone never certifies the moves of a proposal.
+            let relation = match (found.as_ref(), s.length) {
+                (None, _) => "NoProposal",
+                (_, None) => "Unknown",
+                (Some(p), Some(n)) if p.line.len() == usize::from(n) => {
+                    if s.exact {
+                        "MatchesExact"
+                    } else {
+                        "MatchesUpper"
+                    }
+                }
+                (Some(p), Some(n)) if p.line.len() > usize::from(n) => "Longer",
+                _ => "Shorter",
+            };
             writeln!(
                 out,
-                "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={}",
+                "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={} line_length_relation={relation}",
                 s.length.map_or("Unknown".into(), |n| n.to_string()),
                 match (s.length, s.exact) {
                     (Some(_), true) => "Exact",

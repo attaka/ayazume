@@ -407,6 +407,27 @@ fn a_reply_that_can_leave_a_piece_is_no_variation() {
     let found = e.variations(&b, &reference, 2_000_000);
     assert!(found.open.is_empty());
     assert_eq!(found.lines.len(), 1);
+    let reversed = e.variations(&b, &other, 2_000_000);
+    assert!(reversed.open.is_empty());
+    assert_eq!(found.lines, reversed.lines);
+    let seed = "S*6e 7c6e R*9d B*7d 6c7d+ 6d5d B*6c";
+    for level in [0, 3] {
+        let set = if level == 0 {
+            ayazume::pvs::enumerate_profile(&b, seed, 2_000_000, Profile::MidV3).unwrap()
+        } else {
+            ayazume::pvs::review(&b, seed, None, 2_000_000, Profile::MidV3, level)
+                .unwrap()
+                .pvs
+        };
+        assert!(set.complete);
+        assert_eq!(set.lines, found.lines);
+    }
+    let (partial, _) = ayazume::pvs::review_exact(&b, seed, &mut e, 0).unwrap();
+    assert!(!partial.pvs.complete && partial.pvs.lines.is_empty());
+    assert!(partial
+        .unfinished
+        .iter()
+        .any(|f| f.stage == "Shorten" && f.total_limit == 5));
     let defended = e.defended(&b, &other, 1_000_000);
     assert_eq!(defended[..4], reference[..4]);
 }

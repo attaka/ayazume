@@ -92,6 +92,24 @@ impl Seed {
         })
     }
 
+    // Share the bounded search across seed suffixes, even when the
+    // alternative replies were enumerated with the original solver.
+    fn check_prefix(&mut self, policy: Profile, budget: u64) -> Option<UnfinishedFork> {
+        if self.set.lines.is_empty() || self.moves.len() < 3 {
+            return None;
+        }
+        let left = budget - self.set.visits;
+        let mut exact = crate::exact::Exact::new(
+            &self.boards[0],
+            policy,
+            if left >= 100_000 { 16 } else { 1 },
+        );
+        exact.allow(left, None);
+        let open = exact.check_prefix(&self.boards, &self.moves, &mut self.set.lines);
+        self.set.visits += exact.nodes;
+        open.map(|(i, stage)| UnfinishedFork::exact(i, self.moves[i], stage, self.set.plies))
+    }
+
     fn forks(&self) -> Vec<Fork> {
         let mut forks = vec![];
         for i in (1..self.moves.len()).step_by(2).rev() {
@@ -122,7 +140,7 @@ struct Fork {
     reply: Move,
 }
 
-/// Keep a clean seed. Late forks first. Never publish a partial subtree.
+/// Verify the seed as well as its alternatives. Late forks first. Never publish a partial subtree.
 pub fn enumerate(root: &Board, seed: &str, budget: u64) -> Result<Pvs, String> {
     enumerate_profile(root, seed, budget, Profile::TailV1)
 }
@@ -163,6 +181,9 @@ pub fn enumerate_with_overruns(
             _ => {}
         }
     }
+    if seed.check_prefix(policy, budget).is_some() {
+        seed.set.complete = false;
+    }
     Ok((seed.set, overruns))
 }
 
@@ -190,6 +211,24 @@ pub struct UnfinishedFork {
     pub reply: String,
     pub stage: &'static str,
     pub total_limit: u16,
+}
+
+impl UnfinishedFork {
+    fn exact(i: usize, reply: Move, stage: crate::exact::Inspection, plies: u16) -> Self {
+        use crate::exact::Inspection::*;
+        Self {
+            ply: i + 1,
+            reply: reply.to_usi(),
+            stage: match stage {
+                Shorten => "Shorten",
+                Prove => "Prove",
+                Block => "Block",
+                Surplus => "Surplus",
+                Collect => "Collect",
+            },
+            total_limit: if stage == Shorten { plies - 2 } else { plies },
+        }
+    }
 }
 
 // Only resume from a completed decision on exactly this fork, with
@@ -352,8 +391,7 @@ pub fn review(
             break;
         }
     }
-    seed.set.complete = todo.is_empty();
-    let unfinished: Vec<_> = todo
+    let mut unfinished: Vec<_> = todo
         .iter()
         .map(|(f, stage)| {
             let ply = f.i + 1;
@@ -372,6 +410,8 @@ pub fn review(
             }
         })
         .collect();
+    unfinished.extend(seed.check_prefix(policy, budget));
+    seed.set.complete = unfinished.is_empty();
     let unresolved = unfinished.len();
     let todo: HashSet<_> = todo.into_iter().map(|(f, _)| f).collect();
     let pending = witnesses
@@ -431,12 +471,8 @@ pub fn review_exact(
     let unfinished: Vec<_> = found
         .open
         .iter()
-        .map(|&(i, reply)| UnfinishedFork {
-            ply: i + 1,
-            reply: reply.to_usi(),
-            stage: "Prove",
-            total_limit: plies,
-        })
+        .zip(&found.stages)
+        .map(|(&(i, reply), &stage)| UnfinishedFork::exact(i, reply, stage, plies))
         .collect();
     let review = Review {
         pvs: Pvs {

@@ -42,10 +42,14 @@ fn round_limits_are_shared_and_incomplete_lines_are_not_certified() {
         assert_eq!(r.unresolved, r.unfinished.len());
         for fork in &r.unfinished {
             assert!(fork.ply == 2 || fork.ply == 4);
-            assert_ne!(
-                fork.reply,
-                SEED.split_whitespace().nth(fork.ply - 1).unwrap()
-            );
+            if fork.reply == SEED.split_whitespace().nth(fork.ply - 1).unwrap() {
+                let prefix = SEED
+                    .split_whitespace()
+                    .take(fork.ply)
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                assert!(!r.pvs.lines.iter().any(|l| l.starts_with(&prefix)));
+            }
             assert!(fork.total_limit as usize > fork.ply);
             assert_eq!(fork.total_limit < 5, fork.stage == "Shorten");
             assert!(fork.total_limit <= 5);
@@ -205,7 +209,7 @@ fn rebuild_uses_the_proof_but_preserves_other_defences() {
     let limited = review(&b, &new, Some(&scan), scan.visits, Profile::TailV1, 3).unwrap();
     assert!(limited.pending.iter().any(|l| l.join(" ") == seq));
     assert!(limited.pending.is_disjoint(&limited.pvs.lines));
-    assert_eq!(limited.pvs.lines.len(), 1);
+    assert!(limited.pvs.lines.is_empty());
     // Exercise the transition from hint to confirmed variation. Compare
     // against full enumeration without DAG hints under the same rules.
     for policy in [Profile::TailV1, Profile::MidV1] {
@@ -340,6 +344,16 @@ fn shorter_tail_requires_a_completed_search_and_keeps_equal_defences() {
     assert_eq!(p.line, moves(short));
     let r = review(&b, short, Some(&scan), scan.visits, Profile::MidV1, 3).unwrap();
     assert!(!r.pvs.complete);
+    assert!(r.pvs.lines.is_empty());
+    let r = review(
+        &b,
+        short,
+        Some(&scan),
+        scan.visits + 2_000_000,
+        Profile::MidV1,
+        3,
+    )
+    .unwrap();
     assert!(r.pvs.lines.iter().any(|l| l[13] == "1a1b"));
     assert!(r.pvs.lines.iter().all(|l| l.len() == 15 && l[5] == "2c1b"));
 }
@@ -356,10 +370,9 @@ fn replayed_attacker_promotion_does_not_enter_defence_pvs() {
         let result = review(&root, seed, None, 0, policy, 3).unwrap();
         assert!(!result.pvs.complete);
         assert_eq!(result.pvs.visits, 0);
-        assert_eq!(
-            result.pvs.lines,
-            [seed.split_whitespace().map(str::to_owned).collect()].into()
-        );
+        assert!(result.pvs.lines.is_empty());
+        let checked = review(&root, seed, None, 200000, policy, 3).unwrap();
+        assert!(!checked.pvs.lines.iter().any(|l| l[0] == "8a7a+"));
     }
 }
 
