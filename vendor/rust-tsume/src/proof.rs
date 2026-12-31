@@ -26,7 +26,7 @@ use crate::movegen::{
     any_evasion, can_drop_interposition_of_kind, checking_moves, evasion_moves, in_check,
     legal_moves,
 };
-use crate::piece::{Color, HandKind, Piece, PieceKind};
+use crate::piece::{Color, HandKind, Piece};
 use crate::tt_dfpn::{
     adjust_atk_hand_back_or, adjust_def_hand_back_and, hand_geq, pack_hand, unpack_hand, MAX_HAND,
 };
@@ -2431,113 +2431,81 @@ pub(crate) fn copy_subdag_into(
     res
 }
 
-fn hand_index(kind: PieceKind) -> Option<usize> {
-    match kind {
-        PieceKind::Pawn => Some(HandKind::Pawn as usize),
-        PieceKind::Lance => Some(HandKind::Lance as usize),
-        PieceKind::Knight => Some(HandKind::Knight as usize),
-        PieceKind::Silver => Some(HandKind::Silver as usize),
-        PieceKind::Gold => Some(HandKind::Gold as usize),
-        PieceKind::Bishop => Some(HandKind::Bishop as usize),
-        PieceKind::Rook => Some(HandKind::Rook as usize),
-        _ => None,
-    }
-}
-
-/// Attacker hand requirement of a [`ProofDag`] (minimum pieces needed in hand
-/// along any path from `board`), rejecting cycles and out-of-bounds references.
+/// Attacker hand requirement of a [`ProofDag`]: the fewest pieces of each kind
+/// to hold at `board` so that no drop along any path lacks one. Cycles and
+/// out-of-bounds references need nothing.
+///
+/// What a subproof needs does not depend on the hands it is reached with, so
+/// it is worked out once for each board.
 pub fn dag_attacker_hand_requirement_controlled(
     board: &Board,
     dag: &ProofDag,
     attacker: Color,
     ctl: &mut Control,
 ) -> Result<[u8; 7], StopReason> {
-    let start = *board.hand(attacker);
-    let mut need = [0u8; 7];
-    let mut visiting = vec![false; dag.nodes.len()];
-    let mut seen: HashSet<(ProofId, ExactBoardKey)> = HashSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        board: &Board,
-        id: ProofId,
-        dag: &ProofDag,
+    struct Walk<'a> {
+        dag: &'a ProofDag,
         attacker: Color,
-        start: &[u8; 7],
-        need: &mut [u8; 7],
-        visiting: &mut [bool],
-        seen: &mut HashSet<(ProofId, ExactBoardKey)>,
-        ctl: &mut Control,
-    ) -> Result<(), StopReason> {
-        ctl.step()?;
-        let idx = id.0 as usize;
-        if idx >= dag.nodes.len() || visiting[idx] {
-            return Ok(());
-        }
-        let key = (id, ExactBoardKey::from_board(board));
-        if !seen.insert(key) {
-            return Ok(());
-        }
-        visiting[idx] = true;
-        let res = match &dag.nodes[idx] {
-            ProofDagNode::Mated => Ok(()),
-            ProofDagNode::Attack { mv, child } => {
-                if mv.from.is_none() {
-                    if let Some(kind) = mv.drop_kind {
-                        if let Some(i) = hand_index(kind) {
-                            let in_hand = board.hand(attacker)[i] as i32;
-                            let required = (start[i] as i32 - in_hand + 1).max(0) as u8;
-                            if required > need[i] {
-                                need[i] = required;
-                            }
-                        }
-                    }
-                }
-                walk(
-                    &board.apply(*mv),
-                    *child,
-                    dag,
-                    attacker,
-                    start,
-                    need,
-                    visiting,
-                    seen,
-                    ctl,
-                )
-            }
-            ProofDagNode::Defend { replies } => {
-                for (mv, sub) in replies {
-                    walk(
-                        &board.apply(*mv),
-                        *sub,
-                        dag,
-                        attacker,
-                        start,
-                        need,
-                        visiting,
-                        seen,
-                        ctl,
-                    )?;
-                }
-                Ok(())
-            }
-        };
-        visiting[idx] = false;
-        res
+        visiting: Vec<bool>,
+        known: HashMap<(ProofId, BoardCoreKey), [u8; 7]>,
     }
 
-    walk(
-        board,
-        dag.root,
+    fn walk(
+        w: &mut Walk,
+        board: &mut Board,
+        id: ProofId,
+        ctl: &mut Control,
+    ) -> Result<[u8; 7], StopReason> {
+        ctl.step()?;
+        let mut need = [0; 7];
+        let idx = id.0 as usize;
+        if id == ProofDag::MATED_ID || idx >= w.dag.nodes.len() || w.visiting[idx] {
+            return Ok(need);
+        }
+        let key = (id, BoardCoreKey::from_replay(board));
+        if let Some(&known) = w.known.get(&key) {
+            return Ok(known);
+        }
+        w.visiting[idx] = true;
+        let dag = w.dag;
+        match &dag.nodes[idx] {
+            ProofDagNode::Mated => {}
+            ProofDagNode::Attack { mv, child } => {
+                let before = *board.hand(w.attacker);
+                let undo = board.make_move(*mv);
+                let after = *board.hand(w.attacker);
+                let sub = walk(w, board, *child, ctl);
+                board.unmake_move(*mv, undo);
+                need = sub?;
+                for (i, n) in need.iter_mut().enumerate() {
+                    *n = (*n + before[i]).saturating_sub(after[i]);
+                }
+            }
+            ProofDagNode::Defend { replies } => {
+                for (mv, child) in replies {
+                    let undo = board.make_move(*mv);
+                    let sub = walk(w, board, *child, ctl);
+                    board.unmake_move(*mv, undo);
+                    for (n, sub) in need.iter_mut().zip(sub?) {
+                        *n = sub.max(*n);
+                    }
+                }
+            }
+        }
+        w.visiting[idx] = false;
+        w.known.insert(key, need);
+        Ok(need)
+    }
+
+    let mut work = board.clone();
+    work.rehash();
+    let mut w = Walk {
         dag,
         attacker,
-        &start,
-        &mut need,
-        &mut visiting,
-        &mut seen,
-        ctl,
-    )?;
-    Ok(need)
+        visiting: vec![false; dag.nodes.len()],
+        known: HashMap::new(),
+    };
+    walk(&mut w, &mut work, dag.root, ctl)
 }
 
 /// Outcome of a controlled [`ProofDag`] build (Phase C-1).
@@ -2685,10 +2653,72 @@ pub type SharedProofDag = Arc<ProofDag>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::piece::PieceKind;
     use std::collections::BTreeSet;
 
     fn move_key(mv: Move) -> (Option<u8>, u8, bool, Option<u8>) {
         (mv.from, mv.to, mv.promote, mv.drop_kind.map(|k| k as u8))
+    }
+
+    /// The hand requirement of a proof, from every hand each part of it is
+    /// reached with.
+    fn requirement_by_hands(board: &Board, dag: &ProofDag, attacker: Color) -> [u8; 7] {
+        let start = *board.hand(attacker);
+        let mut need = [0; 7];
+        let mut seen = HashSet::new();
+        let mut stack = vec![(board.clone(), dag.root)];
+        while let Some((board, id)) = stack.pop() {
+            if !seen.insert((id, ExactBoardKey::from_board(&board))) {
+                continue;
+            }
+            match &dag.nodes[id.0 as usize] {
+                ProofDagNode::Mated => {}
+                ProofDagNode::Attack { mv, child } => {
+                    if let Some(kind) = mv.drop_kind.and_then(PieceKind::as_hand_kind) {
+                        let i = kind as usize;
+                        need[i] = (start[i] + 1)
+                            .saturating_sub(board.hand(attacker)[i])
+                            .max(need[i]);
+                    }
+                    stack.push((board.apply(*mv), *child));
+                }
+                ProofDagNode::Defend { replies } => {
+                    for (mv, child) in replies {
+                        stack.push((board.apply(*mv), *child));
+                    }
+                }
+            }
+        }
+        need
+    }
+
+    #[test]
+    fn hand_requirement_does_not_depend_on_the_hands_met() {
+        use crate::tt_dfpn::{TtSolver, TtVerifiedVerdict};
+        let mut some = false;
+        for sfen in [
+            "9/9/np7/pk4+BR1/4n4/2R6/+p1L6/9/9 b b4g4s2n3l15p 1",
+            "7+B1/3p2+r2/3l5/9/9/6+B2/9/1SkN2R2/G3G4 b P2g3s3n3l16p 1",
+            "9/9/4+bSl2/9/4ks3/2+R6/5R3/9/9 b 2SNb4g3n3l18p 1",
+            "7+B1/4R4/9/9/3+b1n2l/5kLSG/3r5/6p2/6P2 b GSL2g2s3nl16p 1",
+            "9/9/9/9/7n1/8l/5p1k1/5s2N/4R2P1 b 2GSr2b2g2s2n3l16p 1",
+        ] {
+            let board = Board::from_sfen(sfen).unwrap();
+            let mut engine = TtSolver::new(16);
+            engine.configure(true, true, 200_000, None, None);
+            let mut ctl = Control::unlimited();
+            let TtVerifiedVerdict::Mate(dag) =
+                engine.solve_verified(&board, &mut ctl).unwrap().verdict
+            else {
+                panic!("no mate: {sfen}");
+            };
+            let need =
+                dag_attacker_hand_requirement_controlled(&board, &dag, board.turn, &mut ctl)
+                    .unwrap();
+            assert_eq!(need, requirement_by_hands(&board, &dag, board.turn), "{sfen}");
+            some |= need != [0; 7];
+        }
+        assert!(some);
     }
 
     /// Containment pin (Codex Rust audit follow-up, REQ-002): the
