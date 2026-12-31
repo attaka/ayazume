@@ -572,8 +572,10 @@ pub fn shorten_proof(root: &Board, mate: &mut Mate, ms: u32, nodes: u64, check: 
 /// Outcome of [`settle`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Settled {
-    /// Shortest length proven under the profile of the search.
+    /// Shortest length found under the profile of the search.
     pub length: Option<u16>,
+    /// A mate within that length is proven without assumptions.
+    pub sure: bool,
     /// Every shorter length is refuted.
     pub exact: bool,
     pub replaced: bool,
@@ -607,23 +609,46 @@ pub fn settle(
     };
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
+    // More time is of use only with more nodes.
+    let line_nodes = LINE_NODES.max(u64::from(ms) * 200);
     let time = Duration::from_millis(ms.into());
     let length_time = Duration::from_millis(length_ms.into());
-    exact.allow(u64::MAX, Some(Instant::now() + length_time));
+    let started = Instant::now();
+    exact.allow(u64::MAX, Some(started + length_time));
     const LONGEST: u16 = (crate::pvs::MAX_PLIES as u16 - 2) | 1;
     let upper = strict.map_or(LONGEST, |dag| exact.learn(root, dag).min(LONGEST));
-    let (length, done) = exact.minimize(root, upper, old.len() as u16);
+    // Search with the known lengths of the replies taken for the least ones.
+    // It is much faster, and what it finds is proven afterwards. A wrong
+    // length found then is known in the next round.
+    let mut effort = crate::exact::Effort::default();
+    let mut proven = None;
+    let guess = old.len() as u16;
+    let (length, done) = loop {
+        let now = Instant::now();
+        let left = (started + length_time).saturating_duration_since(now);
+        exact.assume(true);
+        exact.allow(u64::MAX, Some(now + left * 2 / 3));
+        let (length, done) = exact.minimize_on(root, upper, guess, &mut effort);
+        exact.allow(u64::MAX, Some(started + length_time));
+        if length.is_some() && length != proven {
+            match length.and_then(|n| exact.confirm(root, n)) {
+                Some(true) => proven = length,
+                Some(false) => continue,
+                None => break (length, done),
+            }
+        }
+        if done || left.is_zero() {
+            break (length, done);
+        }
+    };
+    let sure = length.is_some() && length == proven;
+    exact.assume(!sure);
     exact.allow(u64::MAX, Some(Instant::now() + time));
     // Without surplus and with nothing shorter known, keep the attack of the
     // old line unless a reply is seen to outlast it.
     let clean = proposal.as_ref().is_some_and(|p| p.surplus == 0);
-    let outlasted = |exact: &mut crate::exact::Exact, line: &[Move]| {
-        exact
-            .variations(root, line, OUTLAST_NODES)
-            .replies
-            .iter()
-            .any(|r| r.2 == crate::exact::Reply::Longer)
-    };
+    let outlasted =
+        |exact: &mut crate::exact::Exact, line: &[Move]| exact.outlasted(root, line, OUTLAST_NODES);
     let stands = length.is_some_and(|n| {
         let n = usize::from(n);
         clean && (n == old.len() || n > old.len() && !done) && !outlasted(exact, &old)
@@ -634,9 +659,9 @@ pub fn settle(
         .collect();
     let line = length
         .and_then(|n| match stands {
-            true => exact.line(root, n, &attack, LINE_NODES),
-            false => (exact.line(root, n, &old, LINE_NODES))
-                .or_else(|| exact.conceded(root, n, &old, LINE_NODES)),
+            true => exact.line(root, n, &attack, line_nodes),
+            false => (exact.line(root, n, &old, line_nodes))
+                .or_else(|| exact.conceded(root, n, &old, line_nodes)),
         })
         .or_else(|| (!old.is_empty()).then_some(old.clone()))
         .map(|line| {
@@ -670,9 +695,11 @@ pub fn settle(
             }
         }
     }
+    exact.assume(false);
     Settled {
         length,
-        exact: done && length.is_some(),
+        sure: sure && length.is_some(),
+        exact: sure && done && length.is_some(),
         replaced,
         nodes: exact.nodes - before,
     }

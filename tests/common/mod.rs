@@ -34,13 +34,23 @@ pub fn keeps(all: &Lines, start: &[String]) -> bool {
 /// reply anywhere lets the attacker keep a piece.
 #[allow(dead_code)]
 pub fn variations(all: &Lines, seed: &[String]) -> BTreeSet<Vec<String>> {
+    leaving(all, seed, 1)
+}
+
+/// The same for the lines that leave `seed` with a check.
+#[allow(dead_code)]
+pub fn others(all: &Lines, seed: &[String]) -> BTreeSet<Vec<String>> {
+    leaving(all, seed, 0)
+}
+
+fn leaving(all: &Lines, seed: &[String], side: usize) -> BTreeSet<Vec<String>> {
     let mut known = HashMap::new();
     all.iter()
         .filter(|(line, left)| {
             let first = line.iter().zip(seed).position(|(a, b)| a != b);
             let first = first.unwrap_or(line.len().min(seed.len()));
             *left == 0
-                && first % 2 == 1
+                && first % 2 == side
                 && (1..line.len()).step_by(2).all(|i| {
                     !*known
                         .entry(line[..=i].to_vec())

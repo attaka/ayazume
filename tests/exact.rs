@@ -2,9 +2,9 @@
 //! move generator with it.
 use ayazume::{
     compose,
-    exact::{Exact, Reply},
+    exact::{Exact, Reply, Target},
     parse,
-    pvs::{review_exact, Pvs},
+    pvs::{judge, review_exact, Pvs},
     Generator, Outcome, Profile, Search,
 };
 use rust_tsume::{
@@ -18,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod common;
@@ -40,6 +40,12 @@ const Z177: &str = "2l6/3RS4/B1nSp4/3k1+p3/9/1s2P4/9/9/9 b RSb4g3n3l15p 1";
 static DEFENDED: AtomicU32 = AtomicU32::new(0);
 /// Positions where every longest line leaves a piece but a shorter one does not.
 static CONCEDED: AtomicU32 = AtomicU32::new(0);
+/// Lines with an equal check on the way.
+static OTHERS: AtomicU32 = AtomicU32::new(0);
+/// How often a search that was cut off left something open.
+static CUT: AtomicU32 = AtomicU32::new(0);
+/// Positions where the known lengths of the replies are not the least ones.
+static ASSUMED: AtomicU32 = AtomicU32::new(0);
 
 struct Rng(u64);
 impl Rng {
@@ -125,6 +131,7 @@ fn position(rng: &mut Rng) -> Option<Board> {
 fn one_line_for_each_defence(lines: BTreeSet<Vec<String>>) {
     let all: common::Lines = lines.iter().map(|l| (l.clone(), 0)).collect();
     let set = Pvs {
+        others: BTreeSet::new(),
         plies: 0,
         lines,
         complete: true,
@@ -171,6 +178,19 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     };
     let n = solution.length;
     assert_eq!((length, exact), (Some(n), true), "{policy:?} {sfen}");
+    // Assumed lengths are never too long, and wrong ones are not confirmed.
+    let mut quick = Exact::new(b, policy, 1);
+    quick.allow(3_000_000, None);
+    quick.assume(true);
+    let (length, exact) = quick.minimize(b, max, 0);
+    let short = length.unwrap();
+    assert!(exact && short <= n, "{policy:?} {sfen} {short}");
+    let holds = quick.confirm(b, short);
+    assert_eq!(holds, Some(short == n), "{policy:?} {sfen} {short}");
+    if short < n {
+        ASSUMED.fetch_add(1, Relaxed);
+        assert_eq!(quick.minimize(b, max, 0), (Some(n), true), "{sfen}");
+    }
     let clean: BTreeSet<_> = solution
         .lines
         .iter()
@@ -202,6 +222,18 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
             assert_eq!(end.hand(b.turn), &[0; 7], "{policy:?} {sfen}");
             assert_eq!(e.within(&end, 0).ok(), Some(true), "{policy:?} {sfen}");
             CONCEDED.fetch_add(1, Relaxed);
+            // The replies that outlast it, by either search.
+            let found = e.variations(b, &line, 3_000_000);
+            assert!(found.open.is_empty() && found.target == Target::Longer);
+            let long = found.replies.iter().filter(|r| r.2 == Reply::Longer);
+            let long: Vec<_> = long.map(|r| (r.0, r.1)).collect();
+            assert!(!long.is_empty(), "{policy:?} {sfen}");
+            let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+            let want = judge(b, &seed.join(" "), &long, 10_000_000, policy).unwrap();
+            for (x, want) in e.excess(b, &line, &long, 3_000_000).iter().zip(&want) {
+                assert!(x.0.is_some());
+                assert_eq!(x.0, want.longer, "{policy:?} {sfen} {:?}", want.fork);
+            }
         }
         return true;
     };
@@ -230,9 +262,15 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
         // With an empty table, so that replies take more than one round.
         let found = Exact::new(b, policy, 1).variations(b, line, 3_000_000);
-        assert!(found.open.is_empty());
+        assert!(found.open.is_empty() && found.pending.is_empty());
+        assert_eq!((found.open_checks, found.target), (0, Target::Least));
         let want = common::variations(&all, &seed);
         assert_eq!(found.lines, want, "{policy:?} {sfen}");
+        let others = common::others(&all, &seed);
+        assert_eq!(found.others, others, "{policy:?} {sfen}");
+        OTHERS.fetch_add(u32::from(!others.is_empty()), Relaxed);
+        cut_off(b, policy, line, &want, &others);
+        out_of_time(b, policy, line, &want, &others);
         assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
         one_line_for_each_defence(found.lines);
     }
@@ -257,6 +295,64 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
     true
 }
 
+// However early the search stops, it claims nothing that is not so.
+fn cut_off(
+    b: &Board,
+    policy: Profile,
+    line: &[Move],
+    want: &BTreeSet<Vec<String>>,
+    others: &BTreeSet<Vec<String>>,
+) {
+    let sfen = b.to_sfen();
+    for nodes in [0, 30, 100, 300, 1_000, 3_000, 10_000] {
+        let found = Exact::new(b, policy, 1).variations(b, line, nodes);
+        assert!(found.nodes <= nodes, "{policy:?} {sfen} {nodes}");
+        assert!(found.lines.is_subset(want), "{policy:?} {sfen} {nodes}");
+        assert!(found.others.is_subset(others), "{policy:?} {sfen} {nodes}");
+        assert!(found.pending.is_disjoint(&found.lines));
+        assert!(found.pending.is_disjoint(&found.others));
+        assert_eq!(found.open.len(), found.stages.len());
+        assert!(matches!(found.target, Target::Least | Target::Open));
+        if found.open.is_empty() {
+            assert_eq!(&found.lines, want, "{policy:?} {sfen} {nodes}");
+            assert!(found.pending.is_empty());
+            if found.open_checks == 0 {
+                assert_eq!(&found.others, others, "{policy:?} {sfen} {nodes}");
+            }
+        } else {
+            CUT.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+// A search that is out of time stops, whatever nodes are left.
+fn out_of_time(
+    b: &Board,
+    policy: Profile,
+    line: &[Move],
+    want: &BTreeSet<Vec<String>>,
+    others: &BTreeSet<Vec<String>>,
+) {
+    for time in [0, 20, 200] {
+        let started = Instant::now();
+        let mut e = Exact::new(b, policy, 1);
+        e.allow(u64::MAX, Some(started + Duration::from_micros(time)));
+        let found = e.variations(b, line, u64::MAX);
+        assert!(found.lines.is_subset(want) && found.others.is_subset(others));
+        if time == 0 && line.len() > 1 {
+            assert!(!found.open.is_empty() && found.lines.is_empty());
+        }
+        let n = line.len() as u16;
+        e.outlasted(b, line, u64::MAX);
+        e.excess(b, line, &found.open, u64::MAX);
+        e.line(b, n, line, u64::MAX);
+        e.conceded(b, n + 2, line, u64::MAX);
+        e.defended(b, line, u64::MAX);
+        e.usual(b, line, u64::MAX);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+}
+
 #[test]
 fn small_positions_agree_with_the_enumeration() {
     let mut rng = Rng(0x5EED);
@@ -277,7 +373,21 @@ fn small_positions_agree_with_the_enumeration() {
     if !cfg!(debug_assertions) {
         assert!(CONCEDED.load(Relaxed) > 0);
         assert!(DEFENDED.load(Relaxed) > 0);
+        assert!(CUT.load(Relaxed) > 0);
+        assert!(OTHERS.load(Relaxed) > 0);
+        println!("assumed {}", ASSUMED.load(Relaxed));
     }
+}
+
+#[test]
+fn equal_checks_on_the_line_are_reported_apart() {
+    let b = parse("8k/6G2/9/9/9/9/9/9/9 b R 1", true).unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 1);
+    let (review, _) = review_exact(&b, "R*1c", &mut e, 100_000).unwrap();
+    assert!(review.pvs.complete);
+    assert_eq!(review.pvs.lines.len(), 1);
+    let others: Vec<_> = review.pvs.others.iter().map(|l| l.join(" ")).collect();
+    assert_eq!(others, ["R*1d", "R*1e", "R*1f", "R*1g", "R*1h", "R*1i"]);
 }
 
 #[test]

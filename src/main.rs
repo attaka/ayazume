@@ -22,7 +22,8 @@ fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::
     for line in &variations {
         writeln!(out, "pvs-line {}", line.join(" "))?;
     }
-    for line in set.lines.iter().filter(|l| !variations.contains(l)) {
+    let twins = set.lines.iter().filter(|l| !variations.contains(l));
+    for line in twins {
         writeln!(out, "pvs-twin {}", line.join(" "))?;
     }
     Ok(())
@@ -30,9 +31,21 @@ fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::
 
 fn print_review(
     out: &mut impl std::io::Write,
-    review: ayazume::pvs::Review,
+    mut review: ayazume::pvs::Review,
 ) -> std::io::Result<()> {
+    let others = std::mem::take(&mut review.pvs.others);
     print_pvs(out, review.pvs)?;
+    if let Some((target, open)) = review.attack {
+        writeln!(
+            out,
+            "target_state={target:?} others={} open_checks={open} others_state={}",
+            others.len(),
+            if open == 0 { "Complete" } else { "Incomplete" }
+        )?;
+        for line in others {
+            writeln!(out, "pvs-other {}", line.join(" "))?;
+        }
+    }
     writeln!(
         out,
         "review_rounds={} unresolved_forks={} shorter_forks={} strategy_scan={} pending_lines={}",
@@ -744,8 +757,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 (Some(p), Some(n)) if p.line.len() == usize::from(n) => {
                     if s.exact {
                         "MatchesExact"
-                    } else {
+                    } else if s.sure {
                         "MatchesUpper"
+                    } else {
+                        "MatchesAssumed"
                     }
                 }
                 (Some(p), Some(n)) if p.line.len() > usize::from(n) => "Longer",
@@ -755,10 +770,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 out,
                 "rule={mid_policy:?} rule_length={} rule_state={} rule_nodes={} line={} line_length_relation={relation}",
                 s.length.map_or("Unknown".into(), |n| n.to_string()),
-                match (s.length, s.exact) {
-                    (Some(_), true) => "Exact",
-                    (Some(_), false) => "Upper",
-                    (None, _) => "Unknown",
+                match s.length {
+                    Some(_) if s.exact => "Exact",
+                    Some(_) if s.sure => "Upper",
+                    Some(_) => "Assumed",
+                    None => "Unknown",
                 },
                 s.nodes,
                 if s.replaced { "Replaced" } else { "Kept" }

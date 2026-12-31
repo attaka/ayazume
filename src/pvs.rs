@@ -18,6 +18,9 @@ pub struct Pvs {
     /// Lines that differ only by an equal choice of the attacker are listed
     /// too. See [`Pvs::variations`].
     pub lines: BTreeSet<Vec<String>>,
+    /// Lines in which the attacker chooses another check of equal length on
+    /// the way of the seed itself.
+    pub others: BTreeSet<Vec<String>>,
     pub complete: bool,
     pub visits: u64,
 }
@@ -77,6 +80,7 @@ impl Seed {
         let mut set = Pvs {
             plies,
             lines: BTreeSet::new(),
+            others: BTreeSet::new(),
             complete: true,
             visits: 0,
         };
@@ -202,6 +206,9 @@ pub struct Review {
     /// Replies not mated within the target length, by index and move.
     /// A futile block is listed too: see [`outlasts`].
     pub overruns: Vec<Overrun>,
+    /// Only from the exact search: how the target compares with the least
+    /// length, and the checks beside the seed that may still mate as soon.
+    pub attack: Option<(crate::exact::Target, usize)>,
 }
 
 /// Next outstanding decision on a specific history, not a proven bound.
@@ -420,6 +427,7 @@ pub fn review(
         .map(|(_, l)| l)
         .collect();
     Ok(Review {
+        attack: None,
         pvs: seed.set,
         pending,
         scan_complete,
@@ -464,10 +472,18 @@ pub fn review_exact(
         }
     }
     let spare = budget.saturating_sub(found.nodes).max(budget / 4);
-    for mut j in judge(root, seed, &longer, spare, exact.policy())? {
-        j.outlasts = Some(true);
-        judged.push(j);
-    }
+    let excess = exact.excess(root, &line.moves, &longer, spare);
+    judged.extend(
+        longer
+            .iter()
+            .zip(excess)
+            .map(|(&fork, (longer, visits))| Judged {
+                fork,
+                outlasts: Some(true),
+                longer,
+                visits,
+            }),
+    );
     let unfinished: Vec<_> = found
         .open
         .iter()
@@ -477,11 +493,13 @@ pub fn review_exact(
     let review = Review {
         pvs: Pvs {
             plies,
+            others: &found.others - &found.lines,
             lines: found.lines,
             complete: unfinished.is_empty(),
             visits: found.nodes,
         },
-        pending: BTreeSet::new(),
+        pending: found.pending,
+        attack: Some((found.target, found.open_checks)),
         scan_complete: None,
         rounds: found.rounds,
         unresolved: unfinished.len(),
