@@ -18,7 +18,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod common;
@@ -270,6 +270,7 @@ fn compare(b: &Board, policy: Profile, max: u16) -> bool {
         assert_eq!(found.others, others, "{policy:?} {sfen}");
         OTHERS.fetch_add(u32::from(!others.is_empty()), Relaxed);
         cut_off(b, policy, line, &want, &others);
+        out_of_time(b, policy, line, &want, &others);
         assert!(found.replies.iter().all(|r| r.2 != Reply::Longer));
         one_line_for_each_defence(found.lines);
     }
@@ -321,6 +322,34 @@ fn cut_off(
         } else {
             CUT.fetch_add(1, Relaxed);
         }
+    }
+}
+
+// A search that is out of time stops, whatever nodes are left.
+fn out_of_time(
+    b: &Board,
+    policy: Profile,
+    line: &[Move],
+    want: &BTreeSet<Vec<String>>,
+    others: &BTreeSet<Vec<String>>,
+) {
+    for time in [0, 20, 200] {
+        let started = Instant::now();
+        let mut e = Exact::new(b, policy, 1);
+        e.allow(u64::MAX, Some(started + Duration::from_micros(time)));
+        let found = e.variations(b, line, u64::MAX);
+        assert!(found.lines.is_subset(want) && found.others.is_subset(others));
+        if time == 0 && line.len() > 1 {
+            assert!(!found.open.is_empty() && found.lines.is_empty());
+        }
+        let n = line.len() as u16;
+        e.outlasted(b, line, u64::MAX);
+        e.excess(b, line, &found.open, u64::MAX);
+        e.line(b, n, line, u64::MAX);
+        e.conceded(b, n + 2, line, u64::MAX);
+        e.defended(b, line, u64::MAX);
+        e.usual(b, line, u64::MAX);
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
 

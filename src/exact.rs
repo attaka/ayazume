@@ -354,7 +354,13 @@ impl Exact {
     }
 
     fn over(&self) -> bool {
-        self.nodes >= self.budget || self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.past(self.budget)
+    }
+
+    // A search that is out of time spends no more nodes, so a loop must not
+    // go by these alone.
+    fn past(&self, end: u64) -> bool {
+        self.nodes >= end || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     fn known(&self, b: &Board, m: Move, h: u16) -> Option<bool> {
@@ -928,7 +934,7 @@ impl Exact {
         let mut probe = 20_000;
         let mut found = None;
         // Moves left open by a small probe may hide the only clean line.
-        while self.nodes < end && probe <= nodes {
+        while !self.past(end) && probe <= nodes {
             let mut line = vec![];
             self.path.clear();
             self.budget = end;
@@ -942,7 +948,7 @@ impl Exact {
                 continue;
             }
             // All lines found so far were too slow.
-            if self.nodes < end {
+            if !self.past(end) {
                 found = None;
             }
             probe *= 5;
@@ -1002,7 +1008,7 @@ impl Exact {
         let mut line = vec![];
         let mut found = false;
         // Moves left open by a small probe may hide the only line.
-        while !found && self.nodes < end && probe <= nodes {
+        while !found && !self.past(end) && probe <= nodes {
             let mut dead = Default::default();
             line.clear();
             found = self.concede(&mut root.clone(), h, hint, probe, &mut line, &mut dead);
@@ -1671,9 +1677,9 @@ impl Exact {
         let end = budget.min(self.nodes.saturating_add(nodes));
         let mut out = vec![(None, 0); forks.len()];
         let mut share = 4096;
-        while self.nodes < end && out.iter().any(|x| x.0.is_none()) {
+        while !self.past(end) && out.iter().any(|x| x.0.is_none()) {
             for (&(i, m), (known, used)) in forks.iter().zip(&mut out) {
-                if known.is_some() || self.nodes >= end {
+                if known.is_some() || self.past(end) {
                     continue;
                 }
                 let before = self.nodes;
@@ -1751,7 +1757,7 @@ impl Exact {
         // Too much for the short questions of a settled line.
         const MANY_NODES: u64 = 3_000_000;
         let mut late = nodes >= MANY_NODES;
-        while !todo.is_empty() && self.nodes < end {
+        while !todo.is_empty() && !self.past(end) {
             if late && self.nodes - start >= nodes / 2 {
                 late = false;
                 let stuck = |x: &&(usize, Move, Inspection)| x.2 == Inspection::Prove;
@@ -1766,7 +1772,7 @@ impl Exact {
             out.rounds = out.rounds.saturating_add(1);
             let mut open = vec![];
             for (i, m, mut stage) in todo {
-                if self.nodes >= end {
+                if self.past(end) {
                     open.push((i, m, stage));
                     continue;
                 }
@@ -1916,7 +1922,7 @@ impl Exact {
             }
         }
         let mut share = 1024;
-        while !open.is_empty() && self.nodes < end {
+        while !open.is_empty() && !self.past(end) {
             open.retain(|&(i, m)| {
                 self.path.clear();
                 self.budget = end.min(self.nodes.saturating_add(share));
