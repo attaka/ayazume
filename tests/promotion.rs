@@ -44,6 +44,19 @@ fn terminal_choice_is_separate_from_defence_lines() {
     let base = run(&[]);
     let extended = run(&["--promotion-lines"]);
     assert!(extended.starts_with(&base));
+    let field = |key: &str| -> u64 {
+        extended
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(key))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert_eq!(field("promotion_nodes="), 100);
+    assert_eq!(
+        field("total_with_promotions="),
+        field("total_review_nodes=") + 100
+    );
     assert!(!base.contains("attack-line"));
     // A terminal promotion is a valid candidate, but 100 nodes cannot
     // certify the earlier defences of this 21-ply line.

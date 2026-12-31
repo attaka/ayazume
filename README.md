@@ -142,6 +142,8 @@ target/release/ayazume '8k/9/9/7SB/9/9/9/9/9 b 2S 1' --pvs-from 'S*1b 1a1b 1d2c+
 `attack-seed` ごとに、続く `attack-line` がその代表と同手数・駒余りなしの候補。追加の探索枠は合計で最大 `--nodes` を各代表に均等配分する。`complete` はその代表の玉方分岐についての判定。攻方の網羅性や全応手への勝ち、最短性を保証しない。元の `pvs-line` と件数は変えない。
 
 
+列挙の末尾に出る `total_review_nodes` は、`pvs_nodes`（基準手順の列挙）と `overrun_nodes`（長い変化の追加判定）の合計。`--promotion-lines` を指定すると、追加列挙の `promotion_nodes` と、それを加えた `total_with_promotions` も表示する。各段階に別枠があるため合計は `--nodes` を超えうる。主探索と代表手順の取得は集計の対象外。
+
 `pvs-line`・`pvs-twin`・`pvs-other` ごとに1手順を出力する。変同探索には別枠で `--nodes` を使い、末尾に近い分岐から調べる。Complete はすべての分岐を確認済み。Incomplete は予算切れで、検査済みの基準手順と列挙し終えた分岐のうち条件に合うものだけを返す。未完の集合に作意が見当たらなくても、不一致とは確定できない。基準候補なし・長さ上限超過は Unknown。
 
 ## 玉方の応手を比較する
