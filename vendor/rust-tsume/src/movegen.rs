@@ -1205,7 +1205,7 @@ pub fn count_evasions(board: &Board) -> (u32, u32) {
 
 /// What the checks of one attacker node have in common. With it the replies
 /// to a check are counted without playing it.
-pub(crate) struct CheckView {
+pub struct CheckView {
     ksq: Square,
     /// The attacker's attacks.
     around: Around,
@@ -1219,7 +1219,7 @@ pub(crate) struct CheckView {
 impl CheckView {
     /// `None` if the board has another king too or none, or if the king is
     /// in check already.
-    pub(crate) fn new(board: &Board) -> Option<Self> {
+    pub fn new(board: &Board) -> Option<Self> {
         let us = board.turn;
         let ksq = board.king_sq(us.opp())?;
         if board.king_sq(us).is_some() {
@@ -1250,7 +1250,7 @@ impl CheckView {
     /// For the check `mv`: [`count_evasions`] of the position after it, and
     /// whether the checking side has as many pieces at its destination as the
     /// other one, not counting the piece that moved.
-    pub(crate) fn replies(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
+    pub fn replies(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
         let t = bb_tables();
         let us = board.turn;
         let them = us.opp();

@@ -9,7 +9,7 @@ use rust_tsume::{
     board::{file_of, make_sq, rank_of, MoveUndo, Square},
     movegen::{
         attackers_of, captures_on, checking_moves_into, count_evasions, evasion_moves_into,
-        in_check, is_attacked,
+        in_check, is_attacked, CheckView,
     },
     piece::PieceKind,
     proof::{ProofDag, ProofDagNode, ProofId},
@@ -143,12 +143,33 @@ pub enum Reply {
     Longer,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Inspection {
+    Shorten,
+    Prove,
+    Block,
+    Surplus,
+    Collect,
+}
+
+impl Inspection {
+    fn first(h: u16) -> Self {
+        if h > 2 {
+            Self::Shorten
+        } else {
+            Self::Prove
+        }
+    }
+}
+
 /// Result of [`Exact::variations`]. Replies are zero-based offsets.
 #[derive(Default, Debug)]
 pub struct Variations {
     pub lines: std::collections::BTreeSet<Vec<String>>,
     pub replies: Vec<(usize, Move, Reply)>,
     pub open: Vec<(usize, Move)>,
+    /// Last incomplete operation for each entry of open, in the same order.
+    pub stages: Vec<Inspection>,
     pub rounds: u8,
     pub nodes: u64,
 }
@@ -1021,15 +1042,18 @@ impl Exact {
     }
 
     // The first question about a reply that is still open.
-    fn settle(&mut self, b: &mut Board, m: Move, h: u16) -> Step<Reply> {
+    fn settle(&mut self, b: &mut Board, m: Move, h: u16, stage: &mut Inspection) -> Step<Reply> {
+        *stage = Inspection::first(h);
         if h > 2 && self.after(b, m, |s, b| Ok(s.prove(b, h - 2)?.pn == 0))? {
             let mut child = b.apply(m);
             let n = self.longest(&mut child, h - 2, &mut FastMap::default());
             return Ok(Reply::Shorter(n));
         }
+        *stage = Inspection::Prove;
         if self.after(b, m, |s, b| Ok(s.prove(b, h)?.pn == 0))? {
             return Ok(Reply::Equal);
         }
+        *stage = Inspection::Block;
         Ok(if self.answered(b, m, h + 1)? {
             Reply::Futile
         } else {
@@ -1237,7 +1261,7 @@ impl Exact {
             real.extend(blocks);
             for m in real {
                 if m != line[i] && !boards[..=i].contains(&boards[i].apply(m)) {
-                    todo.push((i, m));
+                    todo.push((i, m, Inspection::first(plies - i as u16 - 1)));
                 }
             }
         }
@@ -1248,20 +1272,22 @@ impl Exact {
         while !todo.is_empty() && self.nodes < end {
             out.rounds = out.rounds.saturating_add(1);
             let mut open = vec![];
-            for (i, m) in todo {
+            for (i, m, mut stage) in todo {
                 if self.nodes >= end {
-                    open.push((i, m));
+                    open.push((i, m, stage));
                     continue;
                 }
                 self.path.clear();
                 self.budget = end.min(self.nodes.saturating_add(share));
                 let h = plies - i as u16 - 1;
-                match self.settle(&mut boards[i].clone(), m, h) {
+                match self.settle(&mut boards[i].clone(), m, h, &mut stage) {
                     Ok(Reply::Equal) => {
                         let mut prefix = line[..i].to_vec();
                         prefix.push(m);
                         let mut b = boards[i].apply(m);
+                        stage = Inspection::Surplus;
                         let r = self.spares(&mut b, h).and_then(|spares| {
+                            stage = Inspection::Collect;
                             Ok(!spares
                                 && self.gather(
                                     &mut b,
@@ -1273,21 +1299,59 @@ impl Exact {
                                 )?)
                         });
                         if r.is_err() {
-                            open.push((i, m));
+                            open.push((i, m, stage));
                         }
                     }
                     Ok(reply) => out.replies.push((i, m, reply)),
-                    Err(Stop) => open.push((i, m)),
+                    Err(Stop) => open.push((i, m, stage)),
                 }
             }
             todo = open;
             share = share.saturating_mul(2);
         }
+        self.budget = end;
+        if let Some((i, stage)) = self.check_prefix(&boards, line, &mut out.lines) {
+            todo.push((i, line[i], stage));
+        }
         self.path.clear();
         self.budget = budget;
-        out.open = todo;
+        (out.open, out.stages) = todo.into_iter().map(|(i, m, s)| ((i, m), s)).unzip();
         out.nodes = self.nodes - start;
         out
+    }
+
+    pub(crate) fn check_prefix(
+        &mut self,
+        boards: &[Board],
+        line: &[Move],
+        lines: &mut std::collections::BTreeSet<Vec<String>>,
+    ) -> Option<(usize, Inspection)> {
+        // A replay certifies only the moves made. A forced spare or shorter
+        // win after a seed reply also invalidates later forks sharing it.
+        let seed: Vec<_> = line.iter().map(Move::to_usi).collect();
+        let plies = line.len() as u16;
+        for i in (1..line.len()).step_by(2) {
+            if !lines.iter().any(|l| l.starts_with(&seed[..=i])) {
+                break;
+            }
+            let h = plies - i as u16 - 1;
+            let mut stage = Inspection::first(h);
+            self.path.clear();
+            let checked = if self.nodes >= self.budget {
+                Err(Stop)
+            } else {
+                self.settle(&mut boards[i].clone(), line[i], h, &mut stage)
+                    .and_then(|reply| {
+                        stage = Inspection::Surplus;
+                        Ok(reply == Reply::Equal && !self.spares(&mut boards[i + 1].clone(), h)?)
+                    })
+            };
+            if !matches!(checked, Ok(true)) {
+                lines.retain(|l| !l.starts_with(&seed[..=i]));
+                return checked.is_err().then_some((i, stage));
+            }
+        }
+        None
     }
 
     fn tick(&mut self) -> Step<()> {
@@ -1654,7 +1718,16 @@ impl Exact {
         }
         if h == 1 {
             let mut res = LOST;
+            // A flight or capture rules out mate even under the block
+            // conventions. Only the remaining checks need a child position.
+            let view = CheckView::new(b);
             for &m in &moves {
+                if let Some(v) = &view {
+                    let ((real, _), _) = v.replies(b, m);
+                    if real > 0 {
+                        continue;
+                    }
+                }
                 let undo = b.make_move(m);
                 let won = self.finished(b);
                 b.unmake_move(m, undo);
@@ -1687,6 +1760,11 @@ impl Exact {
             c.res = self
                 .look(c.key, h - 1)
                 .unwrap_or_else(|| self.guess(b, c.mv, c.key));
+            if c.res.pn == 0 {
+                let win = c.res;
+                self.children.push(kids);
+                return Ok(win);
+            }
         }
         let res = loop {
             let (mut best, mut second) = (None::<usize>, INF);

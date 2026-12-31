@@ -31,7 +31,7 @@ pub fn keeps(all: &Lines, start: &[String]) -> bool {
 }
 
 /// The clean lines that leave `seed` with a reply, if at all, and in which no
-/// reply from there on lets the attacker keep a piece.
+/// reply anywhere lets the attacker keep a piece.
 #[allow(dead_code)]
 pub fn variations(all: &Lines, seed: &[String]) -> BTreeSet<Vec<String>> {
     let mut known = HashMap::new();
@@ -41,7 +41,7 @@ pub fn variations(all: &Lines, seed: &[String]) -> BTreeSet<Vec<String>> {
             let first = first.unwrap_or(line.len().min(seed.len()));
             *left == 0
                 && first % 2 == 1
-                && (first..line.len()).step_by(2).all(|i| {
+                && (1..line.len()).step_by(2).all(|i| {
                     !*known
                         .entry(line[..=i].to_vec())
                         .or_insert_with(|| keeps(all, &line[..=i]))

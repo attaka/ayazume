@@ -45,7 +45,28 @@ fn terminal_choice_is_separate_from_defence_lines() {
     let extended = run(&["--promotion-lines"]);
     assert!(extended.starts_with(&base));
     assert!(!base.contains("attack-line"));
-    assert!(extended.lines().any(|l| l == format!("attack-line {pv}+")));
+    // A terminal promotion is a valid candidate, but 100 nodes cannot
+    // certify the earlier defences of this 21-ply line.
+    assert!(extended.contains(&format!("attack-seed complete=false nodes=100 usi={pv}+")));
+    assert!(!extended.contains("attack-line "));
+
+    let mate = std::process::Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args([
+            "7lk/9/6R2/6N2/9/9/9/9/9 b - 1",
+            "--explicit",
+            "--pvs-from",
+            "3c1c",
+            "--promotion-lines",
+            "--nodes",
+            "100",
+        ])
+        .output()
+        .unwrap();
+    assert!(mate.status.success());
+    let lines = String::from_utf8(mate.stdout).unwrap();
+    assert!(lines.contains("pvs-line 3c1c\n"));
+    assert!(lines.contains("attack-line 3c1c+\n"));
+    assert!(!lines.contains("pvs-line 3c1c+"));
 }
 
 #[test]

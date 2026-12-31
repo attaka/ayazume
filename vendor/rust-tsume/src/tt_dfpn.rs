@@ -1728,6 +1728,7 @@ pub struct TtSolver {
     /// (Issue #25, configuration DA) verified it; `RT_AGG_MAXCOUNT=0`
     /// (or `false`) restores the classical sum.
     agg_maxcount: bool,
+    pub(crate) wide_retry: bool,
     use_tca: bool,
     visit_budget: u64,
     max_search_depth: usize,
@@ -1790,6 +1791,7 @@ impl TtSolver {
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
+            wide_retry: false,
             agg_maxcount: env_flag_default_on("RT_AGG_MAXCOUNT"),
             use_tca: env_flag_default_on("RT_TCA"),
             visit_budget: 100_000_000,
@@ -2730,6 +2732,20 @@ impl TtSolver {
                 .filter(|look| look.pn > 0)
                 .map(|look| (u32::from(look.pn), u32::from(look.dn)));
             let made = self.value_child(board, first + i, child_is_or, recalled, &mut view, seen);
+            // A path-independent escape settles AND. At OR the choice
+            // must still favour the shortest proof: only mate on this
+            // move cannot be improved by a later sibling.
+            let c = &self.child_arena[first + i];
+            if c.anchor == FREE
+                && if child_is_or {
+                    c.dn == 0
+                } else {
+                    c.pn == 0 && c.win.plies_with(c.atk_bits) == 0
+                }
+            {
+                self.child_arena.truncate(first + i + 1);
+                return;
+            }
             if let (Some((slot, n)), Some((pn, dn))) = (at, made) {
                 if let (Ok(pn), Ok(dn)) = (u8::try_from(pn), u8::try_from(dn)) {
                     let look = &mut self.recent[slot].looks[n];
@@ -3742,16 +3758,23 @@ impl TtSolver {
                         th.saturating_sub(UNIT * mc_k.saturating_sub(1))
                     }
                 };
+                // A retry may spend longer on the best child before
+                // switching to its runner-up. Keep cycle and root limits.
+                let margin = if self.wide_retry {
+                    (UNIT / 2).max(second_val / 4)
+                } else {
+                    step(second_val)
+                };
                 let (thpn_c, thdn_c) = if is_or {
                     let left = if thpn >= INF { INF } else { thpn - fee };
                     (
-                        left.min(sat_add(second_val, step(second_val))),
+                        left.min(sat_add(second_val, margin)),
                         share(thdn, dn_n, b.dn),
                     )
                 } else {
                     (
                         share(thpn, pn_n, b.pn),
-                        thdn.min(sat_add(second_val, step(second_val))),
+                        thdn.min(sat_add(second_val, margin)),
                     )
                 };
                 if self.agg_maxcount {
@@ -4495,6 +4518,52 @@ mod tests {
         engine.fee_after = 0;
         assert_eq!(engine.solve(&board).verdict, TtRawVerdict::Mate);
         assert!(engine.max_depth < 400, "{}", engine.max_depth);
+    }
+
+    #[test]
+    fn child_scan_stops_only_when_a_shorter_proof_is_impossible() {
+        let mut board = Board::from_sfen("4k4/9/4P4/9/9/9/9/9/9 b G 1").unwrap();
+        let mut engine = TtSolver::with_clusters_for_test(64);
+        let mate = Move::from_usi("G*5b").unwrap();
+        let other = Move::from_usi("G*4a").unwrap();
+        assert!(is_mated(&board.apply(mate)));
+        let (atk, def) = engine.packed_hands(&board);
+        let child = board.apply(other);
+        // The first cached proof still needs two more plies.
+        engine.store_proof(
+            &child,
+            false,
+            Win {
+                hands: engine.packed_hands(&child),
+                plies: Plies::before(1),
+                ..Win::default()
+            },
+            None,
+            1,
+        );
+        engine.init_children(
+            &mut board,
+            &[other, mate],
+            false,
+            atk,
+            def,
+            &Recalled::default(),
+            None,
+        );
+        assert_eq!(engine.child_arena.len(), 2);
+        assert_eq!(engine.child_arena[0].pn, 0);
+        assert_eq!(engine.child_arena[1].pn, 0);
+        engine.child_arena.clear();
+        engine.init_children(
+            &mut board,
+            &[mate, other],
+            false,
+            atk,
+            def,
+            &Recalled::default(),
+            None,
+        );
+        assert_eq!(engine.child_arena.len(), 1);
     }
 
     #[test]
