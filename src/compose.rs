@@ -557,6 +557,7 @@ pub fn settle(
     const LINE_NODES: u64 = 50_000_000;
     const PROMOTE_NODES: u64 = 300_000;
     const OUTLAST_NODES: u64 = 1_000_000;
+    const DEFEND_NODES: u64 = 4_000_000;
     let before = exact.nodes;
     let old: Vec<Move> = proposal.as_ref().map_or(vec![], |p| p.line.clone());
     let time = Duration::from_millis(ms.into());
@@ -590,10 +591,21 @@ pub fn settle(
         .map(|line| {
             let usual = exact.usual(root, &line, PROMOTE_NODES);
             // Not every promotion is proven there.
-            if usual != line && outlasted(exact, &usual) && !outlasted(exact, &line) {
+            let line = if usual != line && outlasted(exact, &usual) && !outlasted(exact, &line) {
                 line
             } else {
                 usual
+            };
+            let defended = exact.defended(root, &line, DEFEND_NODES);
+            if defended == line {
+                return line;
+            }
+            // The new replies are followed by any of the equal checks.
+            let usual = exact.usual(root, &defended, PROMOTE_NODES);
+            if exact.defended(root, &usual, DEFEND_NODES) == usual && !outlasted(exact, &usual) {
+                usual
+            } else {
+                defended
             }
         });
     let mut replaced = false;

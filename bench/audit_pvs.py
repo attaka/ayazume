@@ -30,9 +30,14 @@ def first_difference(left, right):
 
 
 def score(output, pv, ref):
-    header = re.search(r'^pvs=(Complete|Incomplete) target_plies=(\d+) count=(\d+) ', output, re.M)
-    lines = set(re.findall(r'^pvs-line (.+)$', output, re.M))
-    if (not header or int(header[2]) != len(pv) or len(lines) != int(header[3])
+    header = re.search(r'^pvs=(Complete|Incomplete) target_plies=(\d+) count=(\d+) (?:twins=(\d+) )?',
+                       output, re.M)
+    count = len(set(re.findall(r'^pvs-line (.+)$', output, re.M)))
+    twins = set(re.findall(r'^pvs-twin (.+)$', output, re.M))
+    # The reference may take another of the equal attacks in a variation.
+    lines = twins.union(re.findall(r'^pvs-line (.+)$', output, re.M))
+    if (not header or int(header[2]) != len(pv) or count != int(header[3])
+            or len(twins) != int(header[4] or 0) or len(lines) != count + len(twins)
             or any(len(line.split()) != len(pv) for line in lines)):
         raise ValueError('inconsistent PV enumeration')
     for line in sorted(lines):
@@ -79,7 +84,8 @@ def score(output, pv, ref):
     stage, limit = next(((s, n) for i, m, s, n in forks
                          if side == 'Defender' and int(i) == first + 1
                          and reference_move == m), ('', ''))
-    return dict(status=status, enumeration=header[1], count=len(lines), unresolved=unresolved,
+    return dict(status=status, enumeration=header[1], count=count, twins=len(twins),
+                unresolved=unresolved,
                 divergence='' if first is None else first + 1, stage=stage, total_limit=limit,
                 divergence_side=side, pv_move=pv_move, reference_move=reference_move,
                 total_upper=upper,

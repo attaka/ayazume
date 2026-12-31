@@ -35,6 +35,17 @@ class AuditTest(TestCase):
         output = output.replace('8a7a+ 3e7a', '8a7a 3e7a+')
         self.assertEqual(score(output, pv, defender_alt)['status'], 'Included')
 
+    def test_other_attacks_in_a_variation_are_counted_apart(self):
+        pv = 'a b c d e'.split()
+        twin = 'a x g d e'.split()
+        output = ('pvs=Complete target_plies=5 count=2 twins=1 pvs_nodes=20\n'
+                  'pvs-line a b c d e\npvs-line a x c d e\npvs-twin a x g d e\n'
+                  'unresolved_forks=0\n')
+        r = score(output, pv, twin)
+        self.assertEqual((r['status'], r['count'], r['twins']), ('Included', 2, 1))
+        with self.assertRaisesRegex(ValueError, 'inconsistent PV'):
+            score(output.replace('twins=1', 'twins=0'), pv, twin)
+
     def test_first_difference_diagnostics_are_specific_to_the_reply_and_ply(self):
         pv = 'a b c d e'.split()
         output = ('pvs=Incomplete target_plies=5 count=1 pvs_nodes=20\n'

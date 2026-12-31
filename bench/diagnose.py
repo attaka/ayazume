@@ -44,10 +44,12 @@ def measure(binary, sfen, seed, nodes, mid, level=0):
         cmd.extend(['--level', str(level)])
     header, *rows = subprocess.check_output(cmd, text=True).splitlines()
     meta = dict(re.findall(r'(\w+)=(\w+)', header))
-    lines = [s.split()[1:] for s in rows if s.startswith('pvs-line ')]
-    if meta['pvs'] not in ('Complete', 'Incomplete') or len(lines) != int(meta['count']):
+    lines, twins = ([s.split()[1:] for s in rows if s.startswith(kind)]
+                    for kind in ('pvs-line ', 'pvs-twin '))
+    if (meta['pvs'] not in ('Complete', 'Incomplete') or len(lines) != int(meta['count'])
+            or len(twins) != int(meta.get('twins', 0))):
         raise ValueError(header)
-    return lines, meta['pvs'] == 'Complete', int(meta['pvs_nodes'])
+    return lines, twins, meta['pvs'] == 'Complete', int(meta['pvs_nodes'])
 
 
 def main():
@@ -64,7 +66,7 @@ def main():
             print(json.dumps(dict(id=key, reason='missing')))
             continue
         sfen = row['sfen']
-        lines, complete, nodes = measure(RELEASE / 'ayazume', sfen, seed, args.nodes, not args.tail, args.level)
+        lines, twins, complete, nodes = measure(RELEASE / 'ayazume', sfen, seed, args.nodes, not args.tail, args.level)
         start, ref = refs[key]
 
         def replay(board, moves):
@@ -74,9 +76,9 @@ def main():
         frames, other = replay(sfen, seed), replay(start, ref)
         if frames[0] != other[0]:
             raise ValueError(f'{key}: different initial positions')
-        result = diagnose(seed, ref, lines, complete, frames, other)
+        result = diagnose(seed, ref, lines + twins, complete, frames, other)
         result.update(id=key, plies=len(seed), reference_plies=len(ref),
-                      count=len(lines), complete=complete, nodes=nodes,
+                      count=len(lines), twins=len(twins), complete=complete, nodes=nodes,
                       profile='TailV1' if args.tail else 'MidV1')
         if args.level:
             result['level'] = args.level

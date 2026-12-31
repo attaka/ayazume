@@ -166,6 +166,8 @@ pub struct Exact {
     pub nodes: u64,
     path: Vec<(Key, u16)>,
     tails: FastMap<u64, bool>,
+    /// Answers of [`Exact::spares`] by position and length.
+    spared: FastMap<u64, bool>,
     /// Lengths taken over from a strict mate, for when the table drops them.
     learned: FastMap<Key, u16>,
     children: Vec<Vec<Child>>,
@@ -188,6 +190,7 @@ impl Exact {
             nodes: 0,
             path: vec![],
             tails: FastMap::default(),
+            spared: FastMap::default(),
             learned: FastMap::default(),
             children: vec![],
             moves: vec![],
@@ -725,6 +728,63 @@ impl Exact {
         line
     }
 
+    /// The line with each reply that lets the attacker keep a piece in time
+    /// replaced by one of the same length that does not, if there is one.
+    /// Late replies first, as they cost the least. The first one that is still
+    /// open after `nodes` ends the check, and so do four times as many in all.
+    pub fn defended(&mut self, root: &Board, line: &[Move], nodes: u64) -> Vec<Move> {
+        let mut line = line.to_vec();
+        let mut boards = vec![root.clone()];
+        for &m in &line {
+            boards.push(boards[boards.len() - 1].apply(m));
+        }
+        let budget = self.budget;
+        let end = budget.min(self.nodes.saturating_add(nodes.saturating_mul(4)));
+        for i in (1..line.len()).step_by(2).rev() {
+            let h = (line.len() - i - 1) as u16;
+            self.path.clear();
+            self.budget = end.min(self.nodes.saturating_add(nodes));
+            match self.spares(&mut boards[i + 1].clone(), h) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(Stop) => break,
+            }
+            for m in self.moves_from(&boards[i]) {
+                let mut child = boards[i].apply(m);
+                if m == line[i] || boards[..=i].contains(&child) {
+                    continue;
+                }
+                self.path.clear();
+                self.budget = end.min(self.nodes.saturating_add(nodes));
+                let mut tail = Default::default();
+                let found = self
+                    .prove(&mut child, h)
+                    .and_then(|r| Ok(r.pn == 0 && !self.spares(&mut child, h)?))
+                    .and_then(|found| {
+                        let (mut prefix, mut barren) = (vec![], Default::default());
+                        Ok(found
+                            && self.gather(
+                                &mut child,
+                                h,
+                                &mut prefix,
+                                &mut barren,
+                                1,
+                                &mut tail,
+                            )?)
+                    });
+                if let (Ok(true), Some(tail)) = (found, tail.first()) {
+                    line.truncate(i);
+                    line.push(m);
+                    line.extend(tail.iter().filter_map(|m| Move::from_usi(m)));
+                    break;
+                }
+            }
+        }
+        self.path.clear();
+        self.budget = budget;
+        line
+    }
+
     // The checks to be preferred to m if they are as good, best first. A
     // piece that slides goes no farther than it has to.
     fn twins(&self, b: &Board, m: Move) -> Vec<Move> {
@@ -966,14 +1026,65 @@ impl Exact {
         }
     }
 
-    // All optimal lines from b, mated in exactly h plies. Each line is
-    // complete by itself, so an interrupted call leaves valid lines.
+    // Given a mate within h: can the attacker mate sooner or keep a piece in
+    // hand, whatever the defender does? A reply that allows this is no
+    // variation, even if other attacks would leave nothing.
+    fn spares(&mut self, b: &mut Board, h: u16) -> Step<bool> {
+        const KEPT: usize = 1 << 22;
+        self.tick()?;
+        if h == 0 {
+            return Ok(b.hand(self.attacker).iter().any(|&n| n > 0));
+        }
+        let key = b.hash ^ u64::from(h);
+        if let Some(&known) = self.spared.get(&key) {
+            return Ok(known);
+        }
+        let attack = b.turn == self.attacker;
+        let mut result = h > 1 && self.prove(b, h - 2)?.pn == 0;
+        if !result {
+            result = !attack;
+            for m in self.moves_from(b) {
+                let spares = self.after(b, m, |s, b| {
+                    // For the defender this is a block that the profile skips.
+                    Ok(if s.prove(b, h - 1)?.pn == 0 {
+                        Some(s.spares(b, h - 1)?)
+                    } else {
+                        None
+                    })
+                })?;
+                if spares == Some(attack) {
+                    result = attack;
+                    break;
+                }
+            }
+        }
+        if self.spared.len() >= KEPT {
+            self.spared.clear();
+        }
+        self.spared.insert(key, result);
+        Ok(result)
+    }
+
+    fn moves_from(&self, b: &Board) -> Vec<Move> {
+        if b.turn == self.attacker {
+            return self.checks(b);
+        }
+        let (mut moves, mut blocks) = (vec![], vec![]);
+        evasion_moves_into(b, &mut moves, &mut blocks);
+        moves.append(&mut blocks);
+        moves
+    }
+
+    // The clean lines from b, mated in exactly h plies, in which no reply
+    // lets the attacker keep a piece. Each line is complete by itself, so an
+    // interrupted call leaves valid lines. Stops once out holds `most`.
     fn gather(
         &mut self,
         b: &mut Board,
         h: u16,
         prefix: &mut Vec<Move>,
         barren: &mut std::collections::HashSet<(u64, u16)>,
+        most: usize,
         out: &mut std::collections::BTreeSet<Vec<String>>,
     ) -> Step<bool> {
         self.tick()?;
@@ -989,21 +1100,16 @@ impl Exact {
         }
         // The size of out does not tell: an earlier try may have left lines.
         let (mut any, attack) = (false, b.turn == self.attacker);
-        let mut moves = vec![];
-        if attack {
-            checking_moves_into(b, &mut moves);
-        } else {
-            let mut blocks = vec![];
-            evasion_moves_into(b, &mut moves, &mut blocks);
-            moves.extend(blocks);
-        }
-        for m in moves {
+        for m in self.moves_from(b) {
+            if out.len() >= most {
+                break;
+            }
             let kept = self.after(b, m, |s, b| {
-                Ok(s.prove(b, h - 1)?.pn == 0 && (attack || h < 3 || s.prove(b, h - 3)?.pn != 0))
+                Ok(s.prove(b, h - 1)?.pn == 0 && (attack || !s.spares(b, h - 1)?))
             })?;
             if kept {
                 prefix.push(m);
-                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, out))?;
+                any |= self.after(b, m, |s, b| s.gather(b, h - 1, prefix, barren, most, out))?;
                 prefix.pop();
             }
         }
@@ -1013,7 +1119,8 @@ impl Exact {
         Ok(any)
     }
 
-    /// Every clean line of exactly h plies, or None if the limits run out.
+    /// Every clean line of exactly h plies in which no reply lets the attacker
+    /// keep a piece. None if the limits run out.
     pub fn all(&mut self, root: &Board, h: u16) -> Option<std::collections::BTreeSet<Vec<String>>> {
         let mut out = Default::default();
         self.path.clear();
@@ -1022,6 +1129,7 @@ impl Exact {
             h,
             &mut vec![],
             &mut Default::default(),
+            usize::MAX,
             &mut out,
         )
         .ok()?;
@@ -1076,13 +1184,17 @@ impl Exact {
                         let mut prefix = line[..i].to_vec();
                         prefix.push(m);
                         let mut b = boards[i].apply(m);
-                        let r = self.gather(
-                            &mut b,
-                            h,
-                            &mut prefix,
-                            &mut Default::default(),
-                            &mut out.lines,
-                        );
+                        let r = self.spares(&mut b, h).and_then(|spares| {
+                            Ok(!spares
+                                && self.gather(
+                                    &mut b,
+                                    h,
+                                    &mut prefix,
+                                    &mut Default::default(),
+                                    usize::MAX,
+                                    &mut out.lines,
+                                )?)
+                        });
                         if r.is_err() {
                             open.push((i, m));
                         }
