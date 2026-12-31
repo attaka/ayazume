@@ -189,6 +189,10 @@ pub struct Effort {
     low: u16,
     share: u64,
     trail: Trail,
+    /// Return at a shorter length that rests on assumed ones, unless it is
+    /// the one put off.
+    pub pause: bool,
+    pub put_off: Option<u16>,
 }
 
 impl Default for Effort {
@@ -197,6 +201,8 @@ impl Default for Effort {
             low: 0,
             share: 50_000,
             trail: Trail::new(50_000),
+            pause: false,
+            put_off: None,
         }
     }
 }
@@ -281,6 +287,7 @@ pub struct Exact {
     /// left open for want of nodes.
     spared: FastMap<u64, bool>,
     unsettled: std::collections::HashSet<u64>,
+    glanced: std::collections::HashSet<(u64, u16)>,
     /// Lengths of known mates, for when the table drops them, and how many
     /// to keep at most.
     learned: FastMap<Key, (u16, Trust)>,
@@ -313,6 +320,7 @@ impl Exact {
             tails: FastMap::default(),
             spared: FastMap::default(),
             unsettled: Default::default(),
+            glanced: Default::default(),
             learned: FastMap::default(),
             room: (table_mb << 14).min(1 << 23),
             bold: false,
@@ -907,11 +915,19 @@ impl Exact {
         let budget = self.budget;
         let mut guess = Some(guess);
         let mut best = self.proven(self.key(root), upper);
-        let Effort { low, share, trail } = effort;
+        let (pause, put_off) = (effort.pause, effort.put_off);
+        let Effort {
+            low, share, trail, ..
+        } = effort;
         loop {
             // The largest k not reached with this share.
             let mut short = *low;
             self.budget = budget;
+            if let Some(n) =
+                best.filter(|n| pause && put_off != Some(*n) && !self.is_sure(root, *n))
+            {
+                return (Some(n), false);
+            }
             if let Some(n) = best {
                 match self.refine(root, n, 0, trail) {
                     Ok(n) => best = Some(n),
@@ -983,10 +999,8 @@ impl Exact {
     /// Prove a mate within h plies that was found with [`Exact::assume`]
     /// without assumed lengths. Proofs that used none stand as they are, so
     /// only the others are looked at, the last ones first. None if the limits
-    /// run out, and false if there is no such mate or its proof fell apart
-    /// and is not found again soon.
+    /// run out, and false if there is no such mate.
     pub fn confirm(&mut self, root: &Board, h: u16) -> Option<bool> {
-        const REPAIR: u64 = 200_000;
         const PATIENCE: u64 = 10_000;
         let budget = self.budget;
         let (mut share, mut force) = (2_000, false);
@@ -994,17 +1008,10 @@ impl Exact {
         let r = loop {
             self.assume(true);
             // Where a wrong length was taken back, look for another way.
-            self.budget = budget.min(self.nodes.saturating_add(REPAIR));
-            let found = self.within(root, h);
-            self.budget = budget;
-            match found {
+            match self.within(root, h) {
                 Ok(true) => {}
                 Ok(false) => break Some(false),
-                Err(Stop) if self.over() => break None,
-                Err(Stop) => {
-                    self.forget(root);
-                    break Some(false);
-                }
+                Err(Stop) => break None,
             }
             let mut doubts = Doubts::default();
             self.path.clear();
@@ -3077,7 +3084,7 @@ impl Exact {
         let Some(most) = self.assumed(b, real, h) else {
             return Ok(false);
         };
-        if need < 4 || self.bold || need > most {
+        if need < 4 || need > most {
             return Ok(need <= most);
         }
         // A reply lasts for n plies if it is not mated within n - 3 more.
@@ -3094,6 +3101,23 @@ impl Exact {
             }
         }
         order.sort_by_key(|x| std::cmp::Reverse(x.0));
+        if self.bold {
+            const KEPT: usize = 1 << 20;
+            const GLANCE: u64 = 100;
+            // One short look finds most of the lengths that are too long.
+            if self.glanced.len() >= KEPT {
+                self.glanced.clear();
+            }
+            if !self.glanced.insert((b.hash, need)) {
+                return Ok(true);
+            }
+            for (_, m) in order {
+                if self.tried(&b.apply(m), short, GLANCE)? != Some(true) {
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
         for (_, m) in order {
             let undo = b.make_move(m);
             let r = self.prove(b, short);
