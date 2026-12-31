@@ -127,18 +127,20 @@ def main():
             factor = min(i, 2) if args.diversify else 0
             tt_mb = args.tt_mb << factor
             eager = args.eager ^ (args.diversify and i % 2 == 1)
-            if i and args.retry_limit:
-                keys = keys[:args.retry_limit]
             if not keys:
                 break
+            # Only this wave is capped. Unattempted ids remain eligible.
+            limit = args.retry_limit if i and args.retry_limit else len(keys)
+            selected, deferred = keys[:limit], keys[limit:]
             current = []
-            for future in concurrent.futures.as_completed([pool.submit(measure, k, ms, tt_mb, eager) for k in keys]):
+            for future in concurrent.futures.as_completed([pool.submit(measure, k, ms, tt_mb, eager) for k in selected]):
                 row = future.result()
                 row['exact'] = bool(row['pv']) and row['pv'] == inputs[row['id']][1]
                 current.append(row)
                 print(ms, len(current), row['id'], row['stage'], row['reason'], flush=True)
             history.extend(sorted(current, key=lambda r: r['id']))
             keys = sorted(r['id'] for r in current if not r['pv'] and r['search'] != 'NoMate')
+            keys.extend(deferred)
             print(ms, Counter((r['stage'], r['reason']) for r in current), flush=True)
             (args.out/'summary.json').write_text(json.dumps(summarize(history), indent=2) + '\n')
             with (args.out/'attempts.csv').open('w', newline='') as f:
