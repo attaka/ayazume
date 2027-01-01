@@ -600,6 +600,15 @@ fn a_reply_that_can_leave_a_piece_is_no_variation() {
     assert_eq!(defended[..4], reference[..4]);
 }
 
+// Cold table, without a line or a prior proof to guide the checks.
+#[test]
+fn refute_seven_plies_on_z205_within_ten_thousand_nodes() {
+    let b = parse(Z205, false).unwrap();
+    let mut e = Exact::new(&b, Profile::MidV3, 16);
+    e.allow(10_000, None);
+    assert!(!e.within(&b, 7).unwrap());
+}
+
 #[test]
 fn a_small_budget_leaves_the_answer_open() {
     let b = parse(Z217, false).unwrap();

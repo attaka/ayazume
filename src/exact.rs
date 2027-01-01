@@ -2651,7 +2651,10 @@ impl Exact {
             }
             let c = kids[j];
             let np = tp.min(second.saturating_add(1 + second / 2));
-            let nd = if td >= INF { INF } else { td - dn + c.res.dn };
+            // The parent uses max(dn) + (count - 1), not a sum. A check
+            // below the maximum can catch up without raising the parent.
+            // Let it reach the actual cutoff before expanding us again.
+            let nd = if td >= INF { INF } else { td - (count - 1) };
             let undo = b.make_move(c.mv);
             let r = self.visit(b, c.key, h - 1, np, nd);
             b.unmake_move(c.mv, undo);
@@ -2774,7 +2777,14 @@ impl Exact {
                     let r = kids[i].res;
                     top = top.max(r.pn);
                     match best {
-                        Some(j) if kids[j].res.dn <= r.dn => second = second.min(r.dn),
+                        // At equal disproof cost, try the reply that looks
+                        // harder to mate first. Keep the tie in second.
+                        Some(j)
+                            if kids[j].res.dn < r.dn
+                                || (kids[j].res.dn == r.dn && kids[j].res.pn >= r.pn) =>
+                        {
+                            second = second.min(r.dn)
+                        }
                         _ => {
                             if let Some(j) = best {
                                 second = kids[j].res.dn;
