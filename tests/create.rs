@@ -456,10 +456,15 @@ fn a_sheet_holds_the_work_and_its_variations() {
         for t in &sheet.temptations {
             let b = w.at[t.ply].apply(t.check);
             assert!(!t.replies.is_empty());
+            // Three are enough.
+            let all = t.replies.len() < 3;
+            assert!(all || !t.sure);
             for reply in legal_moves(&b) {
                 let saves = judge.wins(&b.apply(reply)).map(|known| !known.0);
                 assert!(saves.is_some() || !t.sure);
-                assert_eq!(saves == Some(true), t.replies.contains(&reply));
+                if all || t.replies.contains(&reply) {
+                    assert_eq!(saves == Some(true), t.replies.contains(&reply));
+                }
             }
         }
     }
@@ -496,6 +501,19 @@ fn a_broken_work_is_mended() {
     }
 }
 
+#[test]
+fn mended_works_differ() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let w = sample(&mut judge, 0);
+    // With the gold moved away one change is not enough.
+    let d = Diagram::parse("5g3/7k1/6Nn1/5R1p1/8+R/9/9/1+B7/9 b - 1").unwrap();
+    let (found, _) = mend(&mut judge, &d, &w.line, 3, &mut Dice::new(1), None);
+    let all: BTreeSet<&Diagram> = found.iter().map(|x| &x.diagram).collect();
+    assert!(!found.is_empty());
+    assert_eq!(found.len(), all.len());
+    assert!(found.iter().all(|x| x.line == w.line));
+}
+
 fn ayazume(args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
         .args(args)
@@ -507,7 +525,7 @@ fn ayazume(args: &[&str]) -> String {
 
 #[test]
 fn the_same_seed_gives_the_same_works() {
-    let args = "create --steps 2000 --threads 2 --plies 3-9 --flaws --seed";
+    let args = "create --steps 4000 --threads 2 --plies 3-9 --flaws --seed";
     let run = |seed| {
         let args: Vec<&str> = args.split(' ').chain([seed]).collect();
         ayazume(&args)

@@ -9,7 +9,7 @@ impl Dice {
         Self(0x9E37_79B9_7F4A_7C15 ^ seed.wrapping_add(1).wrapping_mul(0x2545_F491_4F6C_DD1D) | 1)
     }
 
-    fn next(&mut self) -> u64 {
+    pub fn roll(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -18,7 +18,7 @@ impl Dice {
 
     /// Anything from 0 up to but not including `n`.
     pub fn below(&mut self, n: usize) -> usize {
-        ((self.next() >> 20) % n as u64) as usize
+        ((self.roll() >> 20) % n as u64) as usize
     }
 
     /// The list in random order, the heavier ones tending to come first: each

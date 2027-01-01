@@ -160,7 +160,8 @@ fn work_json(x: &Entry, flaws: &Flaws) -> String {
         format!(
             r#"{{"name":"{}","ply":{},"points":{:.2}}}"#,
             m.kind.name(),
-            m.ply + 1,
+            // What the final position shows goes with the last move.
+            (m.ply + 1).min(w.plies()),
             m.points
         )
     });
@@ -304,6 +305,8 @@ fn look(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
     let flaws = flaws.unwrap_or_default();
     let x = appraise(&mut judge, o.plan.aim, work, flaws.equal, Way::Given);
     if o.kif {
+        // Here a doubt costs no more than a remark.
+        judge.allow(SURE.0);
         let sheet = Sheet::new(&mut judge, &x.work);
         out.write_all(sheet.kif(&x.work, &x.charm).as_bytes())?;
         return Ok(());

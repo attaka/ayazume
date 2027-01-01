@@ -5,7 +5,7 @@ use super::{
     judge::{Judge, Keeps, Work},
 };
 use rust_tsume::board::Move;
-use std::time::Instant;
+use std::{collections::HashSet, time::Instant};
 
 const REACH: usize = 3;
 
@@ -31,6 +31,8 @@ pub fn mend(
 ) -> (Vec<Work>, Mending) {
     let mut count = Mending::default();
     let mut found = vec![];
+    // Two changes lead to the same diagram in either order.
+    let mut seen = HashSet::from([d.clone()]);
     // What mated in one diagram is tried first in the next ones.
     let mut cooks: Vec<(usize, Move)> = vec![];
     let mut spoiled = vec![d.clone()];
@@ -44,6 +46,9 @@ pub fn mend(
         while let Some(x) = dice.pick(&mut all) {
             if found.len() >= want || late() {
                 return (found, count);
+            }
+            if !seen.insert(x.clone()) {
+                continue;
             }
             count.tried += 1;
             match judge.keeps(&x, line, &cooks) {

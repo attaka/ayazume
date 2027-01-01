@@ -316,6 +316,25 @@ impl Diagram {
         for _ in 0..dice.below(4) {
             d.hand[HAND[dice.below(HAND.len())]] += 1;
         }
+        // Now and then what good themes need and chance seldom brings
+        // together: a pawn in hand with a piece that may decline to promote,
+        // or a check from afar.
+        let (kinds, squares, away): (&[usize], usize, usize) = match dice.below(6) {
+            0 => {
+                d.hand[0] = 1;
+                (&[5, 5, 5, 6, 6, 6, 3, 2], 45, 0)
+            }
+            1 => (&[1, 1, 5, 6, 12, 13], 72, 3),
+            _ => return d,
+        };
+        let c = code(kinds[dice.below(kinds.len())], false);
+        for _ in 0..12 {
+            let to = dice.below(squares);
+            if d.squares[to] == 0 && !stuck(c, to) && distance(to, rank * 9 + file) >= away {
+                d.squares[to] = c;
+                break;
+            }
+        }
         d
     }
 }

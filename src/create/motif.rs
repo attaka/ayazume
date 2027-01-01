@@ -10,6 +10,7 @@ use rust_tsume::{
     movegen::{attackers_of, captures_on, checking_moves, is_attacked, is_uchifuzume},
     piece::{Color, PieceKind},
 };
+use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Kind {
@@ -151,6 +152,10 @@ impl Charm {
             .enumerate()
             .map(|(i, p)| p * share.get(i).copied().unwrap_or(0.2))
             .sum()
+    }
+
+    pub fn kinds(&self) -> BTreeSet<Kind> {
+        self.motifs.iter().map(|m| m.kind).collect()
     }
 
     /// The motif that counts most.

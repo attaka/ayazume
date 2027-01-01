@@ -9,7 +9,7 @@ use super::{
 };
 use rust_tsume::board::Move;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -115,6 +115,13 @@ const PER_END: usize = 3;
 const END: usize = 5;
 const TOP: usize = 30;
 const REACH: usize = 4;
+/// Share of the time that an island with nothing to go on from gives to
+/// random diagrams alone.
+const EARLY: f64 = 0.15;
+/// The longest round, in time and in diagrams judged by one island. Between
+/// two rounds the islands draw from all that was found.
+const ROUND: (f64, f64) = (60.0, 20_000.0);
+const ROUNDS: usize = 3;
 
 pub fn ending(w: &Work) -> &[Move] {
     &w.line[w.plies().saturating_sub(END)..]
@@ -122,10 +129,13 @@ pub fn ending(w: &Work) -> &[Move] {
 
 struct Island {
     plan: Plan,
+    /// Its own, unlike the one of the plan.
     seed: u64,
     dice: Dice,
     judge: Judge,
     cells: BTreeMap<Cell, Vec<Entry>>,
+    /// Begin with random diagrams for a while, as there is nothing else.
+    fresh: bool,
     seen: HashSet<Diagram>,
     tally: Tally,
     start: Instant,
@@ -140,14 +150,14 @@ struct Candidate {
 }
 
 impl Island {
-    fn new(plan: Plan, thread: u64) -> Self {
-        let seed = plan.seed.wrapping_mul(64).wrapping_add(thread);
+    fn new(plan: Plan, seed: u64) -> Self {
         Self {
             plan,
             seed,
             dice: Dice::new(seed),
             judge: Judge::new(plan.visits, 60_000, 2),
             cells: BTreeMap::new(),
+            fresh: true,
             seen: HashSet::new(),
             tally: Tally::default(),
             start: Instant::now(),
@@ -166,8 +176,14 @@ impl Island {
         }
     }
 
-    /// Begin with the given diagrams, then look for more until the limit.
-    fn run(mut self, given: Vec<Diagram>) -> (Vec<Entry>, Tally) {
+    /// Begin with the given diagrams and the works of earlier islands, then
+    /// look for more until the limit.
+    fn run(mut self, given: Vec<Diagram>, works: Vec<Entry>) -> (Vec<Entry>, Tally) {
+        for mut x in works {
+            x.turns = (0, 0);
+            self.seen.insert(x.work.diagram.clone());
+            self.place(x);
+        }
         for d in given {
             self.judge.allow(4 * self.plan.visits);
             self.attempt(
@@ -181,6 +197,7 @@ impl Island {
             );
         }
         self.judge.allow(self.plan.visits);
+        self.fresh = self.cells.is_empty();
         while !self.past(1.0) {
             let Some((batch, from)) = self.next() else {
                 break;
@@ -224,7 +241,7 @@ impl Island {
     /// The next diagrams to judge, and what they come from. None if there is
     /// nothing to go on from.
     fn next(&mut self) -> Option<(Vec<Candidate>, Option<Diagram>)> {
-        let early = !self.past(0.05) && self.tally.judged < 10_000;
+        let early = self.fresh && !self.past(EARLY);
         let random = !self.plan.given_only;
         let pick = if random && (early || self.dice.below(8) == 0) {
             None
@@ -365,7 +382,7 @@ impl Island {
             equal,
             way,
             from: from.cloned(),
-            seed: self.seed,
+            seed: self.plan.seed,
             turns: (0, 0),
         }
     }
@@ -405,6 +422,11 @@ impl Island {
                 }
             }
         }
+        self.place(x);
+    }
+
+    /// Put a work that fits where it belongs.
+    fn place(&mut self, x: Entry) {
         let v = self.cells.entry(Self::cell(&x)).or_default();
         v.retain(|y| y.work.line != x.work.line);
         let end = ending(&x.work);
@@ -429,32 +451,108 @@ pub fn rate(aim: Aim, hard: f32, charm: &Charm, equal: usize, last: usize) -> f3
     }
 }
 
-/// Run all islands and put together what they found, the best first. The
-/// given diagrams are shared out among them.
-pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
-    let plan = *plan;
-    let islands: Vec<_> = (0..plan.threads as u64)
-        .map(|thread| {
-            let own = given.iter().skip(thread as usize).step_by(plan.threads);
-            let own = own.cloned().collect();
-            std::thread::Builder::new()
-                // The search goes deep.
-                .stack_size(256 << 20)
-                .spawn(move || Island::new(plan, thread).run(own))
-                .expect("a thread")
-        })
-        .collect();
-    let (mut all, mut tally) = (vec![], Tally::default());
-    for island in islands {
-        let (found, part) = island.join().expect("an island");
-        all.extend(found);
-        tally.add(&part);
+/// What an island starts a later round from: a few works, each with an ending
+/// of its own. One island in four gets the kin of a single good work, to
+/// improve on it, and now and then one starts afresh.
+fn parents(all: &[Entry], dice: &mut Dice, afresh: bool) -> Vec<Entry> {
+    // Flaws would pass on to what comes from them.
+    let sound = |x: &&Entry| x.equal == 0 && x.work.last.is_empty() && x.work.plies() >= 5;
+    let mut pool: Vec<&Entry> = all.iter().filter(sound).collect();
+    if pool.len() < 10 {
+        pool = all.iter().filter(|x| x.work.plies() > 1).collect();
     }
+    // The best of every ending, in order.
+    let mut ends = HashSet::new();
+    let mut best = pool.clone();
+    best.retain(|x| ends.insert(ending(&x.work)));
+    let luck = dice.below(20);
+    if afresh && luck < 2 {
+        return vec![];
+    }
+    if luck < 7 && !best.is_empty() {
+        let end = ending(&best[dice.below(best.len().min(60))].work);
+        let kin = |x: &&&Entry| x.work.line.ends_with(&end[end.len().saturating_sub(3)..]);
+        return pool.iter().filter(kin).take(12).copied().cloned().collect();
+    }
+    let mut common: HashMap<Kind, usize> = HashMap::new();
+    for kind in best.iter().flat_map(|x| x.charm.kinds()) {
+        *common.entry(kind).or_default() += 1;
+    }
+    let rare = |x: &&Entry| x.charm.kinds().iter().any(|k| common[k] * 10 < best.len());
+    let short = |x: &&Entry| x.work.plies() <= 9;
+    let mut out: Vec<&Entry> = vec![];
+    for (n, mut group) in [
+        (6, best.iter().copied().take(80).collect::<Vec<_>>()),
+        (6, best.iter().copied().filter(rare).take(150).collect()),
+        (8, best.iter().copied().filter(short).collect()),
+    ] {
+        group.retain(|x| !out.iter().any(|y| ending(&x.work) == ending(&y.work)));
+        out.extend((0..n).map_while(|_| dice.pick(&mut group)));
+    }
+    out.into_iter().cloned().collect()
+}
+
+/// Put what the islands found in order, the best first, and drop what is
+/// much like something better.
+fn sift(all: &mut Vec<Entry>) {
     all.sort_by(|a, b| {
-        b.rating
-            .total_cmp(&a.rating)
-            .then_with(|| a.work.diagram.cmp(&b.work.diagram))
+        let order = b.rating.total_cmp(&a.rating);
+        order.then_with(|| a.work.diagram.cmp(&b.work.diagram))
     });
+    let mut lines = HashSet::new();
+    let mut ends: HashMap<(usize, Vec<Move>), usize> = HashMap::new();
+    all.retain(|x| {
+        if !lines.insert(x.work.line.clone()) {
+            return false;
+        }
+        let end = (x.work.plies(), ending(&x.work).to_vec());
+        let same = ends.entry(end).or_default();
+        *same += 1;
+        *same <= PER_CELL
+    });
+}
+
+/// Run the islands in rounds and put together what they found, the best
+/// first. The given diagrams are dealt out among them in the first round.
+pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
+    let mut plan = *plan;
+    let parts = match plan.limit {
+        Limit::Time(t) => t.as_secs_f64() / ROUND.0,
+        Limit::Steps(n) => n as f64 / plan.threads as f64 / ROUND.1,
+    };
+    let rounds = (parts.ceil() as usize).max(ROUNDS);
+    plan.limit = match plan.limit {
+        Limit::Time(t) => Limit::Time(t / rounds as u32),
+        Limit::Steps(n) => Limit::Steps(n.div_ceil(rounds as u64)),
+    };
+    let (mut all, mut tally) = (vec![], Tally::default());
+    let mut dice = Dice::new(plan.seed);
+    for round in 0..rounds {
+        let islands: Vec<_> = (0..plan.threads)
+            .map(|thread| {
+                let (mut own, mut works) = (vec![], vec![]);
+                if round == 0 {
+                    // A few go to several islands rather than leave one idle.
+                    let all = given.iter().cycle().take(given.len().max(plan.threads));
+                    own.extend(all.skip(thread).step_by(plan.threads).cloned());
+                } else {
+                    works = parents(&all, &mut dice, !plan.given_only);
+                }
+                let seed = dice.roll();
+                std::thread::Builder::new()
+                    // The search goes deep.
+                    .stack_size(256 << 20)
+                    .spawn(move || Island::new(plan, seed).run(own, works))
+                    .expect("a thread")
+            })
+            .collect();
+        for island in islands {
+            let (found, part) = island.join().expect("an island");
+            all.extend(found);
+            tally.add(&part);
+        }
+        sift(&mut all);
+    }
     (all, tally)
 }
 

@@ -3,7 +3,7 @@
 //! file that shogi programs open.
 use super::{
     diagram::{base, kind, theirs, Diagram},
-    judge::{Judge, Work},
+    judge::{Judge, Try, Work},
     motif::Charm,
     notation::{japanese, line, name, square, DIGITS, RANKS},
     score::mover,
@@ -13,7 +13,7 @@ use rust_tsume::{
     movegen::legal_moves,
     piece::{Color, PieceKind},
 };
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
 /// Another defence, and the mate after it.
 pub struct Variation {
@@ -24,7 +24,7 @@ pub struct Variation {
     pub left: usize,
 }
 
-/// A check that fails, with the replies that save the king.
+/// A check that fails, with up to three replies that save the king.
 pub struct Temptation {
     pub ply: usize,
     pub check: Move,
@@ -39,8 +39,35 @@ pub struct Sheet {
     pub temptations: Vec<Temptation>,
 }
 
-/// Variations and wrong checks shown per move.
+impl Temptation {
+    fn new(judge: &mut Judge, b: &Board, t: &Try) -> Self {
+        let after = b.apply(t.check);
+        let (mut replies, mut sure) = (vec![], true);
+        for reply in legal_moves(&after) {
+            match judge.wins(&after.apply(reply)) {
+                Some((mates, _)) if mates => {}
+                Some(_) => replies.push(reply),
+                None => sure = false,
+            }
+            if replies.len() == SHOWN {
+                sure = false;
+                break;
+            }
+        }
+        Self {
+            ply: t.ply,
+            check: t.check,
+            replies,
+            sure,
+            effort: t.effort,
+        }
+    }
+}
+
+/// Variations shown per move, and replies to a wrong check.
 const SHOWN: usize = 3;
+/// Wrong checks per move to choose from, the hardest to refute.
+const WEIGHED: usize = 8;
 
 impl Sheet {
     pub fn new(judge: &mut Judge, w: &Work) -> Self {
@@ -74,27 +101,27 @@ impl Sheet {
             here.truncate(SHOWN);
             variations.append(&mut here);
         }
-        for ply in (0..n).step_by(2) {
-            let mut here: Vec<_> = w.tries.iter().filter(|t| t.ply == ply).collect();
-            here.sort_by_key(|t| std::cmp::Reverse(t.effort));
-            for t in here.into_iter().take(SHOWN) {
-                let b = w.at[ply].apply(t.check);
-                let (mut replies, mut sure) = (vec![], true);
-                for reply in legal_moves(&b) {
-                    match judge.wins(&b.apply(reply)) {
-                        Some((mates, _)) if mates => {}
-                        Some(_) => replies.push(reply),
-                        None => sure = false,
-                    }
-                }
-                temptations.push(Temptation {
-                    ply,
-                    check: t.check,
-                    replies,
-                    sure,
-                    effort: t.effort,
-                });
-            }
+        // A wrong last move is plain to see.
+        for ply in (0..n.saturating_sub(1)).step_by(2) {
+            let mut tries: Vec<_> = w.tries.iter().filter(|t| t.ply == ply).collect();
+            // Where promoting fails as well, it stands for both.
+            let promoted: HashSet<_> = tries
+                .iter()
+                .filter(|t| t.check.promote)
+                .map(|t| (t.check.from, t.check.to))
+                .collect();
+            tries.retain(|t| t.check.promote || !promoted.contains(&(t.check.from, t.check.to)));
+            tries.sort_by_key(|t| std::cmp::Reverse(t.effort));
+            let mut here: Vec<_> = tries
+                .into_iter()
+                .take(WEIGHED)
+                .map(|t| Temptation::new(judge, &w.at[ply], t))
+                .collect();
+            // One that only a reply or two refute is easy to fall for.
+            here.sort_by_key(|t| (t.replies.len(), std::cmp::Reverse(t.effort)));
+            let close = here.iter().filter(|t| t.replies.len() < SHOWN).count();
+            here.truncate(close.clamp(1, 2));
+            temptations.append(&mut here);
         }
         Self {
             variations,
@@ -139,6 +166,7 @@ impl Sheet {
                 .collect();
             let only = match replies.len() {
                 1 if t.sure => "で逃れ(ほかの応手なら詰む)",
+                2 if t.sure => "で逃れ",
                 _ => "などで逃れ",
             };
             let _ = writeln!(
@@ -146,7 +174,7 @@ impl Sheet {
                 "紛れ {}手目 ▲{} は {}{only}",
                 t.ply + 1,
                 japanese(b, &t.check, before(t.ply)),
-                replies[..replies.len().min(SHOWN)].join("、")
+                replies.join("、")
             );
         }
         out
