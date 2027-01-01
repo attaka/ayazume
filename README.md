@@ -20,6 +20,23 @@ target/release/ayazume "$sfen" --verify five.aya
 
 SFEN の手番を攻方とする。玉方持駒が省略されていれば残り駒を補う。残り駒を使わない場合は --explicit。--nodes は各探索・検証段階の予算（既定100万）、--ms は主探索の期限（既定12000ミリ秒）。再探索や列挙を含む総時間の上限ではない。--max は列挙・価格計算の上限（既定7、最大127）。--strict で末尾省略を無効にし候補表示を省く。--eager で合駒の遅延を解除。--audit は列挙結果を通常合法手生成で再計算する。
 
+## 詰将棋を作る
+
+余詰も駒余りもない詰将棋を、無作為に置いた駒から作る。1行に1作のJSONを、手数ごとに点の高い順で出す。作り方、点の付け方、測定結果は [詰将棋の創作機能](docs/create-design.md)。
+
+~~~sh
+target/release/ayazume create --plies 7-15 --ms 60000 > works.json       # 作る
+target/release/ayazume create --plies 7-17 --ms 600000 --from works.json # 続きから探す
+target/release/ayazume create --inspect "$sfen"                          # 余詰・迂回・非限定・傷を調べる
+target/release/ayazume create --inspect "$sfen" --kif > work.kifu        # 変化と紛れを付けた棋譜
+target/release/ayazume create --mend "$sfen" --line "$moves"             # 手順を保って余詰を直す
+target/release/ayazume create --extend "$sfen"                           # 2手以上長い作品を探す
+~~~
+
+棋譜の文字コードはUTF-8。Shift_JISの `.kif` にするには `iconv -f UTF-8 -t CP932` を通す。
+
+既存作と同じ図でないかは、`--known FILE` に渡した作品としか照合しない。発表する前に別に調べること。
+
 ## 看寿賞7作の初回記録
 
 |作品ID|全応手の詰み上界|候補手数|参照手順と全手一致|列挙|
