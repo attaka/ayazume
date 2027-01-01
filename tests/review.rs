@@ -422,7 +422,7 @@ fn z189_escape_does_not_imply_a_longer_mate() {
         .into_iter()
         .all(|m| !in_check(&b.apply(m), b.turn.opp())));
 
-    for profile in ["--mid2", "--mid3"] {
+    for profile in ["--mid2", "--mid3", "--exact"] {
         let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
             .args([
                 sfen,
@@ -436,6 +436,29 @@ fn z189_escape_does_not_imply_a_longer_mate() {
             .unwrap();
         assert!(out.status.success(), "{out:?}");
         let log = String::from_utf8(out.stdout).unwrap();
+        let field = |name: &str| -> u64 {
+            log.split_whitespace()
+                .find_map(|word| word.strip_prefix(name))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let extra: u64 = log
+            .lines()
+            .filter(|line| line.starts_with("overrun-fork "))
+            .map(|line| {
+                line.split_once(" nodes=")
+                    .unwrap()
+                    .1
+                    .parse::<u64>()
+                    .unwrap()
+            })
+            .sum();
+        assert_eq!(field("overrun_nodes="), extra);
+        assert_eq!(field("total_review_nodes="), field("pvs_nodes=") + extra);
+        if profile == "--exact" {
+            assert!(extra > 0);
+        }
         assert!(log.contains("longer-fork ply=2 reply=3i2i over=Beyond2　指定手数に2手足しても詰みを強制できない"), "{log}");
     }
 }

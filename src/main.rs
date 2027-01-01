@@ -423,7 +423,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(judged) => judged,
             None => ayazume::pvs::judge(&b, seq, &overruns, spare, policy)?,
         };
+        let mut overrun_nodes = 0u128;
         for judged in judged {
+            overrun_nodes += u128::from(judged.visits);
             let result = match judged.outlasts {
                 Some(true) => "Outlasts",
                 Some(false) => "Collapsed",
@@ -452,7 +454,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             writeln!(out, "longer-fork ply={ply} reply={reply} {note}")?;
         }
+        let total = u128::from(visits) + overrun_nodes;
+        writeln!(
+            out,
+            "total_review_nodes={total} overrun_nodes={overrun_nodes}"
+        )?;
         if promotions {
+            let mut promotion_nodes = 0u128;
             let seeds = ayazume::pvs::promotion_seeds(&b, seq)?;
             let cap = budget.checked_div(seeds.len() as u64).unwrap_or(0);
             for line in seeds {
@@ -462,6 +470,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     ayazume::pvs::review(&b, &alt, None, cap, policy, level)?.pvs
                 };
+                promotion_nodes += u128::from(set.visits);
                 writeln!(
                     out,
                     "attack-seed complete={} nodes={} usi={alt}",
@@ -471,6 +480,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                     writeln!(out, "attack-line {}", v.join(" "))?;
                 }
             }
+            writeln!(
+                out,
+                "promotion_nodes={promotion_nodes} total_with_promotions={}",
+                total + promotion_nodes
+            )?;
         }
         Ok(())
     };
