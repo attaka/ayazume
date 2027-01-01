@@ -60,3 +60,23 @@ class StagedTest(TestCase):
         self.assertEqual((row['assumed_ms'], row['sure_ms'], row['least_ms']), (5, 7, None))
         self.assertEqual((row['rule_length'], row['rule_state'], row['line']), ('3', 'Exact', 'Replaced'))
         self.assertEqual((row['proposal'], row['pv'], row['exact_ms']), ('Replayed', ['G*5b'], 20))
+
+    def test_retry_limit_keeps_unattempted_ids_for_later_waves(self):
+        calls = []
+
+        def search(binary, sfen, ms, *args):
+            calls.append((sfen, ms))
+            return dict(ms=ms, pv=['m'] if ms > 10 else [], stage='Search',
+                        reason='Deadline', search='Unknown', proposal='Replayed')
+
+        with TemporaryDirectory() as tmp:
+            data = Path(tmp) / 'inputs.json'
+            data.write_text(json.dumps({k: [k, ['m']] for k in 'abc'}))
+            argv = ['staged', str(data), tmp, '--binary', __file__, '--workers', '1',
+                    '--retry-limit', '1', '--ms', '10', '20', '30', '40']
+            with patch('sys.argv', argv), patch('staged.attempt', search), patch('builtins.print'):
+                staged.main()
+            self.assertEqual(calls, [('a', 10), ('b', 10), ('c', 10),
+                                     ('a', 20), ('b', 30), ('c', 40)])
+            waves = json.loads((Path(tmp) / 'summary.json').read_text())
+            self.assertEqual([w['total'] for w in waves], [0, 1, 2, 3])
