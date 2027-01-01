@@ -1807,6 +1807,14 @@ impl Exact {
         Some(out)
     }
 
+    /// Given a mate within h plies from b, the defender to have moved: can the
+    /// attacker mate sooner or keep a piece in hand against any defence? None
+    /// if the limits run out.
+    pub fn outdone(&mut self, b: &Board, h: u16) -> Option<bool> {
+        self.path.clear();
+        self.spares(&mut b.clone(), h).ok()
+    }
+
     /// Coequal variations of a line, like [`crate::pvs::review`], with every
     /// question answered by this search. The allowance of an open reply
     /// doubles each round, and the table keeps what was learnt.

@@ -43,6 +43,8 @@ pub enum Kind {
     Block,
     /// A block that nothing guards.
     BareBlock,
+    /// A drop of the defender for which no other piece would do.
+    OnlyBlock,
     MovedBlock,
     /// Two pieces of the attacker left at the end.
     Clean,
@@ -53,7 +55,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 20] = [
+    pub const ALL: [Kind; 21] = [
         Kind::Unpromoted,
         Kind::PawnTrap,
         Kind::LongDrop,
@@ -70,6 +72,7 @@ impl Kind {
         Kind::SelfBlock,
         Kind::Block,
         Kind::BareBlock,
+        Kind::OnlyBlock,
         Kind::MovedBlock,
         Kind::Clean,
         Kind::Neat,
@@ -94,6 +97,7 @@ impl Kind {
             Kind::SelfBlock => "退路封鎖",
             Kind::Block => "合駒",
             Kind::BareBlock => "中合・捨合",
+            Kind::OnlyBlock => "限定合",
             Kind::MovedBlock => "移動合",
             Kind::Clean => "清涼詰",
             Kind::Neat => "準清涼詰",
@@ -158,6 +162,16 @@ impl Charm {
         self.motifs.iter().map(|m| m.kind).collect()
     }
 
+    /// How many blocks and how many drops from afar could be no other. A pawn
+    /// is what anyone would try first, so it does not count.
+    pub fn only(&self) -> (usize, usize) {
+        let count = |f: &dyn Fn(&Motif) -> bool| self.motifs.iter().filter(|m| f(m)).count();
+        (
+            count(&|m| m.kind == Kind::OnlyBlock && m.points > PAWN),
+            count(&|m| m.kind == Kind::LongDrop),
+        )
+    }
+
     /// The motif that counts most.
     pub fn chief(&self) -> Option<Kind> {
         let mut best = None;
@@ -175,7 +189,10 @@ impl Charm {
     }
 }
 
-fn slider(k: PieceKind) -> bool {
+/// What a pawn is worth as the only block. It is what anyone tries first.
+const PAWN: f32 = 0.4;
+
+pub(super) fn slider(k: PieceKind) -> bool {
     matches!(
         k,
         PieceKind::Lance
@@ -191,13 +208,13 @@ fn major(k: PieceKind) -> bool {
 }
 
 /// The direction from one square to another if a queen could go there.
-fn course(from: Square, to: Square) -> Option<(i32, i32)> {
+pub(super) fn course(from: Square, to: Square) -> Option<(i32, i32)> {
     let (f, r) = (file_of(to) - file_of(from), rank_of(to) - rank_of(from));
     (from != to && (f == 0 || r == 0 || f.abs() == r.abs())).then(|| (f.signum(), r.signum()))
 }
 
 /// What a piece is worth when it is given up.
-fn worth(k: PieceKind, dropped: bool) -> f32 {
+pub(super) fn worth(k: PieceKind, dropped: bool) -> f32 {
     match (k, dropped) {
         (PieceKind::Rook | PieceKind::Dragon, false) => 1.3,
         (PieceKind::Bishop | PieceKind::Horse, false) => 1.2,
@@ -353,6 +370,13 @@ pub fn charm(judge: &mut Judge, w: &Work) -> Charm {
                 (true, true) => add(Kind::BareBlock, ply, 1.8),
                 (true, false) => add(Kind::Block, ply, 0.6),
                 (false, _) => add(Kind::MovedBlock, ply, if bare { 1.8 } else { 1.0 }),
+            }
+            if let Some(k) = m.drop_kind {
+                let others = judge.other_drops(b, m, (n - ply - 1) as u16);
+                if matches!(others, Some((1.., 0))) {
+                    let points = if k == PieceKind::Pawn { PAWN } else { 1.2 };
+                    add(Kind::OnlyBlock, ply, points);
+                }
             }
             continue;
         }
