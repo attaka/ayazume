@@ -1251,6 +1251,17 @@ impl CheckView {
     /// whether the checking side has as many pieces at its destination as the
     /// other one, not counting the piece that moved.
     pub fn replies(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
+        self.count::<true>(board, mv)
+    }
+
+    /// Count replies and report whether the destination is attacked by
+    /// the defender with no other attacker supporting the checking piece.
+    pub fn replies_and_hanging(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
+        let (counts, supported) = self.count::<false>(board, mv);
+        (counts, !supported)
+    }
+
+    fn count<const BALANCE: bool>(&self, board: &Board, mv: Move) -> ((u32, u32), bool) {
         let t = bb_tables();
         let us = board.turn;
         let them = us.opp();
@@ -1288,7 +1299,11 @@ impl CheckView {
             defenders == 0 || held & to != 0
         } else {
             let supporters = attackers_under(board, t, mv.to, us, occ) & !from;
-            count_few(supporters) >= count_few(defenders)
+            if BALANCE {
+                count_few(supporters) >= count_few(defenders)
+            } else {
+                supporters != 0
+            }
         };
         if checkers & (checkers - 1) != 0 {
             return ((moves, 0), backed);
@@ -2787,6 +2802,8 @@ mod tests {
                 let backed = counts[board.turn as usize] >= counts[next.turn as usize];
                 let want = (count_evasions(&next), backed);
                 assert_eq!(view.replies(board, mv), want, "{mv:?} {}", board.to_sfen());
+                let hanging = counts[next.turn as usize] > 0 && counts[board.turn as usize] == 0;
+                assert_eq!(view.replies_and_hanging(board, mv), (want.0, hanging));
                 seen += 1;
                 let moved = mv.from.map_or(0, bb_bit) | bb_bit(mv.to) & !board.occ_all();
                 plain += usize::from(moved & view.lines == 0);
