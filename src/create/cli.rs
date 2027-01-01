@@ -4,6 +4,7 @@ use super::{
     dice::Dice,
     inspect::{inspect, Report},
     judge::{Fault, Flaws, Judge},
+    level::{self, level, played, raw},
     mend::mend,
     motif::Kind,
     sheet::Sheet,
@@ -21,6 +22,7 @@ pub const USAGE: &str = "\
 ayazume create [--plies 7-15] [--ms 60000 | --steps N] [--threads 4] [--top 5] [--seed N] \
 [--aim charm|hard] [--motif NAME] [--visits 2500] [--flaws] [--from FILE] [--known FILE]
 ayazume create --inspect SFEN [--kif]
+ayazume create --level SFEN [--line \"USI MOVES\"]
 ayazume create --mend SFEN --line \"USI MOVES\" [--ms 10000] [--top 5]
 ayazume create --extend SFEN [--plies N-M] [--ms 60000] [--top 5]";
 
@@ -36,6 +38,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 enum Task {
     Create,
     Inspect(Diagram),
+    Level(Diagram),
     Mend(Diagram),
     Extend(Diagram),
 }
@@ -90,6 +93,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
         let value = args.next().ok_or(USAGE)?;
         match flag.as_str() {
             "--inspect" => o.task = Task::Inspect(Diagram::parse(&value)?),
+            "--level" => o.task = Task::Level(Diagram::parse(&value)?),
             "--mend" => o.task = Task::Mend(Diagram::parse(&value)?),
             "--extend" => o.task = Task::Extend(Diagram::parse(&value)?),
             "--line" => o.line = Some(value),
@@ -336,12 +340,73 @@ fn look(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
     Ok(())
 }
 
+fn moves(line: &str) -> Result<Vec<Move>> {
+    line.split_whitespace()
+        .map(|m| Move::from_usi(m).ok_or_else(|| format!("invalid move {m}").into()))
+        .collect()
+}
+
+fn rate(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
+    let mut judge = Judge::new(PATIENT.0, PATIENT.1, 64);
+    // In published works the search takes some variations for other mates, so
+    // a given line is rated as it is.
+    let found = match &o.line {
+        Some(line) => {
+            let w = played(&mut judge, d, &moves(line)?);
+            (w.ok_or("--line does not end in mate")?, None)
+        }
+        None => match inspect(&mut judge, d, level::LONGEST as u16) {
+            Ok(r) => {
+                let complete = r.is_complete();
+                (r.work, Some(complete))
+            }
+            Err(f) => {
+                let (sfen, f) = (quoted(&d.sfen()), fault(&f));
+                writeln!(out, r#"{{"sfen":{sfen},"complete":false,"fault":"{f}"}}"#)?;
+                return Ok(());
+            }
+        },
+    };
+    let (w, complete) = found;
+    let lengths = level::SHORTEST..=level::LONGEST;
+    if !lengths.contains(&w.plies()) {
+        let (least, most) = lengths.into_inner();
+        return Err(format!("--level knows prize works of {least} to {most} plies").into());
+    }
+    let x = level(&raw(&w));
+    let measures = x.measures.iter().map(|m| {
+        format!(
+            r#"{{"name":"{}","value":{:.2},"usual":{:.2},"rank":{},"points":{}}}"#,
+            m.name,
+            m.value + 0.0,
+            m.usual,
+            m.rank.map_or("null".into(), |r| format!("{r:.0}")),
+            m.points.map_or("null".into(), |p| format!("{p:.2}")),
+        )
+    });
+    writeln!(
+        out,
+        concat!(
+            r#"{{"plies":{},"sfen":{},"line":{},"complete":{},"verdict":"{}","#,
+            r#""score":{:.2},"prize":{:.0},"ordinary":{:.0},"measures":{},"surprises":{}}}"#
+        ),
+        w.plies(),
+        quoted(&w.diagram.sfen()),
+        quoted(&w.usi()),
+        complete.map_or("null".into(), |c| c.to_string()),
+        x.verdict(),
+        x.score,
+        // Rounded down, as the verdict goes by full percents.
+        x.prize.floor(),
+        x.ordinary.floor(),
+        listed(measures),
+        listed(x.surprises.iter().map(|s| format!("{s:.1}"))),
+    )?;
+    Ok(())
+}
+
 fn repair(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
-    let line = o.line.as_deref().ok_or(USAGE)?;
-    let line: Vec<Move> = line
-        .split_whitespace()
-        .map(|m| Move::from_usi(m).ok_or_else(|| format!("invalid move {m}")))
-        .collect::<std::result::Result<_, _>>()?;
+    let line = moves(o.line.as_deref().ok_or(USAGE)?)?;
     let mut judge = Judge::new(SURE.0, SURE.1, 16);
     let deadline = match o.plan.limit {
         Limit::Time(t) => Some(Instant::now() + t),
@@ -379,6 +444,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         Task::Create => create(&mut out, &o, vec![]),
         Task::Extend(d) => create(&mut out, &o, vec![d.clone()]),
         Task::Inspect(d) => look(&mut out, &o, d),
+        Task::Level(d) => rate(&mut out, &o, d),
         Task::Mend(d) => repair(&mut out, &o, d),
     }
 }

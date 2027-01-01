@@ -5,8 +5,10 @@ use ayazume::create::{
     dice::Dice,
     inspect::{inspect, Rival},
     judge::{follow, Fault, Judge, Keeps, Work},
+    level::{level, played, raw, values, Turn, LONGEST, MEASURES, SCORED, SHORTEST},
     mend::mend,
     motif::{charm, Kind},
+    norm::{BIAS, HABITS, NORMS, ORDINARY, PRIZE},
     notation::japanese,
     score::{features, measure, score},
     sheet::Sheet,
@@ -610,4 +612,118 @@ fn other_mates_are_sorted_by_what_they_spoil() {
         assert!(report.flaws.unwrap().none());
         assert_eq!(report.work.line, w.line);
     }
+}
+
+#[test]
+fn the_scales_of_a_level_rise() {
+    let rising = |q: &[f32]| q.windows(2).all(|w| w[0] <= w[1]) && q[0] < q[q.len() - 1];
+    assert!(rising(&PRIZE) && rising(&ORDINARY));
+    assert!(NORMS.iter().all(|n| rising(&n.deciles) && n.spread > 0.0));
+    // Three out of four prize works stand above three out of four others.
+    let (low, high) = (PRIZE.get(5), ORDINARY.get(15));
+    assert!(low > high);
+}
+
+/// The chances of all moves of a turn add up to one.
+fn chances_add_up<const N: usize>(turns: &[Turn<N>], surprise: impl Fn(usize, Turn<N>) -> f32) {
+    for (i, t) in turns.iter().enumerate() {
+        let each = (0..t.signs.len()).map(|own| {
+            let signs = t.signs.clone();
+            (-surprise(i, Turn { signs, own })).exp2()
+        });
+        let sum: f32 = each.sum();
+        assert!((sum - 1.0).abs() < 1e-3, "{sum}");
+    }
+}
+
+#[test]
+fn a_surprise_is_a_chance_in_bits() {
+    let r = raw(&sample(&mut Judge::new(50_000, 1_000_000, 8), 1));
+    assert_eq!(r.checks.len(), r.answers.len() + 1);
+    chances_add_up(&r.checks, |i, t| {
+        let mut r = r.clone();
+        r.checks[i] = t;
+        values(&r, &HABITS).1[2 * i]
+    });
+    chances_add_up(&r.answers, |i, t| {
+        let mut r = r.clone();
+        r.answers[i] = t;
+        values(&r, &HABITS).1[2 * i + 1]
+    });
+}
+
+#[test]
+fn a_level_is_the_sum_of_its_points() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let mut scores = vec![];
+    for i in 0..SAMPLES.len() {
+        let w = sample(&mut judge, i);
+        let x = level(&raw(&w));
+        // What the judge has seen before makes no difference.
+        assert_eq!(x, level(&raw(&sample(&mut judge, i))));
+        let points: Vec<f32> = x.measures.iter().filter_map(|m| m.points).collect();
+        assert_eq!((points.len(), x.measures.len()), (SCORED, MEASURES));
+        assert!((BIAS + points.iter().sum::<f32>() - x.score).abs() < 1e-4);
+        assert_eq!(x.surprises.len(), w.plies());
+        assert!((0.0..=100.0).contains(&x.prize) && x.prize <= x.ordinary);
+        scores.push(x.score);
+    }
+    // The last one pushes the king along with a gold, and little else.
+    assert!(scores[0] > scores[1] && scores[1] > scores[2]);
+}
+
+#[test]
+fn a_level_ignores_reflection() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let w = sample(&mut judge, 1);
+    let flip = |s: u8| s / 9 * 9 + 8 - s % 9;
+    let line = w.line.iter().map(|m| {
+        let (from, to) = (m.from.map(flip), flip(m.to));
+        Move { from, to, ..*m }
+    });
+    let other = played(&mut judge, &w.diagram.mirrored(), &line.collect::<Vec<_>>()).unwrap();
+    let (a, b) = (raw(&w), raw(&other));
+    assert_eq!((a.given, a.dull, a.last), (b.given, b.dull, b.last));
+    let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
+    assert!(near(&values(&a, &HABITS).1, &values(&b, &HABITS).1));
+}
+
+#[test]
+fn only_a_mating_line_is_rated() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let w = sample(&mut judge, 1);
+    assert!(played(&mut judge, &w.diagram, &w.line).is_some());
+    for n in 0..w.plies() {
+        assert!(played(&mut judge, &w.diagram, &w.line[..n]).is_none());
+    }
+    assert!(played(&mut judge, &w.diagram, &w.line[1..]).is_none());
+}
+
+#[test]
+fn the_command_rates_a_work() {
+    let (sfen, line, _) = SAMPLES[0];
+    let found = ayazume(&["create", "--level", sfen]);
+    assert!(found.contains(r#""complete":true,"verdict":"#), "{found}");
+    let given = ayazume(&["create", "--level", sfen, "--line", line]);
+    assert_eq!(
+        given,
+        found.replace(r#""complete":true"#, r#""complete":null"#)
+    );
+    let fails = |args: &[&str], why: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args(args)
+            .output()
+            .unwrap();
+        let told = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success() && told.contains(why), "{told}");
+    };
+    fails(
+        &["create", "--level", sfen, "--line", "1a1b"],
+        "does not end in mate",
+    );
+    // One move is less than any prize work has.
+    fails(
+        &["create", "--level", "8k/9/8P/9/9/9/9/9/9 b G 1"],
+        &format!("{SHORTEST} to {LONGEST} plies"),
+    );
 }
