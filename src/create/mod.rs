@@ -1,0 +1,14 @@
+//! Compose problems: see docs/create-design.md.
+pub mod cli;
+pub mod diagram;
+pub mod dice;
+pub mod inspect;
+pub mod judge;
+pub mod mend;
+pub mod motif;
+pub mod notation;
+pub mod score;
+pub mod sheet;
+pub mod shelf;
+pub mod trap;
+pub mod undo;

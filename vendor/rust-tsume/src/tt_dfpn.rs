@@ -1901,33 +1901,7 @@ impl TtSolver {
     /// this search through `solve_unverified` (feature
     /// `research-tt-raw`).
     fn solve(&mut self, board: &Board) -> TtSearchStats {
-        self.tt.clear();
-        self.attacker_color = board.turn;
-        self.visits = 0;
-        self.depth_visits.iter_mut().for_each(|v| *v = 0);
-        self.est_calls = 0;
-        self.est_ns = 0;
-        self.est_calls_by_depth.iter_mut().for_each(|v| *v = 0);
-        self.est_ns_by_depth.iter_mut().for_each(|v| *v = 0);
-        self.pn_trace.clear();
-        self.next_trace = 1_000_000;
-        self.start = Instant::now();
-        self.max_depth = 0;
-        self.depth_base = 0;
-        self.dom_proof_hits = 0;
-        self.dom_disproof_hits = 0;
-        self.aborted = false;
-        self.depth_limited = false;
-        self.path.clear();
-        self.path_counts.fill(0);
-        self.line_results.fill(LineResult::default());
-        self.line_tags.fill(0);
-        self.recent.iter_mut().for_each(|r| r.len = 0);
-        self.line_start = 1;
-        self.barred.clear();
-        self.memory.clear();
-        self.child_arena.clear();
-
+        self.begin(board);
         let mut work = board.clone();
         let t0 = Instant::now();
         let SearchNodeOut { pn, dn, anchor } = self.search_node(&mut work, true, INF, INF, None);
@@ -1964,6 +1938,50 @@ impl TtSolver {
             est_ns_by_depth: self.est_ns_by_depth.clone(),
             pn_trace: self.pn_trace.clone(),
         }
+    }
+
+    /// Forget all earlier searches.
+    fn begin(&mut self, board: &Board) {
+        self.tt.clear();
+        self.attacker_color = board.turn;
+        self.visits = 0;
+        self.depth_visits.iter_mut().for_each(|v| *v = 0);
+        self.est_calls = 0;
+        self.est_ns = 0;
+        self.est_calls_by_depth.iter_mut().for_each(|v| *v = 0);
+        self.est_ns_by_depth.iter_mut().for_each(|v| *v = 0);
+        self.pn_trace.clear();
+        self.next_trace = 1_000_000;
+        self.start = Instant::now();
+        self.max_depth = 0;
+        self.depth_base = 0;
+        self.dom_proof_hits = 0;
+        self.dom_disproof_hits = 0;
+        self.aborted = false;
+        self.depth_limited = false;
+        self.path.clear();
+        self.path_counts.fill(0);
+        self.line_results.fill(LineResult::default());
+        self.line_tags.fill(0);
+        self.recent.iter_mut().for_each(|r| r.len = 0);
+        self.line_start = 1;
+        self.barred.clear();
+        self.memory.clear();
+        self.child_arena.clear();
+    }
+
+    /// Does the attacker to move at `board` mate without ever entering a
+    /// position with one of these hashes ([`Board::hash`])? `None` if the
+    /// budget runs out. This is for sorting mates that are known already:
+    /// neither answer is certified.
+    pub fn mates_without(&mut self, board: &Board, hashes: &[u64]) -> Option<bool> {
+        self.begin(board);
+        self.barred.extend(hashes);
+        let found = self.search_node(&mut board.clone(), true, INF, INF, None);
+        let decided = !self.aborted && (found.pn == 0 || found.dn == 0);
+        // What was learnt holds only without those positions.
+        self.begin(board);
+        decided.then_some(found.pn == 0)
     }
 
     /// Export the live terminal (`dn == 0`, `pn != 0`) entries of the
