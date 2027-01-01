@@ -172,10 +172,13 @@ pub fn played(judge: &mut Judge, d: &Diagram, line: &[Move]) -> Option<Work> {
     })
 }
 
-/// Measure a work. Searches start afresh, with the budgets that the prize
-/// works were given.
-pub fn raw(w: &Work) -> Raw {
-    let mut judge = Judge::new(5_000, 60_000, 4);
+/// A judge with the budgets that the prize works were given.
+pub fn gauge() -> Judge {
+    Judge::new(5_000, 60_000, 4)
+}
+
+/// Measure a work with a `gauge`. What it has seen before changes nothing.
+pub fn raw(judge: &mut Judge, w: &Work) -> Raw {
     let bits = |n: u64| (n as f32 + 1.0).log2();
     let n = w.plies();
     let mut vary = 0f32;
@@ -203,7 +206,7 @@ pub fn raw(w: &Work) -> Raw {
         solve: bits(judge.effort(&w.at[0], SOLVE)),
         vary,
         given: features(w).given,
-        dull: charm(&mut judge, w).shape.dull,
+        dull: charm(judge, w).shape.dull,
         last,
         checks,
         answers,
@@ -239,6 +242,8 @@ pub struct Measure {
     pub value: f32,
     /// What prize works of this length have on average.
     pub usual: f32,
+    /// How far the value is from it, in standard deviations.
+    pub apart: f32,
     /// Prize works that have less, in percent. None for a yes or no.
     pub rank: Option<f32>,
     /// What it adds to the score, or takes from it. None if it is only shown.
@@ -309,21 +314,33 @@ pub fn values(r: &Raw, h: &Habits) -> ([f32; MEASURES], Vec<f32>) {
     (values, surprises.collect())
 }
 
+/// What is usual for works of this length, and how far a value is from it in
+/// standard deviations.
+fn compared(i: usize, value: f32, plies: usize) -> (f32, f32) {
+    let n = &norm::NORMS[i];
+    let usual = n.usual + n.slope * (plies as f32 / MIDDLE).ln();
+    (usual, (value - usual) / n.spread)
+}
+
+/// Is a mate found after so few visits that the work can't be deep for its
+/// length? Of the 87 prize works, 5 are less deep.
+pub fn shallow(visits: u64, plies: usize) -> bool {
+    compared(0, (visits as f32 + 1.0).log2(), plies).1 < -2.0
+}
+
 pub fn level(r: &Raw) -> Level {
     let (values, surprises) = values(r, &norm::HABITS);
-    let length = (r.plies as f32 / MIDDLE).ln();
     let mut score = norm::BIAS;
     let measures = std::array::from_fn(|i| {
-        let n = &norm::NORMS[i];
-        let usual = n.usual + n.slope * length;
-        let apart = (values[i] - usual) / n.spread;
+        let (usual, apart) = compared(i, values[i], r.plies);
         let points = norm::WEIGHTS.get(i).map(|w| w * apart.clamp(LEAST, MOST));
         score += points.unwrap_or(0.0);
         Measure {
             name: NAMES[i],
             value: values[i],
             usual,
-            rank: (i != LAST_MOVE).then(|| rank(&n.deciles, apart)),
+            apart,
+            rank: (i != LAST_MOVE).then(|| rank(&norm::NORMS[i].deciles, apart)),
             points,
         }
     });

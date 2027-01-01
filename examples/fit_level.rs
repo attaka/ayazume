@@ -13,8 +13,8 @@ use ayazume::create::{
     dice::Dice,
     judge::Judge,
     level::{
-        played, raw, values, Habits, Raw, Turn, CHECK_SIGNS, LEAST, LONGEST, MEASURES, MIDDLE,
-        MOST, NAMES, REPLY_SIGNS, SCORED,
+        gauge, played, raw, values, Habits, Raw, Turn, CHECK_SIGNS, LEAST, LONGEST, MEASURES,
+        MIDDLE, MOST, NAMES, REPLY_SIGNS, SCORED,
     },
 };
 use rust_tsume::board::Move;
@@ -47,12 +47,14 @@ fn read(file: &str) -> Result<Vec<Raw>, Box<dyn Error>> {
         let moves = moves.collect::<Option<Vec<_>>>()?;
         let d = Diagram::parse(f[2]).ok()?;
         let short = moves.len() <= LONGEST;
-        short.then(|| played(judge, &d, &moves))?.map(|w| raw(&w))
+        short
+            .then(|| played(judge, &d, &moves))?
+            .map(|w| raw(judge, &w))
     };
     thread::scope(|s| {
         for _ in 0..4 {
             s.spawn(|| {
-                let mut judge = Judge::new(5_000, 60_000, 4);
+                let mut judge = gauge();
                 loop {
                     let Some(i) = next.lock().unwrap().next() else {
                         return;

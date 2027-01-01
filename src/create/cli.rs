@@ -4,7 +4,7 @@ use super::{
     dice::Dice,
     inspect::{inspect, Report},
     judge::{Fault, Flaws, Judge},
-    level::{self, level, played, raw},
+    level::{self, gauge, level, played, raw},
     mend::mend,
     motif::Kind,
     sheet::Sheet,
@@ -20,7 +20,7 @@ use std::{
 
 pub const USAGE: &str = "\
 ayazume create [--plies 7-15] [--ms 60000 | --steps N] [--threads 4] [--top 5] [--seed N] \
-[--aim charm|hard] [--motif NAME] [--visits 2500] [--flaws] [--from FILE] [--known FILE]
+[--aim charm|hard|prize] [--motif NAME] [--visits N] [--flaws] [--from FILE] [--known FILE]
 ayazume create --inspect SFEN [--kif]
 ayazume create --level SFEN [--line \"USI MOVES\"]
 ayazume create --mend SFEN --line \"USI MOVES\" [--ms 10000] [--top 5]
@@ -77,7 +77,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
         from: None,
         known: None,
     };
-    let (mut plies, mut limit) = (None, None);
+    let (mut plies, mut limit, mut visits) = (None, None, None);
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--flaws" => {
@@ -110,6 +110,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
                 o.plan.aim = match value.as_str() {
                     "charm" => Aim::Charm,
                     "hard" => Aim::Hard,
+                    "prize" => Aim::Prize,
                     _ => return Err(USAGE.into()),
                 }
             }
@@ -119,7 +120,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
                 let i = i.ok_or_else(|| format!("--motif takes one of {}", names.join(" ")))?;
                 o.plan.motif = Some(Kind::ALL[i]);
             }
-            "--visits" => o.plan.visits = value.parse()?,
+            "--visits" => visits = Some(value.parse()?),
             "--from" => o.from = Some(value),
             "--known" => o.known = Some(value),
             _ => return Err(USAGE.into()),
@@ -139,9 +140,17 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
     }
     (o.plan.least, o.plan.most) = plies.unwrap_or((o.plan.least, o.plan.most));
     o.plan.limit = limit.unwrap_or(o.plan.limit);
+    if o.plan.aim == Aim::Prize {
+        // Deep works take more visits than others to judge.
+        o.plan.visits = 12_000;
+    }
+    o.plan.visits = visits.unwrap_or(o.plan.visits);
     let p = &o.plan;
     if !(1..=p.most).contains(&p.least) || p.most > LONGEST {
         return Err(format!("--plies takes lengths up to {LONGEST}, such as 7-15").into());
+    }
+    if p.aim == Aim::Prize && p.most > level::LONGEST {
+        return Err(format!("--aim prize takes lengths up to {}", level::LONGEST).into());
     }
     if !(1..=64).contains(&p.threads) {
         return Err("--threads must be in 1..=64".into());
@@ -208,8 +217,17 @@ fn work_json(x: &Entry, flaws: &Flaws) -> String {
 }
 
 fn json(x: &Entry, flaws: &Flaws) -> String {
+    let level = x.level.as_ref().map_or(String::new(), |l| {
+        let points = l.measures.iter().map(|m| format!("{:.2}", m.apart));
+        format!(
+            r#","level":{{"verdict":"{}","prize":{},"apart":{}}}"#,
+            l.verdict(),
+            l.prize.floor(),
+            listed(points)
+        )
+    });
     format!(
-        r#"{},"made":{{"seed":{},"by":{},"from":{}}}}}"#,
+        r#"{}{level},"made":{{"seed":{},"by":{},"from":{}}}}}"#,
         work_json(x, flaws),
         x.seed,
         quoted(x.way.name()),
@@ -261,7 +279,7 @@ fn create(out: &mut impl Write, o: &Options, mut given: Vec<Diagram>) -> Result<
     let mut by_length: BTreeMap<usize, Vec<(Entry, Flaws)>> = BTreeMap::new();
     for mut x in all {
         let n = x.work.plies();
-        let flawed = x.equal > 0 || !x.work.last.is_empty();
+        let flawed = !o.plan.spares(x.equal) || !x.work.last.is_empty();
         if n < o.plan.least || flawed && !o.flaws {
             continue;
         }
@@ -277,7 +295,11 @@ fn create(out: &mut impl Write, o: &Options, mut given: Vec<Diagram>) -> Result<
         let Some(flaws) = confirm(&mut judge, &mut x) else {
             continue;
         };
-        if flaws.none() || o.flaws {
+        let others = Flaws {
+            equal: 0,
+            ..flaws.clone()
+        };
+        if o.plan.spares(flaws.equal) && others.none() || o.flaws {
             settle(&mut judge, &o.plan, &mut x);
             chosen.push((x, flaws));
         }
@@ -373,7 +395,7 @@ fn rate(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
         let (least, most) = lengths.into_inner();
         return Err(format!("--level knows prize works of {least} to {most} plies").into());
     }
-    let x = level(&raw(&w));
+    let x = level(&raw(&mut gauge(), &w));
     let measures = x.measures.iter().map(|m| {
         format!(
             r#"{{"name":"{}","value":{:.2},"usual":{:.2},"rank":{},"points":{}}}"#,

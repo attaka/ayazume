@@ -263,16 +263,26 @@ impl Judge {
         })
     }
 
-    /// Other best defences, counted by what the defender plays. None if the
-    /// budget runs out.
+    /// Other best defences, counted by what the defender plays. What follows
+    /// from blocking the same square with another piece is left out, as nobody
+    /// minds that there is a choice. None if the budget runs out.
     pub fn equals(&mut self, w: &Work) -> Option<usize> {
         self.exact.allow(self.nodes, None);
         let all = self.exact.all(&w.at[0], w.plies() as u16)?;
-        let replies: BTreeSet<Vec<&String>> = all
+        let line: Vec<String> = w.line.iter().map(|m| m.to_usi()).collect();
+        // A drop is told by its square alone.
+        let drops = |m: &str| m[1..].starts_with('*');
+        let plain = |m: &String| m[drops(m) as usize..].to_string();
+        let others: BTreeSet<Vec<String>> = all
             .iter()
-            .map(|line| line.iter().skip(1).step_by(2).collect())
+            .filter(|other| {
+                let mut replies = line.iter().zip(*other).skip(1).step_by(2);
+                let first = replies.find(|(a, b)| a != b);
+                first.is_some_and(|(a, b)| plain(a) != plain(b))
+            })
+            .map(|other| other.iter().skip(1).step_by(2).map(plain).collect())
             .collect();
-        Some(replies.len().saturating_sub(1))
+        Some(others.len())
     }
 
     /// The same work without one of its pieces, if the line stays the same

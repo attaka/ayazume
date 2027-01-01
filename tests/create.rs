@@ -5,7 +5,7 @@ use ayazume::create::{
     dice::Dice,
     inspect::{inspect, Rival},
     judge::{follow, Fault, Judge, Keeps, Work},
-    level::{level, played, raw, values, Turn, LONGEST, MEASURES, SCORED, SHORTEST},
+    level::{gauge, level, played, raw, values, Turn, LONGEST, MEASURES, SCORED, SHORTEST},
     mend::mend,
     motif::{charm, Kind},
     norm::{BIAS, HABITS, NORMS, ORDINARY, PRIZE},
@@ -152,6 +152,37 @@ fn against_force(starts: &[&str], use_it: fn(&Diagram) -> bool, blocks: bool) {
             Err(Fault::Open) if blocks => {}
             Err(e) => panic!("{name}: {e:?}"),
         }
+    }
+}
+
+/// A free choice of the piece that blocks is not another defence.
+#[test]
+fn any_block_on_a_square_is_one_defence() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let mut dice = Dice::new(1);
+    let start = Diagram::parse("7lk/9/7G1/6R2/9/9/9/9/9 b - 1").unwrap();
+    let mut found = 0;
+    while found < 5 {
+        let Ok(w) = judge.judge(&near(&start, &mut dice), 3, 3, 3) else {
+            continue;
+        };
+        let block = w.line[1];
+        if block.drop_kind.is_none() {
+            continue;
+        }
+        // All that last as long, by their squares.
+        let mut force = Force::default();
+        let replies = legal_moves(&w.at[1]).into_iter();
+        let long = replies.filter(|&m| force.length(&w.at[1].apply(m), 3) == Some(1));
+        let long: Vec<Move> = long.collect();
+        let same = long
+            .iter()
+            .filter(|m| m.drop_kind.is_some() && m.to == block.to);
+        if same.clone().count() < 2 || same.count() < long.len() {
+            continue;
+        }
+        assert_eq!(judge.equals(&w), Some(0), "{}", w.diagram.sfen());
+        found += 1;
     }
 }
 
@@ -638,7 +669,10 @@ fn chances_add_up<const N: usize>(turns: &[Turn<N>], surprise: impl Fn(usize, Tu
 
 #[test]
 fn a_surprise_is_a_chance_in_bits() {
-    let r = raw(&sample(&mut Judge::new(50_000, 1_000_000, 8), 1));
+    let r = raw(
+        &mut gauge(),
+        &sample(&mut Judge::new(50_000, 1_000_000, 8), 1),
+    );
     assert_eq!(r.checks.len(), r.answers.len() + 1);
     chances_add_up(&r.checks, |i, t| {
         let mut r = r.clone();
@@ -655,12 +689,12 @@ fn a_surprise_is_a_chance_in_bits() {
 #[test]
 fn a_level_is_the_sum_of_its_points() {
     let mut judge = Judge::new(50_000, 1_000_000, 8);
-    let mut scores = vec![];
+    let (mut used, mut scores) = (gauge(), vec![]);
     for i in 0..SAMPLES.len() {
         let w = sample(&mut judge, i);
-        let x = level(&raw(&w));
-        // What the judge has seen before makes no difference.
-        assert_eq!(x, level(&raw(&sample(&mut judge, i))));
+        let x = level(&raw(&mut used, &w));
+        // What the gauge has seen before makes no difference.
+        assert_eq!(x, level(&raw(&mut gauge(), &w)));
         let points: Vec<f32> = x.measures.iter().filter_map(|m| m.points).collect();
         assert_eq!((points.len(), x.measures.len()), (SCORED, MEASURES));
         assert!((BIAS + points.iter().sum::<f32>() - x.score).abs() < 1e-4);
@@ -682,7 +716,7 @@ fn a_level_ignores_reflection() {
         Move { from, to, ..*m }
     });
     let other = played(&mut judge, &w.diagram.mirrored(), &line.collect::<Vec<_>>()).unwrap();
-    let (a, b) = (raw(&w), raw(&other));
+    let (a, b) = (raw(&mut gauge(), &w), raw(&mut gauge(), &other));
     assert_eq!((a.given, a.dull, a.last), (b.given, b.dull, b.last));
     let near = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3);
     assert!(near(&values(&a, &HABITS).1, &values(&b, &HABITS).1));
@@ -726,4 +760,30 @@ fn the_command_rates_a_work() {
         &["create", "--level", "8k/9/8P/9/9/9/9/9/9 b G 1"],
         &format!("{SHORTEST} to {LONGEST} plies"),
     );
+}
+
+#[test]
+fn a_search_for_prize_works_rates_the_level() {
+    let file = concat!(env!("CARGO_TARGET_TMPDIR"), "/prize.txt");
+    std::fs::write(file, "6g2/7k1/6Nn1/5R1p1/8+R/9/9/1+B7/9 b - 1\n").unwrap();
+    let args =
+        "create --aim prize --steps 600 --visits 2000 --threads 2 --plies 9-15 --seed 1 --from";
+    let out = ayazume(&args.split(' ').chain([file]).collect::<Vec<_>>());
+    let field = |l: &str, name: &str| {
+        let from = l.split_once(&format!("\"{name}\":")).unwrap().1;
+        let end = from.find([',', '}']).unwrap();
+        from[..end].trim_matches('"').to_string()
+    };
+    let first = out.lines().next().unwrap();
+    let sfen = field(first, "sfen");
+    // The level is the one that the work gets on its own.
+    let alone = ayazume(&["create", "--level", &sfen]);
+    assert_eq!(field(first, "prize"), field(&alone, "prize"), "{sfen}");
+    assert_eq!(field(first, "verdict"), field(&alone, "verdict"), "{sfen}");
+
+    let long = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+        .args(["create", "--aim", "prize", "--plies", "9-31"])
+        .output()
+        .unwrap();
+    assert!(!long.status.success());
 }
