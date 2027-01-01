@@ -285,34 +285,51 @@ impl Diagram {
         out
     }
 
+    /// A square within `reach` of another one.
+    pub fn near(square: usize, reach: usize, dice: &mut Dice) -> usize {
+        loop {
+            let file = square % 9 + dice.below(2 * reach + 1);
+            let rank = square / 9 + dice.below(2 * reach + 1);
+            if (reach..9 + reach).contains(&file) && (reach..9 + reach).contains(&rank) {
+                return (rank - reach) * 9 + file - reach;
+            }
+        }
+    }
+
+    /// Throw in up to so many pieces of each side around the king.
+    pub fn scatter(
+        &mut self,
+        king: usize,
+        kinds: &[usize],
+        ours: usize,
+        guards: usize,
+        dice: &mut Dice,
+    ) {
+        const GUARDS: [usize; 16] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 0, 2];
+        for i in 0..ours + guards {
+            let guard = i >= ours;
+            let to = Self::near(king, if guard { 2 } else { 3 }, dice);
+            let kinds = if guard { &GUARDS } else { kinds };
+            let c = code(kinds[dice.below(kinds.len())], guard);
+            if self.squares[to] == 0 && !stuck(c, to) {
+                self.squares[to] = c;
+            }
+        }
+    }
+
     /// A few pieces thrown around a king near the top right corner.
     pub fn random(dice: &mut Dice) -> Self {
         // Twice or more where a kind is to come up more often.
         const OURS: [usize; 20] = [
             6, 6, 13, 5, 5, 12, 3, 3, 3, 2, 2, 4, 0, 0, 0, 1, 8, 8, 13, 12,
         ];
-        const GUARDS: [usize; 16] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 6, 0, 2];
         const HAND: [usize; 12] = [6, 5, 4, 4, 4, 3, 3, 3, 2, 2, 1, 0];
         let mut d = Self::empty();
         let (file, rank) = (5 + dice.below(4), dice.below(4));
-        d.squares[rank * 9 + file] = KING;
+        let king = rank * 9 + file;
+        d.squares[king] = KING;
         let (ours, guards) = (1 + dice.below(4), 1 + dice.below(5));
-        for i in 0..ours + guards {
-            let guard = i >= ours;
-            let reach = if guard { 2 } else { 3 };
-            let to = loop {
-                let file = file + dice.below(2 * reach + 1);
-                let rank = rank + dice.below(2 * reach + 1);
-                if (reach..9 + reach).contains(&file) && (reach..9 + reach).contains(&rank) {
-                    break (rank - reach) * 9 + file - reach;
-                }
-            };
-            let kinds: &[usize] = if guard { &GUARDS } else { &OURS };
-            let c = code(kinds[dice.below(kinds.len())], guard);
-            if d.squares[to] == 0 && !stuck(c, to) {
-                d.squares[to] = c;
-            }
-        }
+        d.scatter(king, &OURS, ours, guards, dice);
         for _ in 0..dice.below(4) {
             d.hand[HAND[dice.below(HAND.len())]] += 1;
         }
@@ -330,7 +347,7 @@ impl Diagram {
         let c = code(kinds[dice.below(kinds.len())], false);
         for _ in 0..12 {
             let to = dice.below(squares);
-            if d.squares[to] == 0 && !stuck(c, to) && distance(to, rank * 9 + file) >= away {
+            if d.squares[to] == 0 && !stuck(c, to) && distance(to, king) >= away {
                 d.squares[to] = c;
                 break;
             }

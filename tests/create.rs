@@ -10,6 +10,7 @@ use ayazume::create::{
     notation::japanese,
     score::{features, measure, score},
     sheet::Sheet,
+    trap::{before, trap},
     undo::earlier,
 };
 use rust_tsume::{
@@ -534,6 +535,49 @@ fn the_same_seed_gives_the_same_works() {
     assert!(first.lines().count() > 3, "{first}");
     assert_eq!(first, run("5"));
     assert_ne!(first, run("6"));
+}
+
+#[test]
+fn a_trap_opens_only_without_the_promotion() {
+    let mut dice = Dice::new(1);
+    let (mut traps, mut starts) = (0, 0);
+    for (d, at) in (0..100_000).filter_map(|_| trap(&mut dice)) {
+        traps += 1;
+        let b = d.board().unwrap();
+        let mut other = d.clone();
+        other.squares[at] = code(promoted(kind(d.squares[at])).unwrap(), false);
+        let front = d.king().unwrap() as u8 + 9;
+        let drops = |b: &Board| {
+            let pawn = |m: &&Move| m.to == front && m.drop_kind.is_some_and(|k| k.index() == 0);
+            legal_moves(b).iter().filter(pawn).count()
+        };
+        assert_eq!((drops(&b), drops(&other.board().unwrap())), (1, 0));
+        for x in before(&d, at) {
+            starts += 1;
+            let x = x.board().unwrap();
+            let checks = checking_moves(&x);
+            let here = |m: &&Move| m.to as usize == at && m.from.is_some();
+            assert!(checks.iter().filter(here).any(|&m| {
+                let promoting = Move { promote: true, ..m };
+                let after = x.apply(m);
+                let mut next = legal_moves(&after).into_iter().map(|r| after.apply(r));
+                !m.promote && checks.contains(&promoting) && next.any(|c| c.hash == b.hash)
+            }));
+        }
+    }
+    assert!(traps > 50 && starts > 50, "{traps} {starts}");
+}
+
+#[test]
+fn every_work_shows_the_wanted_motif() {
+    let file = concat!(env!("CARGO_TARGET_TMPDIR"), "/motif.txt");
+    std::fs::write(file, "7p1/7k1/6R1R/9/9/9/9/9/9 b P 1\n").unwrap();
+    let name = Kind::Unpromoted.name();
+    let args = "create --steps 4000 --threads 2 --plies 3-9 --seed 1 --flaws --motif";
+    let args = args.split(' ').chain([name, "--from", file]);
+    let out = ayazume(&args.collect::<Vec<_>>());
+    assert!(out.lines().count() > 1, "{out}");
+    assert!(out.lines().all(|l| l.contains(name)), "{out}");
 }
 
 #[test]

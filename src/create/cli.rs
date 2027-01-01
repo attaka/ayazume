@@ -5,6 +5,7 @@ use super::{
     inspect::{inspect, Report},
     judge::{Fault, Flaws, Judge},
     mend::mend,
+    motif::Kind,
     sheet::Sheet,
     shelf::{appraise, ending, evolve, settle, Aim, Entry, Limit, Plan, Way},
 };
@@ -18,7 +19,7 @@ use std::{
 
 pub const USAGE: &str = "\
 ayazume create [--plies 7-15] [--ms 60000 | --steps N] [--threads 4] [--top 5] [--seed N] \
-[--aim charm|hard] [--visits 2500] [--flaws] [--from FILE] [--known FILE]
+[--aim charm|hard] [--motif NAME] [--visits 2500] [--flaws] [--from FILE] [--known FILE]
 ayazume create --inspect SFEN [--kif]
 ayazume create --mend SFEN --line \"USI MOVES\" [--ms 10000] [--top 5]
 ayazume create --extend SFEN [--plies N-M] [--ms 60000] [--top 5]";
@@ -64,6 +65,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
             aim: Aim::Charm,
             visits: 2_500,
             given_only: false,
+            motif: None,
         },
         top: 5,
         flaws: false,
@@ -106,6 +108,12 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
                     "hard" => Aim::Hard,
                     _ => return Err(USAGE.into()),
                 }
+            }
+            "--motif" => {
+                let names = Kind::ALL.map(Kind::name);
+                let i = names.iter().position(|&n| n == value);
+                let i = i.ok_or_else(|| format!("--motif takes one of {}", names.join(" ")))?;
+                o.plan.motif = Some(Kind::ALL[i]);
             }
             "--visits" => o.plan.visits = value.parse()?,
             "--from" => o.from = Some(value),
@@ -266,7 +274,7 @@ fn create(out: &mut impl Write, o: &Options, mut given: Vec<Diagram>) -> Result<
             continue;
         };
         if flaws.none() || o.flaws {
-            settle(&mut judge, o.plan.aim, &mut x);
+            settle(&mut judge, &o.plan, &mut x);
             chosen.push((x, flaws));
         }
     }
@@ -303,7 +311,7 @@ fn look(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
     } = report;
     let known = flaws.is_some();
     let flaws = flaws.unwrap_or_default();
-    let x = appraise(&mut judge, o.plan.aim, work, flaws.equal, Way::Given);
+    let x = appraise(&mut judge, &o.plan, work, flaws.equal, Way::Given);
     if o.kif {
         // Here a doubt costs no more than a remark.
         judge.allow(SURE.0);
@@ -348,7 +356,7 @@ fn repair(out: &mut impl Write, o: &Options, d: &Diagram) -> Result<()> {
             continue;
         };
         if flaws.none() || o.flaws {
-            let mut x = appraise(&mut judge, o.plan.aim, w, flaws.equal, Way::Mend);
+            let mut x = appraise(&mut judge, &o.plan, w, flaws.equal, Way::Mend);
             (x.from, x.seed) = (Some(d.clone()), o.plan.seed);
             all.push((x, flaws));
         }

@@ -10,4 +10,5 @@ pub mod notation;
 pub mod score;
 pub mod sheet;
 pub mod shelf;
+pub mod trap;
 pub mod undo;

@@ -6,6 +6,7 @@ use super::{
     judge::{Fault, Judge, Work},
     motif::{charm, Charm, Kind},
     score::{features, measure, score, Features},
+    trap::{before, trap},
 };
 use rust_tsume::board::Move;
 use std::{
@@ -42,6 +43,8 @@ pub struct Plan {
     pub visits: u64,
     /// Go on from the given diagrams only, without random ones.
     pub given_only: bool,
+    /// What every work has to show.
+    pub motif: Option<Kind>,
 }
 
 /// How a diagram came about.
@@ -122,6 +125,8 @@ const EARLY: f64 = 0.15;
 /// two rounds the islands draw from all that was found.
 const ROUND: (f64, f64) = (60.0, 20_000.0);
 const ROUNDS: usize = 3;
+/// What a work without the wanted motif loses, more than it can make up for.
+const LACKING: f32 = 20.0;
 
 pub fn ending(w: &Work) -> &[Move] {
     &w.line[w.plies().saturating_sub(END)..]
@@ -252,13 +257,18 @@ impl Island {
             if !random {
                 return None;
             }
-            let seeds = (0..30).map(|_| Candidate {
-                diagram: Diagram::random(&mut self.dice),
-                way: Way::Seed,
-                least: 1,
-                guess: 3,
-            });
-            return Some((seeds.collect(), None));
+            let seeds = match self.plan.motif {
+                Some(Kind::Unpromoted) => self.declined(),
+                _ => (0..30)
+                    .map(|_| Candidate {
+                        diagram: Diagram::random(&mut self.dice),
+                        way: Way::Seed,
+                        least: 1,
+                        guess: 3,
+                    })
+                    .collect(),
+            };
+            return Some((seeds, None));
         };
         let most = self.plan.most;
         let x = &mut self.cells.get_mut(&cell).unwrap()[i];
@@ -295,6 +305,30 @@ impl Island {
             })
             .collect();
         Some((batch, Some(d)))
+    }
+
+    /// Diagrams that begin with a promotion declined, if the limit does not
+    /// come first.
+    fn declined(&mut self) -> Vec<Candidate> {
+        let mut out = vec![];
+        while out.is_empty() && !self.past(1.0) {
+            let Some((d, at)) = trap(&mut self.dice) else {
+                continue;
+            };
+            self.tally.judged += 1;
+            let most = self.plan.most.saturating_sub(2) as u16;
+            let Ok(w) = self.judge.judge(&d, 1, most, 5) else {
+                continue;
+            };
+            let plies = w.plies() + 2;
+            out.extend(before(&d, at).into_iter().map(|diagram| Candidate {
+                diagram,
+                way: Way::Seed,
+                least: plies,
+                guess: plies,
+            }));
+        }
+        out
     }
 
     /// A work to go on from: any length as often as any other, then half the
@@ -372,7 +406,7 @@ impl Island {
         f.refute = 9.4;
         let hard = score(&f, work.plies(), equal, work.last.len());
         let charm = charm(&mut self.judge, &work);
-        let rating = rate(self.plan.aim, hard, &charm, equal, work.last.len());
+        let rating = rate(&self.plan, hard, &charm, equal, work.last.len());
         Entry {
             work,
             charm,
@@ -441,14 +475,16 @@ impl Island {
     }
 }
 
-pub fn rate(aim: Aim, hard: f32, charm: &Charm, equal: usize, last: usize) -> f32 {
-    match aim {
+pub fn rate(plan: &Plan, hard: f32, charm: &Charm, equal: usize, last: usize) -> f32 {
+    let lacks = plan.motif.is_some_and(|k| charm.of(k) == 0.0);
+    let points = match plan.aim {
         Aim::Hard => hard,
         Aim::Charm => {
             // Neither is worth much without the other, and flaws count twice.
             charm.total() + hard - 0.5 * last as f32 - 0.5 * equal.min(4) as f32
         }
-    }
+    };
+    points - if lacks { LACKING } else { 0.0 }
 }
 
 /// What an island starts a later round from: a few works, each with an ending
@@ -551,13 +587,16 @@ pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
             all.extend(found);
             tally.add(&part);
         }
+        if let Some(k) = plan.motif {
+            all.retain(|x| x.charm.of(k) > 0.0);
+        }
         sift(&mut all);
     }
     (all, tally)
 }
 
 /// A work from elsewhere, measured in full.
-pub fn appraise(judge: &mut Judge, aim: Aim, work: Work, equal: usize, way: Way) -> Entry {
+pub fn appraise(judge: &mut Judge, plan: &Plan, work: Work, equal: usize, way: Way) -> Entry {
     let mut x = Entry {
         charm: charm(judge, &work),
         features: features(&work),
@@ -570,14 +609,14 @@ pub fn appraise(judge: &mut Judge, aim: Aim, work: Work, equal: usize, way: Way)
         turns: (0, 0),
         work,
     };
-    settle(judge, aim, &mut x);
+    settle(judge, plan, &mut x);
     x
 }
 
 /// Measure what was guessed while looking for works.
-pub fn settle(judge: &mut Judge, aim: Aim, x: &mut Entry) {
+pub fn settle(judge: &mut Judge, plan: &Plan, x: &mut Entry) {
     measure(judge, &x.work, &mut x.features);
     let (plies, last) = (x.work.plies(), x.work.last.len());
     x.hard = score(&x.features, plies, x.equal, last);
-    x.rating = rate(aim, x.hard, &x.charm, x.equal, last);
+    x.rating = rate(plan, x.hard, &x.charm, x.equal, last);
 }
