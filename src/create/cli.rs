@@ -20,7 +20,7 @@ use std::{
 
 pub const USAGE: &str = "\
 ayazume create [--plies 7-15] [--ms 60000 | --steps N] [--threads 4] [--top 5] [--seed N] \
-[--aim charm|hard|prize] [--motif NAME] [--visits N] [--flaws] [--from FILE] [--known FILE]
+[--aim charm|hard|prize|only] [--motif NAME] [--visits N] [--flaws] [--from FILE] [--known FILE]
 ayazume create --inspect SFEN [--kif]
 ayazume create --level SFEN [--line \"USI MOVES\"]
 ayazume create --mend SFEN --line \"USI MOVES\" [--ms 10000] [--top 5]
@@ -111,6 +111,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
                     "charm" => Aim::Charm,
                     "hard" => Aim::Hard,
                     "prize" => Aim::Prize,
+                    "only" => Aim::Only,
                     _ => return Err(USAGE.into()),
                 }
             }
@@ -140,17 +141,23 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
     }
     (o.plan.least, o.plan.most) = plies.unwrap_or((o.plan.least, o.plan.most));
     o.plan.limit = limit.unwrap_or(o.plan.limit);
-    if o.plan.aim == Aim::Prize {
+    match o.plan.aim {
         // Deep works take more visits than others to judge.
-        o.plan.visits = 12_000;
+        Aim::Prize => o.plan.visits = 12_000,
+        Aim::Only => o.plan.visits = 5_000,
+        _ => {}
     }
     o.plan.visits = visits.unwrap_or(o.plan.visits);
     let p = &o.plan;
     if !(1..=p.most).contains(&p.least) || p.most > LONGEST {
         return Err(format!("--plies takes lengths up to {LONGEST}, such as 7-15").into());
     }
-    if p.aim == Aim::Prize && p.most > level::LONGEST {
-        return Err(format!("--aim prize takes lengths up to {}", level::LONGEST).into());
+    if p.aim.levels() && p.most > level::LONGEST {
+        return Err(format!(
+            "--aim {{prize|only}} takes lengths up to {}",
+            level::LONGEST
+        )
+        .into());
     }
     if !(1..=64).contains(&p.threads) {
         return Err("--threads must be in 1..=64".into());

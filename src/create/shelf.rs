@@ -3,12 +3,14 @@
 use super::{
     diagram::Diagram,
     dice::Dice,
+    draft::{Draft, Drafts},
     judge::{Fault, Judge, Work},
     level::{gauge, level, raw, shallow, Level, LEAST, SCORED},
     motif::{charm, Charm, Kind},
     norm::WEIGHTS,
     score::{features, measure, score, Features},
     trap::{before, trap},
+    undo::earlier,
 };
 use rust_tsume::board::Move;
 use std::{
@@ -25,6 +27,16 @@ pub enum Aim {
     Hard,
     /// A high level among prize works, without a weak side.
     Prize,
+    /// The same, and again and again a drop that could be no other: of a piece
+    /// that blocks, or of one that checks from afar.
+    Only,
+}
+
+impl Aim {
+    /// Is the level among prize works measured?
+    pub fn levels(self) -> bool {
+        matches!(self, Aim::Prize | Aim::Only)
+    }
 }
 
 /// When to stop.
@@ -56,7 +68,7 @@ impl Plan {
     /// Of the 46 prize works that could be checked, 43 have no more than 3, and
     /// 22 have some.
     pub fn spares(&self, equal: usize) -> bool {
-        equal == 0 || self.aim == Aim::Prize && equal <= 3
+        equal == 0 || self.aim.levels() && equal <= 3
     }
 }
 
@@ -124,7 +136,7 @@ impl Tally {
     }
 }
 
-/// Length, chief motif, pieces given up.
+/// Length, chief motif, pieces given up or drops that could be no other.
 type Cell = (usize, Option<Kind>, usize);
 
 const PER_CELL: usize = 16;
@@ -155,6 +167,7 @@ struct Island {
     judge: Judge,
     gauge: Judge,
     cells: BTreeMap<Cell, Vec<Entry>>,
+    drafts: Drafts,
     /// Begin with random diagrams for a while, as there is nothing else.
     fresh: bool,
     seen: HashSet<Diagram>,
@@ -179,6 +192,7 @@ impl Island {
             judge: Judge::new(plan.visits, 60_000, 2),
             gauge: gauge(),
             cells: BTreeMap::new(),
+            drafts: Drafts::default(),
             fresh: true,
             seen: HashSet::new(),
             tally: Tally::default(),
@@ -200,7 +214,16 @@ impl Island {
 
     /// Begin with the given diagrams and the works of earlier islands, then
     /// look for more until the limit.
-    fn run(mut self, given: Vec<Diagram>, works: Vec<Entry>) -> (Vec<Entry>, Tally) {
+    fn run(
+        mut self,
+        given: Vec<Diagram>,
+        works: Vec<Entry>,
+        drafts: Vec<Draft>,
+    ) -> (Vec<Entry>, Vec<Draft>, Tally) {
+        for x in drafts {
+            self.seen.insert(x.diagram.clone());
+            self.drafts.place(x);
+        }
         for mut x in works {
             x.turns = (0, 0);
             self.seen.insert(x.work.diagram.clone());
@@ -221,6 +244,15 @@ impl Island {
         self.judge.allow(self.plan.visits);
         self.fresh = self.cells.is_empty();
         while !self.past(1.0) {
+            if !self.drafts.is_empty() && self.dice.below(40) > 0 {
+                for _ in 0..40 {
+                    if self.past(1.0) {
+                        break;
+                    }
+                    self.redraft();
+                }
+                continue;
+            }
             let Some((batch, from)) = self.next() else {
                 break;
             };
@@ -257,7 +289,55 @@ impl Island {
             }
         }
         let all = self.cells.into_values().flatten().collect();
-        (all, self.tally)
+        (all, self.drafts.into_all().collect(), self.tally)
+    }
+
+    /// Go on from a draft, or from a work, to something near it.
+    fn redraft(&mut self) {
+        let work = match self.dice.below(4) {
+            0 => self.choose(),
+            _ => None,
+        };
+        let (d, at) = match (work, self.drafts.choose(&mut self.dice)) {
+            (Some((cell, i)), _) => {
+                let w = &self.cells[&cell][i].work;
+                (&w.diagram, &w.at)
+            }
+            (_, Some(x)) => (&x.diagram, &x.at),
+            _ => return,
+        };
+        let (n, dice) = (at.len() - 1, &mut self.dice);
+        let (way, diagram, guess) = match dice.below(20) {
+            0..=12 => {
+                let mut next = dice.pick(&mut d.changes(REACH));
+                if dice.below(3) == 0 {
+                    next = next.and_then(|d| dice.pick(&mut d.changes(REACH)));
+                }
+                (Way::Change, next, n)
+            }
+            13..=17 => {
+                let all = earlier(d).into_iter().map(|s| (s.diagram, s.weight));
+                let next = dice.deal(all.collect()).into_iter().next();
+                (Way::Undo, next, n + 2)
+            }
+            // The line without its first moves.
+            _ => {
+                let skip = 2 * (1 + dice.below(n / 2));
+                let rest = (skip + 4 < n).then(|| Diagram::of(&at[skip]));
+                (Way::Change, rest, n.saturating_sub(skip))
+            }
+        };
+        let (Some(diagram), true) = (diagram, guess <= self.plan.most) else {
+            return;
+        };
+        let (from, least) = (d.clone(), 5);
+        let c = Candidate {
+            diagram,
+            way,
+            least,
+            guess,
+        };
+        self.attempt(&c, Some(&from));
     }
 
     /// The next diagrams to judge, and what they come from. None if there is
@@ -301,7 +381,7 @@ impl Island {
             (Way::Change, x.turns.1 - 1, 40, plies)
         };
         let all: Vec<(Diagram, f32)> = match way {
-            Way::Undo => super::undo::earlier(&d)
+            Way::Undo => earlier(&d)
                 .into_iter()
                 .map(|s| (s.diagram, s.weight))
                 .collect(),
@@ -362,7 +442,7 @@ impl Island {
         let low = |dice: &mut Dice, n: usize| dice.below(n).min(dice.below(n));
         let cells: Vec<Cell> = self.cells.keys().filter(|c| c.0 == n).copied().collect();
         let wide = match self.plan.aim {
-            Aim::Prize => 1,
+            Aim::Prize | Aim::Only => 1,
             _ => 4,
         };
         if self.dice.below(8) < wide {
@@ -405,6 +485,10 @@ impl Island {
                 _ => return None,
             }
         }
+        if self.plan.aim == Aim::Only {
+            self.draft(c, from);
+            return None;
+        }
         let most = (c.guess + 8).min(self.plan.most) as u16;
         let r = self.judge.judge(
             &c.diagram,
@@ -430,6 +514,54 @@ impl Island {
         None
     }
 
+    /// Keep what has drops that could be no other, complete or not.
+    fn draft(&mut self, c: &Candidate, from: Option<&Diagram>) {
+        let most = self.plan.most as u16;
+        let guess = most.min(c.guess as u16);
+        // What takes far longer to solve than what it comes from seldom has a mate.
+        let before = from.and_then(|d| self.judge.wins(&d.board()?));
+        if let Some(x) = before {
+            let visits = 4 * x.1.max(250);
+            self.judge.allow(visits.min(self.plan.visits));
+        }
+        let solved = self.judge.solve(&c.diagram, c.least as u16, most, guess);
+        if before.is_some() {
+            self.judge.allow(self.plan.visits);
+        }
+        let (line, at) = match solved {
+            Ok(x) => x,
+            Err(Fault::Surplus) => return self.tally.surplus += 1,
+            Err(Fault::Open) => return self.tally.open += 1,
+            Err(_) => return,
+        };
+        // To measure a work takes much longer than to draft one.
+        let worth = match Draft::new(
+            &mut self.judge,
+            &self.drafts,
+            &c.diagram,
+            line.clone(),
+            at.clone(),
+        ) {
+            Some(x) if x.cooked > 0 => {
+                self.tally.cooked += 1;
+                self.drafts.place(x);
+                return;
+            }
+            Some(x) => {
+                self.tally.complete += 1;
+                let flawless = x.last == 0;
+                self.drafts.place(x) && flawless
+            }
+            // Something has to be there to go on from.
+            None => self.drafts.is_empty(),
+        };
+        if worth {
+            if let Ok(w) = self.judge.beside(&c.diagram, line, at) {
+                self.shelve(w, c.way, from);
+            }
+        }
+    }
+
     fn entry(&mut self, work: Work, equal: usize, way: Way, from: Option<&Diagram>) -> Entry {
         let mut f = features(&work);
         f.solve = (self.judge.effort(&work.at[0], 30_000) as f32 + 1.0).log2();
@@ -437,7 +569,14 @@ impl Island {
         f.refute = 9.4;
         let hard = score(&f, work.plies(), equal, work.last.len());
         let charm = charm(&mut self.judge, &work);
-        let level = (self.plan.aim == Aim::Prize).then(|| level(&raw(&mut self.gauge, &work)));
+        // It takes as long to measure as dozens of diagrams to judge.
+        let (blocks, drops) = charm.only();
+        let worth = match self.plan.aim {
+            Aim::Prize => true,
+            Aim::Only => blocks + drops > 2,
+            _ => false,
+        };
+        let level = worth.then(|| level(&raw(&mut self.gauge, &work)));
         let rating = rate(
             &self.plan,
             hard,
@@ -462,6 +601,14 @@ impl Island {
     }
 
     fn cell(&self, x: &Entry) -> Cell {
+        if self.plan.aim == Aim::Only {
+            let (blocks, drops) = x.charm.only();
+            return (
+                x.work.plies(),
+                x.charm.chief(),
+                4 * blocks.min(3) + drops.min(3),
+            );
+        }
         let given_up = x.features.sacrifices.min(3);
         // What the defender does well earns few points, and yet prize works
         // seldom lack it.
@@ -525,10 +672,14 @@ impl Island {
 /// for a weak side.
 const ENOUGH: f32 = 1.0;
 
-fn all_round(level: &Level, charm: &Charm) -> f32 {
+/// What a work counts for whose level was not measured, and the least that any
+/// counts for.
+const UNKNOWN: f32 = -2.0;
+
+fn all_round(level: &Level) -> f32 {
     let apart = |i: usize| level.measures[i].apart.clamp(LEAST, ENOUGH);
     let scored: f32 = (0..SCORED).map(|i| WEIGHTS[i] * apart(i)).sum();
-    scored + 0.3 * apart(SCORED) + 0.1 * charm.total().min(8.0)
+    scored + 0.3 * apart(SCORED)
 }
 
 fn rate(
@@ -546,7 +697,16 @@ fn rate(
             // Neither is worth much without the other, and flaws count twice.
             charm.total() + hard - 0.5 * last as f32 - 0.5 * equal.min(4) as f32
         }
-        Aim::Prize => level.map_or(0.0, |x| all_round(x, charm)) - 0.15 * equal.min(8) as f32,
+        Aim::Prize | Aim::Only => {
+            let good = 0.1 * charm.total().min(8.0) - 0.15 * equal.min(8) as f32;
+            let level = level.map_or(UNKNOWN, all_round);
+            if plan.aim == Aim::Prize {
+                level + good
+            } else {
+                let (blocks, drops) = charm.only();
+                level.max(UNKNOWN) + good + 0.5 * (blocks + drops) as f32
+            }
+        }
     };
     points - if lacks { LACKING } else { 0.0 }
 }
@@ -627,6 +787,7 @@ pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
     };
     let (mut all, mut tally) = (vec![], Tally::default());
     let mut dice = Dice::new(plan.seed);
+    let mut drafts: Vec<Vec<Draft>> = vec![vec![]; plan.threads];
     for round in 0..rounds {
         let islands: Vec<_> = (0..plan.threads)
             .map(|thread| {
@@ -638,17 +799,24 @@ pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
                 } else {
                     works = parents(&plan, &all, &mut dice);
                 }
+                // Its own drafts, and a few of the others.
+                let mut kept = vec![];
+                for (i, x) in drafts.iter().enumerate() {
+                    let near = |_: &&Draft| i == thread || dice.below(10) == 0;
+                    kept.extend(x.iter().filter(near).cloned());
+                }
                 let seed = dice.roll();
                 std::thread::Builder::new()
                     // The search goes deep.
                     .stack_size(256 << 20)
-                    .spawn(move || Island::new(plan, seed).run(own, works))
+                    .spawn(move || Island::new(plan, seed).run(own, works, kept))
                     .expect("a thread")
             })
             .collect();
-        for island in islands {
-            let (found, part) = island.join().expect("an island");
+        for (island, kept) in islands.into_iter().zip(&mut drafts) {
+            let (found, rest, part) = island.join().expect("an island");
             all.extend(found);
+            *kept = rest;
             tally.add(&part);
         }
         if let Some(k) = plan.motif {
@@ -683,6 +851,9 @@ pub fn settle(judge: &mut Judge, plan: &Plan, x: &mut Entry) {
     measure(judge, &x.work, &mut x.features);
     let (plies, last) = (x.work.plies(), x.work.last.len());
     x.hard = score(&x.features, plies, x.equal, last);
-    x.level = (plan.aim == Aim::Prize).then(|| level(&raw(&mut gauge(), &x.work)));
+    x.level = plan
+        .aim
+        .levels()
+        .then(|| level(&raw(&mut gauge(), &x.work)));
     x.rating = rate(plan, x.hard, &x.charm, x.level.as_ref(), x.equal, last);
 }

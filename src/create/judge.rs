@@ -232,7 +232,7 @@ impl Judge {
     }
 
     /// Look at every check beside a line that is known to be a best one.
-    fn beside(&mut self, d: &Diagram, line: Vec<Move>, at: Vec<Board>) -> Result<Work, Fault> {
+    pub fn beside(&mut self, d: &Diagram, line: Vec<Move>, at: Vec<Board>) -> Result<Work, Fault> {
         let (mut tries, mut last) = (vec![], vec![]);
         let mut saviours = vec![];
         // The last ones are the cheapest, and as likely to mate.
@@ -351,6 +351,27 @@ impl Judge {
     pub fn within(&mut self, b: &Board, plies: u16) -> Option<bool> {
         self.exact.allow(self.nodes, None);
         self.exact.within(b, plies).ok()
+    }
+
+    /// What else could be dropped where the defender has dropped a piece, with
+    /// `left` plies to go after it: how many other pieces, and how many of
+    /// them hold out as well as it does, leaving the attacker nothing. None if
+    /// the budget runs out.
+    pub fn other_drops(&mut self, b: &Board, drop: &Move, left: u16) -> Option<(usize, usize)> {
+        let others = legal_moves(b)
+            .into_iter()
+            .filter(|m| m.to == drop.to && m.drop_kind.is_some() && m.drop_kind != drop.drop_kind);
+        let (mut all, mut equal) = (0, 0);
+        for m in others {
+            let after = b.apply(m);
+            if !self.within(&after, left)? {
+                return None;
+            }
+            self.exact.allow(self.nodes, None);
+            all += 1;
+            equal += !self.exact.outdone(&after, left)? as usize;
+        }
+        Some((all, equal))
     }
 
     /// Is the game over, but perhaps for blocks that are taken at once?

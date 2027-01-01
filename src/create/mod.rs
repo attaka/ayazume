@@ -2,6 +2,7 @@
 pub mod cli;
 pub mod diagram;
 pub mod dice;
+pub mod draft;
 pub mod inspect;
 pub mod judge;
 pub mod level;

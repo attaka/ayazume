@@ -3,6 +3,7 @@
 use ayazume::create::{
     diagram::{code, kind, promoted, theirs, Diagram, KING},
     dice::Dice,
+    draft::{Draft, Drafts},
     inspect::{inspect, Rival},
     judge::{follow, Fault, Judge, Keeps, Work},
     level::{gauge, level, played, raw, values, Turn, LONGEST, MEASURES, SCORED, SHORTEST},
@@ -183,6 +184,87 @@ fn any_block_on_a_square_is_one_defence() {
         }
         assert_eq!(judge.equals(&w), Some(0), "{}", w.diagram.sfen());
         found += 1;
+    }
+}
+
+/// A block is the only one if with every other piece the attacker mates sooner
+/// or has one left over.
+#[test]
+fn a_block_is_the_only_one_if_no_other_piece_lasts() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let mut force = Force::default();
+    let mut dice = Dice::new(1);
+    let (mut alone, mut others) = (0, 0);
+    while alone < 10 || others < 10 {
+        let Some(b) = Diagram::random(&mut dice).board() else {
+            continue;
+        };
+        for check in checking_moves(&b) {
+            let b = b.apply(check);
+            let mut drops = legal_moves(&b);
+            drops.retain(|m| m.drop_kind.is_some());
+            let mut mates = |m: &&Move| force.length(&b.apply(**m), 1) == Some(1);
+            let Some(block) = drops.iter().find(&mut mates) else {
+                continue;
+            };
+            let same = |m: &&Move| m.to == block.to && *m != block;
+            let rest: Vec<&Move> = drops.iter().filter(same).collect();
+            if !rest.iter().all(&mut mates) {
+                continue;
+            }
+            // The attacker mates at once in every case, but with what left?
+            let empty = |m: &&&Move| {
+                let c = b.apply(***m);
+                let ends = legal_moves(&c).into_iter().map(|m| c.apply(m));
+                let mut ends = ends.filter(|d| force.length(d, 0) == Some(0));
+                ends.all(|d| d.hand_black == [0; 7])
+            };
+            let equal = rest.iter().filter(empty).count();
+            let found = judge.other_drops(&b, block, 1);
+            assert_eq!(
+                found,
+                Some((rest.len(), equal)),
+                "{} {block:?}",
+                b.to_sfen()
+            );
+            if equal == 0 && !rest.is_empty() {
+                alone += 1;
+            } else {
+                others += 1;
+            }
+        }
+    }
+}
+
+/// The best drafts of each kind are kept, and few that end alike.
+#[test]
+fn a_shelf_of_drafts_keeps_the_best() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let mut dice = Dice::new(1);
+    let start = Diagram::parse("7lk/9/7G1/6R2/9/9/9/9/9 b - 1").unwrap();
+    let (mut drafts, mut all) = (Drafts::default(), vec![]);
+    assert!(drafts.choose(&mut dice).is_none());
+    while all.len() < 30 {
+        let d = near(&start, &mut dice);
+        let Ok((line, at)) = judge.solve(&d, 3, 5, 3) else {
+            continue;
+        };
+        let Some(x) = Draft::new(&mut judge, &Drafts::default(), &d, line, at) else {
+            continue;
+        };
+        let end = x.line[x.line.len() - 3..].to_vec();
+        let kind = (x.only, x.cooked, x.last > 0);
+        drafts.place(x.clone());
+        assert!(!drafts.place(x), "twice");
+        all.push((kind, end));
+    }
+    let kept: Vec<_> = drafts
+        .into_all()
+        .map(|x| ((x.only, x.cooked, x.last > 0), x.line))
+        .collect();
+    for (kind, end) in &all {
+        let alike = kept.iter().filter(|(k, l)| k == kind && l.ends_with(end));
+        assert!((1..=3).contains(&alike.count()));
     }
 }
 
@@ -764,26 +846,29 @@ fn the_command_rates_a_work() {
 
 #[test]
 fn a_search_for_prize_works_rates_the_level() {
-    let file = concat!(env!("CARGO_TARGET_TMPDIR"), "/prize.txt");
-    std::fs::write(file, "6g2/7k1/6Nn1/5R1p1/8+R/9/9/1+B7/9 b - 1\n").unwrap();
-    let args =
-        "create --aim prize --steps 600 --visits 2000 --threads 2 --plies 9-15 --seed 1 --from";
-    let out = ayazume(&args.split(' ').chain([file]).collect::<Vec<_>>());
-    let field = |l: &str, name: &str| {
-        let from = l.split_once(&format!("\"{name}\":")).unwrap().1;
-        let end = from.find([',', '}']).unwrap();
-        from[..end].trim_matches('"').to_string()
-    };
-    let first = out.lines().next().unwrap();
-    let sfen = field(first, "sfen");
-    // The level is the one that the work gets on its own.
-    let alone = ayazume(&["create", "--level", &sfen]);
-    assert_eq!(field(first, "prize"), field(&alone, "prize"), "{sfen}");
-    assert_eq!(field(first, "verdict"), field(&alone, "verdict"), "{sfen}");
+    for aim in ["prize", "only"] {
+        let file = format!("{}/{aim}.txt", env!("CARGO_TARGET_TMPDIR"));
+        std::fs::write(&file, "6g2/7k1/6Nn1/5R1p1/8+R/9/9/1+B7/9 b - 1\n").unwrap();
+        let args = format!(
+            "create --aim {aim} --steps 600 --visits 2000 --threads 2 --plies 9-15 --seed 1 --from"
+        );
+        let out = ayazume(&args.split(' ').chain([&*file]).collect::<Vec<_>>());
+        let field = |l: &str, name: &str| {
+            let from = l.split_once(&format!("\"{name}\":")).unwrap().1;
+            let end = from.find([',', '}']).unwrap();
+            from[..end].trim_matches('"').to_string()
+        };
+        let first = out.lines().next().unwrap();
+        let sfen = field(first, "sfen");
+        // The level is the one that the work gets on its own.
+        let alone = ayazume(&["create", "--level", &sfen]);
+        assert_eq!(field(first, "prize"), field(&alone, "prize"), "{sfen}");
+        assert_eq!(field(first, "verdict"), field(&alone, "verdict"), "{sfen}");
 
-    let long = Command::new(env!("CARGO_BIN_EXE_ayazume"))
-        .args(["create", "--aim", "prize", "--plies", "9-31"])
-        .output()
-        .unwrap();
-    assert!(!long.status.success());
+        let long = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args(["create", "--aim", aim, "--plies", "9-31"])
+            .output()
+            .unwrap();
+        assert!(!long.status.success());
+    }
 }
