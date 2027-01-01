@@ -4,7 +4,9 @@ use super::{
     diagram::Diagram,
     dice::Dice,
     judge::{Fault, Judge, Work},
+    level::{gauge, level, raw, shallow, Level, LEAST, SCORED},
     motif::{charm, Charm, Kind},
+    norm::WEIGHTS,
     score::{features, measure, score, Features},
     trap::{before, trap},
 };
@@ -21,6 +23,8 @@ pub enum Aim {
     Charm,
     /// Likeness to prize works in what makes them hard.
     Hard,
+    /// A high level among prize works, without a weak side.
+    Prize,
 }
 
 /// When to stop.
@@ -45,6 +49,15 @@ pub struct Plan {
     pub given_only: bool,
     /// What every work has to show.
     pub motif: Option<Kind>,
+}
+
+impl Plan {
+    /// Are so many other defences that last as long no reason to drop a work?
+    /// Of the 46 prize works that could be checked, 43 have no more than 3, and
+    /// 22 have some.
+    pub fn spares(&self, equal: usize) -> bool {
+        equal == 0 || self.aim == Aim::Prize && equal <= 3
+    }
 }
 
 /// How a diagram came about.
@@ -79,6 +92,8 @@ pub struct Entry {
     pub charm: Charm,
     pub features: Features,
     pub hard: f32,
+    /// Measured only if the works are to come near to prize works.
+    pub level: Option<Level>,
     /// What the shelf orders by.
     pub rating: f32,
     pub equal: usize,
@@ -138,6 +153,7 @@ struct Island {
     seed: u64,
     dice: Dice,
     judge: Judge,
+    gauge: Judge,
     cells: BTreeMap<Cell, Vec<Entry>>,
     /// Begin with random diagrams for a while, as there is nothing else.
     fresh: bool,
@@ -161,6 +177,7 @@ impl Island {
             seed,
             dice: Dice::new(seed),
             judge: Judge::new(plan.visits, 60_000, 2),
+            gauge: gauge(),
             cells: BTreeMap::new(),
             fresh: true,
             seen: HashSet::new(),
@@ -332,7 +349,8 @@ impl Island {
     }
 
     /// A work to go on from: any length as often as any other, then half the
-    /// time any cell, and half the time one of the best.
+    /// time any cell, and half the time one of the best. A high level is rare,
+    /// so under that aim the best get most of the time.
     fn choose(&mut self) -> Option<(Cell, usize)> {
         let mut lengths: Vec<usize> = self.cells.keys().map(|c| c.0).collect();
         lengths.dedup();
@@ -343,7 +361,11 @@ impl Island {
         let n = lengths[self.dice.below(lengths.len())];
         let low = |dice: &mut Dice, n: usize| dice.below(n).min(dice.below(n));
         let cells: Vec<Cell> = self.cells.keys().filter(|c| c.0 == n).copied().collect();
-        if self.dice.below(2) == 0 {
+        let wide = match self.plan.aim {
+            Aim::Prize => 1,
+            _ => 4,
+        };
+        if self.dice.below(8) < wide {
             let cell = cells[self.dice.below(cells.len())];
             let i = low(&mut self.dice, self.cells[&cell].len());
             return Some((cell, i));
@@ -374,6 +396,15 @@ impl Island {
             return None;
         }
         self.tally.judged += 1;
+        if self.plan.aim == Aim::Prize && !matches!(c.way, Way::Seed | Way::Given) {
+            // Most of what is made is solved at once. That is told long before
+            // anything else about it.
+            let b = c.diagram.board()?;
+            match self.judge.wins(&b) {
+                Some((true, visits)) if !shallow(visits, c.guess) => {}
+                _ => return None,
+            }
+        }
         let most = (c.guess + 8).min(self.plan.most) as u16;
         let r = self.judge.judge(
             &c.diagram,
@@ -406,12 +437,21 @@ impl Island {
         f.refute = 9.4;
         let hard = score(&f, work.plies(), equal, work.last.len());
         let charm = charm(&mut self.judge, &work);
-        let rating = rate(&self.plan, hard, &charm, equal, work.last.len());
+        let level = (self.plan.aim == Aim::Prize).then(|| level(&raw(&mut self.gauge, &work)));
+        let rating = rate(
+            &self.plan,
+            hard,
+            &charm,
+            level.as_ref(),
+            equal,
+            work.last.len(),
+        );
         Entry {
             work,
             charm,
             features: f,
             hard,
+            level,
             rating,
             equal,
             way,
@@ -421,14 +461,19 @@ impl Island {
         }
     }
 
-    fn cell(x: &Entry) -> Cell {
+    fn cell(&self, x: &Entry) -> Cell {
         let given_up = x.features.sacrifices.min(3);
-        (x.work.plies(), x.charm.chief(), given_up)
+        // What the defender does well earns few points, and yet prize works
+        // seldom lack it.
+        let defence = [Kind::BareBlock, Kind::Block, Kind::MovedBlock];
+        let shown = |k: &Kind| self.plan.aim == Aim::Prize && x.charm.of(*k) > 0.0;
+        let chief = defence.into_iter().find(shown).or(x.charm.chief());
+        (x.work.plies(), chief, given_up)
     }
 
     /// Would this work find a place if it were better by so much?
     fn fits(&self, x: &Entry, more: f32) -> bool {
-        let Some(v) = self.cells.get(&Self::cell(x)) else {
+        let Some(v) = self.cells.get(&self.cell(x)) else {
             return true;
         };
         let rating = x.rating + more;
@@ -442,7 +487,7 @@ impl Island {
     fn shelve(&mut self, w: Work, way: Way, from: Option<&Diagram>) {
         let equal = self.judge.equals(&w).unwrap_or(8);
         let mut x = self.entry(w, equal, way, from);
-        let sound = x.work.plies() >= 5 && equal == 0 && x.work.last.is_empty();
+        let sound = x.work.plies() >= 5 && self.plan.spares(equal) && x.work.last.is_empty();
         // What comes off makes it better, but takes time to find.
         if !self.fits(&x, if sound { 0.5 } else { 0.0 }) {
             return;
@@ -461,7 +506,8 @@ impl Island {
 
     /// Put a work that fits where it belongs.
     fn place(&mut self, x: Entry) {
-        let v = self.cells.entry(Self::cell(&x)).or_default();
+        let cell = self.cell(&x);
+        let v = self.cells.entry(cell).or_default();
         v.retain(|y| y.work.line != x.work.line);
         let end = ending(&x.work);
         let alike = |y: &Entry| ending(&y.work) == end;
@@ -475,7 +521,24 @@ impl Island {
     }
 }
 
-pub fn rate(plan: &Plan, hard: f32, charm: &Charm, equal: usize, last: usize) -> f32 {
+/// More than this above the usual, in standard deviations, does not make up
+/// for a weak side.
+const ENOUGH: f32 = 1.0;
+
+fn all_round(level: &Level, charm: &Charm) -> f32 {
+    let apart = |i: usize| level.measures[i].apart.clamp(LEAST, ENOUGH);
+    let scored: f32 = (0..SCORED).map(|i| WEIGHTS[i] * apart(i)).sum();
+    scored + 0.3 * apart(SCORED) + 0.1 * charm.total().min(8.0)
+}
+
+fn rate(
+    plan: &Plan,
+    hard: f32,
+    charm: &Charm,
+    level: Option<&Level>,
+    equal: usize,
+    last: usize,
+) -> f32 {
     let lacks = plan.motif.is_some_and(|k| charm.of(k) == 0.0);
     let points = match plan.aim {
         Aim::Hard => hard,
@@ -483,6 +546,7 @@ pub fn rate(plan: &Plan, hard: f32, charm: &Charm, equal: usize, last: usize) ->
             // Neither is worth much without the other, and flaws count twice.
             charm.total() + hard - 0.5 * last as f32 - 0.5 * equal.min(4) as f32
         }
+        Aim::Prize => level.map_or(0.0, |x| all_round(x, charm)) - 0.15 * equal.min(8) as f32,
     };
     points - if lacks { LACKING } else { 0.0 }
 }
@@ -490,9 +554,9 @@ pub fn rate(plan: &Plan, hard: f32, charm: &Charm, equal: usize, last: usize) ->
 /// What an island starts a later round from: a few works, each with an ending
 /// of its own. One island in four gets the kin of a single good work, to
 /// improve on it, and now and then one starts afresh.
-fn parents(all: &[Entry], dice: &mut Dice, afresh: bool) -> Vec<Entry> {
+fn parents(plan: &Plan, all: &[Entry], dice: &mut Dice) -> Vec<Entry> {
     // Flaws would pass on to what comes from them.
-    let sound = |x: &&Entry| x.equal == 0 && x.work.last.is_empty() && x.work.plies() >= 5;
+    let sound = |x: &&Entry| plan.spares(x.equal) && x.work.last.is_empty() && x.work.plies() >= 5;
     let mut pool: Vec<&Entry> = all.iter().filter(sound).collect();
     if pool.len() < 10 {
         pool = all.iter().filter(|x| x.work.plies() > 1).collect();
@@ -502,7 +566,7 @@ fn parents(all: &[Entry], dice: &mut Dice, afresh: bool) -> Vec<Entry> {
     let mut best = pool.clone();
     best.retain(|x| ends.insert(ending(&x.work)));
     let luck = dice.below(20);
-    if afresh && luck < 2 {
+    if !plan.given_only && luck < 2 {
         return vec![];
     }
     if luck < 7 && !best.is_empty() {
@@ -572,7 +636,7 @@ pub fn evolve(plan: &Plan, given: &[Diagram]) -> (Vec<Entry>, Tally) {
                     let all = given.iter().cycle().take(given.len().max(plan.threads));
                     own.extend(all.skip(thread).step_by(plan.threads).cloned());
                 } else {
-                    works = parents(&all, &mut dice, !plan.given_only);
+                    works = parents(&plan, &all, &mut dice);
                 }
                 let seed = dice.roll();
                 std::thread::Builder::new()
@@ -601,6 +665,7 @@ pub fn appraise(judge: &mut Judge, plan: &Plan, work: Work, equal: usize, way: W
         charm: charm(judge, &work),
         features: features(&work),
         hard: 0.0,
+        level: None,
         rating: 0.0,
         equal,
         way,
@@ -618,5 +683,6 @@ pub fn settle(judge: &mut Judge, plan: &Plan, x: &mut Entry) {
     measure(judge, &x.work, &mut x.features);
     let (plies, last) = (x.work.plies(), x.work.last.len());
     x.hard = score(&x.features, plies, x.equal, last);
-    x.rating = rate(plan, x.hard, &x.charm, x.equal, last);
+    x.level = (plan.aim == Aim::Prize).then(|| level(&raw(&mut gauge(), &x.work)));
+    x.rating = rate(plan, x.hard, &x.charm, x.level.as_ref(), x.equal, last);
 }
