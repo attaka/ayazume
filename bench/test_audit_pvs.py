@@ -85,6 +85,19 @@ class AuditTest(TestCase):
         self.assertEqual(score(output, pv, 'a b x d e'.split())['divergence_side'], 'Attacker')
         self.assertEqual(score(output, pv, ['a'])['divergence_side'], '')
 
+    def test_membership_and_minimality_are_independent(self):
+        pv = '2c2a 1a1b 2a2b+'.split()
+        for target in ('Shorter', 'Open', 'Least', 'Longer'):
+            output = ('pvs=Complete target_plies=3 count=1 twins=0 pvs_nodes=38\n'
+                      'pvs-line 2c2a 1a1b 2a2b+\n'
+                      f'target_state={target} others=0 open_checks=0 others_state=Complete\n'
+                      'unresolved_forks=0\n')
+            row = score(output, pv, pv)
+            self.assertTrue(row['included'])
+            self.assertEqual(row['shortest_match'], target == 'Least')
+            self.assertEqual(row['status'], 'NonMinimal' if target == 'Shorter' else 'Included')
+            self.assertFalse(score(output, pv, ['x'])['shortest_match'])
+
     def test_partial_run_and_failed_retry(self):
         with TemporaryDirectory() as tmp:
             refs, attempts, report = (Path(tmp)/name for name in ('refs', 'attempts', 'report'))
