@@ -163,6 +163,13 @@ struct Trail {
 }
 
 impl Trail {
+    // For a line of n plies. The longer it is, the less each position may
+    // cost if all of them are to be asked soon.
+    fn along(n: u16) -> Self {
+        const LONG: u16 = 150;
+        Self::new(if n < LONG { 16_000 } else { 1_000 })
+    }
+
     fn new(share: u64) -> Self {
         Self {
             share,
@@ -188,7 +195,7 @@ pub struct Effort {
     /// Horizons are 2k - 1. All up to low are refuted.
     low: u16,
     share: u64,
-    trail: Trail,
+    trail: Option<Trail>,
     /// Return at a shorter length that rests on assumed ones, unless it is
     /// the one put off.
     pub pause: bool,
@@ -200,7 +207,7 @@ impl Default for Effort {
         Self {
             low: 0,
             share: 50_000,
-            trail: Trail::new(50_000),
+            trail: None,
             pause: false,
             put_off: None,
         }
@@ -491,14 +498,22 @@ impl Exact {
     fn refine(&mut self, root: &Board, mut n: u16, enough: u16, trail: &mut Trail) -> Step<u16> {
         const NEAR: usize = 8;
         const PATIENCE: u64 = 40;
+        // Small shares are asked of every position: samples alone pass over
+        // the same cheap gain each time.
+        const FULL: u64 = 16_000;
         let budget = self.budget;
         let share = trail.share;
+        let full = share <= FULL;
         let mut line = self.spine(root, n, share);
         let mut since = self.nodes;
         loop {
             // The end of the line can take any time without a gain at its
             // start, which may be within reach by itself.
-            if self.nodes - since > PATIENCE * share {
+            let patience = match full {
+                true => PATIENCE.max(line.len() as u64),
+                false => PATIENCE,
+            };
+            if self.nodes - since > patience * share {
                 return Ok(n);
             }
             let (mut misses, mut skip) = (0, 0);
@@ -536,8 +551,10 @@ impl Exact {
                         trail.failed.insert((b.hash, *h));
                         // Harder with every ply from here on, so take
                         // samples of the rest only.
-                        misses += 1;
-                        skip = (1 << misses) / NEAR;
+                        if !full {
+                            misses += 1;
+                            skip = (1 << misses) / NEAR;
+                        }
                     }
                 }
             }
@@ -929,6 +946,7 @@ impl Exact {
                 return (Some(n), false);
             }
             if let Some(n) = best {
+                let trail = trail.get_or_insert_with(|| Trail::along(n));
                 match self.refine(root, n, 0, trail) {
                     Ok(n) => best = Some(n),
                     // What was reached on the way is not lost.
@@ -977,7 +995,7 @@ impl Exact {
                 }
             }
             *share *= 4;
-            if best.is_some() {
+            if let Some(trail) = trail {
                 *share = (*share).min(trail.share * 4);
             }
         }
