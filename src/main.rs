@@ -146,6 +146,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut exact_ms = None;
     let mut exact = false;
     let sfen = args.next().ok_or(usage)?;
+    if sfen == "create" {
+        drop(out);
+        return ayazume::create::cli::run(args);
+    }
     if sfen == "--help" {
         writeln!(
             out,

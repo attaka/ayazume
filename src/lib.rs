@@ -705,6 +705,7 @@ impl Search {
 }
 
 pub mod compose;
+pub mod create;
 pub mod evidence;
 pub mod exact;
 pub mod explain;
