@@ -2502,17 +2502,18 @@ impl Exact {
     // Starting estimate for a check: the replies left to prove. All blocks
     // count as one, since most of them fall to the same recapture. A piece
     // that is just taken counts as one more.
-    fn guess(&mut self, b: &mut Board, m: Move, key: Key) -> Res {
-        // Before a drop its square is still empty, which is cheaper to test.
-        let safe = m.from.is_none() && is_attacked(b, m.to, self.attacker);
-        let undo = b.make_move(m);
-        let (real, squares) = count_evasions(b);
+    fn guess(&mut self, b: &mut Board, m: Move, key: Key, view: Option<&CheckView>) -> Res {
+        let ((real, squares), lost) = if let Some(view) = view {
+            view.replies_and_hanging(b, m)
+        } else {
+            let undo = b.make_move(m);
+            let counts = count_evasions(b);
+            let lost = is_attacked(b, m.to, self.attacker.opp())
+                && attackers_of(b, m.to, self.attacker).is_empty();
+            b.unmake_move(m, undo);
+            (counts, lost)
+        };
         let n = real + squares.min(1);
-        let lost = n > 0
-            && !safe
-            && is_attacked(b, m.to, self.attacker.opp())
-            && (m.from.is_none() || attackers_of(b, m.to, self.attacker).is_empty());
-        b.unmake_move(m, undo);
         if n == 0 {
             self.store(key, 0, WON, 1);
             return WON;
@@ -2584,10 +2585,12 @@ impl Exact {
             });
         }
         self.moves.push(moves);
+        let mut view = None;
         for c in kids.iter_mut() {
-            c.res = self
-                .look(c.key, h - 1)
-                .unwrap_or_else(|| self.guess(b, c.mv, c.key));
+            c.res = self.look(c.key, h - 1).unwrap_or_else(|| {
+                let shared = view.get_or_insert_with(|| CheckView::new(b));
+                self.guess(b, c.mv, c.key, shared.as_ref())
+            });
             if c.res.pn == 0 {
                 let win = c.res;
                 self.children.push(kids);
