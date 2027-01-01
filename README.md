@@ -22,7 +22,7 @@ SFEN の手番を攻方とする。玉方持駒が省略されていれば残り
 
 ## 詰将棋を作る
 
-余詰も駒余りもない詰将棋を、無作為に置いた駒から作る。1行に1作のJSONを、手数ごとに点の高い順で出す。作り方、点の付け方、測定結果は [詰将棋の創作機能](docs/create-design.md)。
+余詰も駒余りもない詰将棋を、無作為に置いた駒から作る。1行に1作のJSONを、手数ごとに点の高い順で出す。作り方、点の付け方、測定結果は [詰将棋の創作機能](docs/create-design.md)。評価の根拠と読み方は [看寿賞級かどうかの評価](docs/prize-level.md)。
 
 ~~~sh
 target/release/ayazume create --plies 7-15 --ms 60000 > works.json       # 作る
@@ -30,6 +30,7 @@ target/release/ayazume create --plies 7-17 --ms 600000 --from works.json # 続�
 target/release/ayazume create --motif 打歩詰回避の不成 --ms 600000      # 手筋を指定して作る
 target/release/ayazume create --inspect "$sfen"                          # 余詰・迂回・非限定・傷を調べる
 target/release/ayazume create --inspect "$sfen" --kif > work.kifu        # 変化と紛れを付けた棋譜
+target/release/ayazume create --level "$sfen"                            # 看寿賞級かどうかを評価する（3〜29手）
 target/release/ayazume create --mend "$sfen" --line "$moves"             # 手順を保って余詰を直す
 target/release/ayazume create --extend "$sfen"                           # 2手以上長い作品を探す
 ~~~
