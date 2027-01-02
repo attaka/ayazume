@@ -100,7 +100,12 @@ fn a_gui_gets_the_line_of_a_mate() {
             hello.iter().any(|l| l.contains("USI_Hash type spin")),
             "{hello:?}"
         );
+        assert!(
+            hello.iter().any(|l| l.contains("Threads type spin")),
+            "{hello:?}"
+        );
         e.send("setoption name USI_Hash value 16");
+        e.send("setoption name Threads value 2");
         e.send("setoption name USI_Ponder value true");
         e.send("isready");
         assert_eq!(e.until("readyok"), ["readyok"]);
@@ -207,7 +212,12 @@ fn the_length_is_optional() {
     let log = e.ask(LONG, "go mate infinite");
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(log[1].ends_with("最短かどうかは未確認"), "{log:?}");
-    for bad in ["LengthSearchMs value x", "USI_Hash value 0", "Nothing"] {
+    for bad in [
+        "LengthSearchMs value x",
+        "USI_Hash value 0",
+        "Threads value 0",
+        "Nothing",
+    ] {
         e.send(&format!("setoption name {bad}"));
         assert!(e.until("info string")[0].contains(bad.split(' ').next().unwrap()));
     }

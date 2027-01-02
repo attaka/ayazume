@@ -2128,7 +2128,8 @@ impl Exact {
         let budget = self.budget;
         let end = budget.min(self.nodes.saturating_add(nodes));
         let time = u32::MAX / 2;
-        let (mate, d) = crate::compose::derive_proof_first(b, nodes / 4, true, (time, 0), 0, false);
+        let (mate, d) =
+            crate::compose::derive_proof_first(b, nodes / 4, true, (time, 0), 0, false, 1);
         self.nodes += d.work;
         self.budget = end;
         if let Some(mate) = mate {

@@ -15,6 +15,7 @@ use rust_tsume::{
     control::Control,
     movegen::legal_moves,
     proof::verify_proof_dag_covering,
+    tt_dfpn::MAX_THREADS,
     usi::{parse_go, GoParams, STARTPOS_SFEN},
 };
 use std::io::{BufRead, Write};
@@ -41,6 +42,7 @@ const STACK: usize = 256 << 20;
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Options {
     hash_mb: usize,
+    threads: usize,
     length_ms: u32,
     complement: bool,
 }
@@ -49,6 +51,7 @@ impl Default for Options {
     fn default() -> Self {
         Options {
             hash_mb: 256,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get().min(4)),
             length_ms: 60_000,
             complement: true,
         }
@@ -60,6 +63,10 @@ impl Options {
         emit(&format!(
             "option name USI_Hash type spin default {} min 1 max 65536",
             self.hash_mb
+        ));
+        emit(&format!(
+            "option name Threads type spin default {} min 1 max {MAX_THREADS}",
+            self.threads
         ));
         emit(&format!(
             "option name LengthSearchMs type spin default {} min 0 max 86400000",
@@ -77,6 +84,11 @@ impl Options {
             "USI_Hash" => {
                 self.hash_mb = (value.parse().ok())
                     .filter(|n| (1..=65536).contains(n))
+                    .ok_or_else(bad)?
+            }
+            "Threads" => {
+                self.threads = (value.parse().ok())
+                    .filter(|n| (1..=MAX_THREADS).contains(n))
                     .ok_or_else(bad)?
             }
             "LengthSearchMs" => {
@@ -187,7 +199,14 @@ fn solve(root: &Board, options: &Options, limit: Option<u64>, stop: &Arc<AtomicB
     let started = Instant::now();
     let ms = limit.map_or(u32::MAX, |t| u32::try_from(t).unwrap_or(u32::MAX));
     let nodes = (u64::from(ms) * LINE_NODES_PER_MS).min(LINE_NODES);
-    let (mate, d) = compose::derive_until(root, nodes, ms, Arc::clone(stop), options.hash_mb);
+    let (mate, d) = compose::derive_until(
+        root,
+        nodes,
+        ms,
+        Arc::clone(stop),
+        options.hash_mb,
+        options.threads,
+    );
     let Some(Mate {
         strategy,
         mut proposal,

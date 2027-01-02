@@ -263,6 +263,7 @@ pub fn derive_diagnosed_auto(
 /// Stop after the verified strategy and its witness, before optional PV refinement.
 ///
 /// A search that has found nothing after `ms` goes on for up to `more_ms`.
+/// What more than one of `threads` find depends on how they happen to run.
 pub fn derive_proof_first(
     root: &Board,
     budget: u64,
@@ -270,6 +271,7 @@ pub fn derive_proof_first(
     (ms, more_ms): (u32, u32),
     alternatives: u64,
     auto_nodes: bool,
+    threads: usize,
 ) -> (Option<Mate>, Diagnosis) {
     derive_diagnosed_inner(
         root,
@@ -277,6 +279,7 @@ pub fn derive_proof_first(
         staged,
         Limits {
             more_ms,
+            threads,
             ..Limits::within(ms)
         },
         alternatives,
@@ -295,6 +298,7 @@ pub fn derive_until(
     ms: u32,
     stop: Arc<AtomicBool>,
     table_mb: usize,
+    threads: usize,
 ) -> (Option<Mate>, Diagnosis) {
     derive_diagnosed_inner(
         root,
@@ -303,6 +307,7 @@ pub fn derive_until(
         Limits {
             stop: Some(stop),
             table_mb: Some(table_mb),
+            threads,
             ..Limits::within(ms)
         },
         0,
@@ -319,12 +324,14 @@ struct Limits {
     stop: Option<Arc<AtomicBool>>,
     /// The default of the solver when absent.
     table_mb: Option<usize>,
+    threads: usize,
 }
 
 impl Limits {
     fn within(ms: u32) -> Self {
         Limits {
             ms,
+            threads: 1,
             ..Limits::default()
         }
     }
@@ -375,6 +382,7 @@ fn derive_diagnosed_inner(
         more_ms,
         stop,
         table_mb,
+        threads,
     } = limits;
     let started = Instant::now();
     if budget == 0 || ms == 0 {
@@ -398,6 +406,7 @@ fn derive_diagnosed_inner(
     if let Some(mb) = table_mb {
         solver.set_tt_mb(mb);
     }
+    solver.set_threads(threads);
     let search_started = Instant::now();
     let result = solver.solve(root);
     let search_ms = search_started.elapsed().as_millis();
@@ -453,7 +462,8 @@ fn derive_diagnosed_inner(
     let mut verify_ctl = Control::new(
         stop.as_deref(),
         Some(Instant::now() + Duration::from_millis(ms.into())),
-        stop.is_none().then_some(budget),
+        // The proof of a long search can be longer than `budget`.
+        matches!(run, Run::Fixed | Run::WideRetry).then_some(budget),
     );
     match verify_proof_dag_covering(root, &strategy, root.turn, &mut verify_ctl) {
         Ok(Some(proof)) => {

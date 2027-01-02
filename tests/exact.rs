@@ -452,7 +452,7 @@ fn equal_checks_on_the_line_are_reported_apart() {
 #[cfg_attr(debug_assertions, ignore = "slow without optimizations")]
 fn a_strict_mate_lends_its_lengths() {
     let b = parse(Z217, false).unwrap();
-    let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, (60_000, 0), 0, true);
+    let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, (60_000, 0), 0, true, 1);
     let mate = mate.unwrap();
     let mut e = Exact::new(&b, Profile::MidV3, 32);
     let upper = e.learn(&b, &mate.strategy);
@@ -474,7 +474,7 @@ fn shortening_ends_when_the_table_forgets() {
     // A thread of its own, so that an endless search fails the test.
     thread::spawn(move || {
         let b = parse(Z201, false).unwrap();
-        let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, (60_000, 0), 0, true);
+        let (mate, _) = compose::derive_proof_first(&b, 2_000_000, true, (60_000, 0), 0, true, 1);
         let mut e = Exact::new(&b, Profile::MidV3, 64);
         let upper = e.learn(&b, &mate.unwrap().strategy);
         e.allow(10_000_000, None);

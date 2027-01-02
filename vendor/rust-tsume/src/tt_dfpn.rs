@@ -32,8 +32,8 @@ use crate::proof::{
 };
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
 const EST_CLAMP: u32 = 1_000_000;
@@ -148,9 +148,9 @@ pub fn prefetch(ptr: *const u8) {
     let _ = ptr;
 }
 
-/// `len` times `value`, to be read at random: on Linux the memory asks for
-/// huge pages, which make such reads faster.
-fn filled_table<T: Clone>(value: T, len: usize) -> Vec<T> {
+/// `len` times what `value` gives, to be read at random: on Linux the memory
+/// asks for huge pages, which make such reads faster.
+fn filled_with<T>(len: usize, value: impl FnMut() -> T) -> Vec<T> {
     let mut table = Vec::<T>::with_capacity(len);
     #[cfg(target_os = "linux")]
     {
@@ -169,7 +169,7 @@ fn filled_table<T: Clone>(value: T, len: usize) -> Vec<T> {
             unsafe { madvise(start.wrapping_add(skipped).cast(), bytes, MADV_HUGEPAGE) };
         }
     }
-    table.resize(len, value);
+    table.resize_with(len, value);
     table
 }
 
@@ -602,6 +602,8 @@ enum LookupHit {
         dn: u32,
         best_mv: Option<Move>,
         min_dist: u16,
+        /// The most visits one search of the position has taken.
+        amount: u32,
     },
     Miss {
         /// The largest proof number of the same board with at least the
@@ -612,10 +614,19 @@ enum LookupHit {
 
 const CLUSTER_WAYS: usize = 8;
 const RECENT_BASE: usize = 64;
-type Cluster = [TtEntry; CLUSTER_WAYS];
+type Cluster = [Way; CLUSTER_WAYS];
 
 const TAG_VALID: u16 = 1 << 15;
 const TAG_IS_OR: u16 = 1 << 14;
+/// In the first tag of a cluster: some of what belongs here or before went on
+/// to the next cluster. All positions of one board belong to one cluster, and
+/// long mates meet the same board with dozens of hands.
+const TAG_ON: u16 = 1 << 13;
+/// How many clusters in a row may hold what belongs to the first of them.
+const MOST_CLUSTERS: usize = 8;
+/// Clusters that share a lock. Nothing goes on beyond them.
+const REGION: usize = 64;
+const LOCKS: usize = 1024;
 
 /// Small per-way fingerprint stored in a side array so a lookup scans 16
 /// bytes of tags before touching any 40-byte entry. A tag match is still
@@ -623,18 +634,264 @@ const TAG_IS_OR: u16 = 1 << 14;
 /// extra entry load.
 #[inline(always)]
 fn cluster_tag(key_lo: u64, key_hi: u64, is_or: bool) -> u16 {
-    let fp = ((key_lo >> 32) ^ (key_hi >> 32) ^ (key_hi >> 16)) as u16 & 0x3FFF;
+    let fp = ((key_lo >> 32) ^ (key_hi >> 32) ^ (key_hi >> 16)) as u16 & 0x1FFF;
     TAG_VALID | if is_or { TAG_IS_OR } else { 0 } | fp
 }
 
-/// Bit `i` is set when way `i` holds `tag`.
-#[inline(always)]
-fn matching_ways(tags: &[u16; CLUSTER_WAYS], tag: u16) -> u8 {
-    let mut ways = 0u8;
-    for (i, &t) in tags.iter().enumerate() {
-        ways |= u8::from(t == tag) << i;
+/// The tags of a cluster, four to a word. Whoever holds the region's lock
+/// changes them, and anyone may read them at any time: a lookup that finds no
+/// match needs no lock.
+#[derive(Default)]
+struct Tags([AtomicU64; CLUSTER_WAYS / 4]);
+
+impl Tags {
+    const EACH: u64 = 0x0001_0001_0001_0001;
+
+    fn get(&self, way: usize) -> u16 {
+        (self.0[way / 4].load(Ordering::Relaxed) >> (way % 4 * 16)) as u16
     }
-    ways
+
+    /// Only for the holder of the lock.
+    fn set(&self, way: usize, tag: u16) {
+        let (word, shift) = (&self.0[way / 4], way % 4 * 16);
+        let others = word.load(Ordering::Relaxed) & !(0xFFFF << shift);
+        word.store(others | u64::from(tag) << shift, Ordering::Relaxed);
+    }
+
+    /// Put `tag` on a way, or 0 to call it empty.
+    fn put(&self, way: usize, tag: u16) {
+        self.set(way, tag | self.get(way) & TAG_ON);
+    }
+
+    fn goes_on(&self) -> bool {
+        self.0[0].load(Ordering::Relaxed) & u64::from(TAG_ON) != 0
+    }
+
+    fn set_goes_on(&self, on: bool) {
+        self.set(0, self.get(0) & !TAG_ON | if on { TAG_ON } else { 0 });
+    }
+
+    /// Bit `i` is set when way `i` holds `tag`.
+    #[inline(always)]
+    fn matching(&self, tag: u16) -> u8 {
+        let want = Self::EACH * u64::from(tag);
+        let low = Self::EACH * 0x7FFF;
+        let half = |word: &AtomicU64| {
+            let differ = (word.load(Ordering::Relaxed) & !(Self::EACH * u64::from(TAG_ON))) ^ want;
+            // The top bit of each part that is zero.
+            let same = !(((differ & low) + low) | differ | low);
+            ((same >> 15).wrapping_mul(0x0001_0002_0004_0008) >> 48) as u8 & 0xF
+        };
+        half(&self.0[0]) | half(&self.0[1]) << 4
+    }
+}
+
+/// Room for one entry. Anyone may read it at any time, even while the holder
+/// of its region's lock writes it: the second word is also a checksum of the
+/// others, so that an entry caught halfway has the key of no position.
+#[derive(Default)]
+struct Way([AtomicU64; 5]);
+
+impl Way {
+    #[inline]
+    fn get(&self) -> TtEntry {
+        let [key_lo, sum, hands, numbers, rest] =
+            std::array::from_fn(|i| self.0[i].load(Ordering::Relaxed));
+        let halves = |word: u64| (word as u32, (word >> 32) as u32);
+        let ((hand_atk, hand_def), (pn, dn)) = (halves(hands), halves(numbers));
+        let (amount, meta) = halves(rest);
+        TtEntry {
+            key_lo,
+            key_hi: sum ^ hands ^ numbers ^ rest,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            amount,
+            meta,
+        }
+    }
+
+    /// Only for the holder of the lock.
+    fn set(&self, e: TtEntry) {
+        let word = |low: u32, high: u32| u64::from(low) | u64::from(high) << 32;
+        let hands = word(e.hand_atk, e.hand_def);
+        let numbers = word(e.pn, e.dn);
+        let rest = word(e.amount, e.meta);
+        let sum = e.key_hi ^ hands ^ numbers ^ rest;
+        for (word, value) in self.0.iter().zip([e.key_lo, sum, hands, numbers, rest]) {
+            word.store(value, Ordering::Relaxed);
+        }
+    }
+}
+
+/// On cache lines of its own, away from what others write.
+#[derive(Default)]
+#[repr(align(128))]
+struct Apart<T>(T);
+
+/// The memory of a [`TtTable`], which several searches may share.
+struct Slots {
+    clusters: Vec<Cluster>,
+    tags: Vec<Tags>,
+    /// Whoever changes a region holds its lock. Regions take turns with these.
+    locks: Vec<Apart<AtomicBool>>,
+    /// Several searches use this at the same time.
+    shared: AtomicBool,
+    gc_next_trigger: AtomicUsize,
+    stored_entries: Apart<AtomicUsize>,
+}
+
+/// The right to change the clusters of a region.
+struct Region<'a>(Option<&'a AtomicBool>);
+
+impl Drop for Region<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(lock) = self.0 {
+            lock.store(false, Ordering::Release);
+        }
+    }
+}
+
+impl Slots {
+    fn new(num_clusters: usize) -> Self {
+        let num_clusters = if num_clusters < REGION {
+            num_clusters
+        } else {
+            num_clusters / REGION * REGION
+        };
+        Self {
+            clusters: filled_with(num_clusters, Cluster::default),
+            tags: filled_with(num_clusters, Tags::default),
+            locks: (0..LOCKS).map(|_| Apart::default()).collect(),
+            shared: AtomicBool::new(false),
+            stored_entries: Apart::default(),
+            gc_next_trigger: AtomicUsize::new(num_clusters * CLUSTER_WAYS * 3 / 4),
+        }
+    }
+
+    /// Lock the region of the cluster `idx` if need be.
+    #[inline]
+    fn region(&self, idx: usize) -> Region<'_> {
+        let lock =
+            (self.shared.load(Ordering::Relaxed)).then(|| &self.locks[idx / REGION % LOCKS].0);
+        if let Some(lock) = lock {
+            let mut tries = 0u32;
+            while lock.swap(true, Ordering::Acquire) {
+                while lock.load(Ordering::Relaxed) {
+                    tries += 1;
+                    if tries.is_multiple_of(64) {
+                        std::thread::yield_now();
+                    } else {
+                        std::hint::spin_loop();
+                    }
+                }
+            }
+        }
+        Region(lock)
+    }
+
+    fn capacity(&self) -> usize {
+        self.clusters.len() * CLUSTER_WAYS
+    }
+
+    #[inline]
+    fn cluster_idx(&self, key_lo: u64) -> usize {
+        // The tag takes the other half of the key.
+        ((u64::from(key_lo as u32) * self.clusters.len() as u64) >> 32) as usize
+    }
+
+    /// The next cluster of the region, around and around.
+    #[inline]
+    fn after(&self, idx: usize) -> usize {
+        let first = idx / REGION * REGION;
+        let len = REGION.min(self.clusters.len());
+        first + (idx - first + 1) % len
+    }
+
+    /// The cluster after `idx` if what belongs to `idx` goes on there.
+    #[inline]
+    fn next_cluster(&self, idx: usize) -> Option<usize> {
+        self.tags[idx].goes_on().then(|| self.after(idx))
+    }
+
+    fn entries(&self) -> impl Iterator<Item = TtEntry> + '_ {
+        self.clusters.iter().flatten().map(Way::get)
+    }
+
+    /// Small-Tree GC: sweep small-`amount` non-terminal entries when occupancy
+    /// reaches `gc_next_trigger`, freeing space so hot clusters stop evicting
+    /// large subtrees or terminal bounds. Terminal entries (`pn == 0 || dn == 0`)
+    /// are NEVER deleted, preserving proof/disproof soundness and extraction.
+    /// Nobody else may use the table meanwhile.
+    #[cold]
+    fn gc_small_trees(&self) {
+        let cap = self.capacity();
+        if cap == 0 {
+            return;
+        }
+        let target_free = (cap / 4).max(1);
+        let mut freed = 0usize;
+        let mut level = 1u32;
+        while freed < target_free && level <= 64 {
+            for (tags, cluster) in self.tags.iter().zip(&self.clusters) {
+                for (wi, way) in cluster.iter().enumerate() {
+                    let e = way.get();
+                    if e.valid() && e.pn != 0 && e.dn != 0 && e.amount_val() <= level {
+                        way.set(TtEntry::default());
+                        tags.put(wi, 0);
+                        freed += 1;
+                    }
+                }
+            }
+            level <<= 1;
+        }
+        self.shorten_runs();
+        let stored = (self.stored_entries.0.load(Ordering::Relaxed)).saturating_sub(freed);
+        self.stored_entries.0.store(stored, Ordering::Relaxed);
+        let min_step = (cap / 8).max(1);
+        let next = if freed >= (cap / 16).max(1) {
+            stored
+                .saturating_add(cap / 4)
+                .clamp((cap * 3) / 4, (cap * 7) / 8)
+                .max(stored.saturating_add(min_step))
+        } else {
+            stored.saturating_add(min_step)
+        };
+        let next = next.min(cap.saturating_add(1));
+        self.gc_next_trigger.store(next, Ordering::Relaxed);
+    }
+
+    /// Mark only those clusters as going on that still have to, after many
+    /// entries have gone.
+    fn shorten_runs(&self) {
+        for tags in &self.tags {
+            tags.set_goes_on(false);
+        }
+        for (at, cluster) in self.clusters.iter().enumerate() {
+            for e in cluster.iter().map(Way::get) {
+                let mut from = self.cluster_idx(e.key_lo);
+                while e.valid() && from != at {
+                    self.tags[from].set_goes_on(true);
+                    from = self.after(from);
+                }
+            }
+        }
+    }
+
+    fn clear(&self) {
+        for (tags, cluster) in self.tags.iter().zip(&self.clusters) {
+            for word in &tags.0 {
+                word.store(0, Ordering::Relaxed);
+            }
+            for way in cluster {
+                way.set(TtEntry::default());
+            }
+        }
+        self.stored_entries.0.store(0, Ordering::Relaxed);
+        (self.gc_next_trigger).store(self.capacity() * 3 / 4, Ordering::Relaxed);
+    }
 }
 
 /// Fixed-memory transposition table of the unbounded TT engine.
@@ -647,13 +904,12 @@ fn matching_ways(tags: &[u16; CLUSTER_WAYS], tag: u16) -> u8 {
 /// unsound, so the prohibition is enforced by visibility (type level),
 /// not by convention.
 struct TtTable {
-    clusters: Vec<Cluster>,
-    tags: Vec<[u16; CLUSTER_WAYS]>,
+    slots: Arc<Slots>,
     generation: u8,
-    stored_entries: usize,
     use_small_tree_gc: bool,
-    gc_next_trigger: usize,
     gc_count: u64,
+    /// Entries stored that the others do not know of.
+    fresh: usize,
     hits: Cell<u64>,
     misses: Cell<u64>,
     stores: Cell<u64>,
@@ -662,21 +918,23 @@ struct TtTable {
 
 impl TtTable {
     fn with_mb(mb: usize) -> Self {
-        let bytes = size_of::<Cluster>() + size_of::<[u16; CLUSTER_WAYS]>();
+        let bytes = size_of::<Cluster>() + size_of::<Tags>();
         let num_clusters = mb.saturating_mul(1024 * 1024) / bytes;
         Self::with_clusters(num_clusters.max(1024))
     }
 
     fn with_clusters(num_clusters: usize) -> Self {
-        let cap = num_clusters * CLUSTER_WAYS;
+        Self::on(Arc::new(Slots::new(num_clusters)))
+    }
+
+    /// Another way into the same memory, with its own counters.
+    fn on(slots: Arc<Slots>) -> Self {
         Self {
-            clusters: filled_table([TtEntry::default(); CLUSTER_WAYS], num_clusters),
-            tags: filled_table([0u16; CLUSTER_WAYS], num_clusters),
+            slots,
             generation: 0,
-            stored_entries: 0,
             use_small_tree_gc: env_flag_default_on("RT_SMALL_TREE_GC"),
-            gc_next_trigger: (cap * 3) / 4,
             gc_count: 0,
+            fresh: 0,
             hits: Cell::new(0),
             misses: Cell::new(0),
             stores: Cell::new(0),
@@ -684,62 +942,14 @@ impl TtTable {
         }
     }
 
-    /// Small-Tree GC: sweep small-`amount` non-terminal entries when occupancy
-    /// reaches `gc_next_trigger`, freeing space so hot clusters stop evicting
-    /// large subtrees or terminal bounds. Terminal entries (`pn == 0 || dn == 0`)
-    /// are NEVER deleted, preserving proof/disproof soundness and extraction.
-    #[cold]
     fn gc_small_trees(&mut self) {
-        let cap = self.capacity_entries();
-        if cap == 0 {
-            return;
-        }
-        let target_free = (cap / 4).max(1);
-        let mut freed = 0usize;
-        let mut level = 1u32;
-        while freed < target_free && level <= 64 {
-            for (ci, c) in self.clusters.iter_mut().enumerate() {
-                for (wi, e) in c.iter_mut().enumerate() {
-                    if e.valid() && e.pn != 0 && e.dn != 0 && e.amount_val() <= level {
-                        *e = TtEntry::default();
-                        self.tags[ci][wi] = 0;
-                        self.stored_entries = self.stored_entries.saturating_sub(1);
-                        freed += 1;
-                    }
-                }
-            }
-            level <<= 1;
-        }
+        self.slots.gc_small_trees();
         self.gc_count += 1;
-        let min_step = (cap / 8).max(1);
-        if freed >= (cap / 16).max(1) {
-            self.gc_next_trigger = self
-                .stored_entries
-                .saturating_add(cap / 4)
-                .clamp((cap * 3) / 4, (cap * 7) / 8)
-                .max(self.stored_entries.saturating_add(min_step))
-                .min(cap.saturating_add(1));
-        } else {
-            self.gc_next_trigger = self
-                .stored_entries
-                .saturating_add(min_step)
-                .min(cap.saturating_add(1));
-        }
     }
 
     fn clear(&mut self) {
-        let cap = self.capacity_entries();
         self.generation = self.generation.wrapping_add(1);
-        for c in &mut self.clusters {
-            for e in c.iter_mut() {
-                *e = TtEntry::default();
-            }
-        }
-        for t in &mut self.tags {
-            *t = [0u16; CLUSTER_WAYS];
-        }
-        self.stored_entries = 0;
-        self.gc_next_trigger = (cap * 3) / 4;
+        self.slots.clear();
         self.gc_count = 0;
         self.hits.set(0);
         self.misses.set(0);
@@ -761,25 +971,25 @@ impl TtTable {
     }
 
     fn stored_entries(&self) -> usize {
-        self.stored_entries
+        self.slots.stored_entries.0.load(Ordering::Relaxed)
     }
 
-    #[allow(dead_code)]
-    fn capacity_entries(&self) -> usize {
-        self.clusters.len() * CLUSTER_WAYS
+    fn count_fresh(&mut self) {
+        let fresh = std::mem::take(&mut self.fresh);
+        (self.slots.stored_entries.0).fetch_add(fresh, Ordering::Relaxed);
     }
 
-    #[inline]
-    fn cluster_idx(&self, key_lo: u64) -> usize {
-        // The tag takes the other half of the key.
-        ((u64::from(key_lo as u32) * self.clusters.len() as u64) >> 32) as usize
+    /// Whether enough entries have come in for another sweep.
+    fn is_crowded(&self) -> bool {
+        self.use_small_tree_gc
+            && self.stored_entries() >= self.slots.gc_next_trigger.load(Ordering::Relaxed)
     }
 
     /// Hint the tags `key_lo` maps to into the cache. A lookup reads them
     /// first, and most lookups end there.
     #[inline(always)]
     fn prefetch(&self, key_lo: u64) {
-        prefetch((&raw const self.tags[self.cluster_idx(key_lo)]).cast());
+        prefetch((&raw const self.slots.tags[self.slots.cluster_idx(key_lo)]).cast());
     }
 
     #[inline]
@@ -827,21 +1037,27 @@ impl TtTable {
         is_or: bool,
         use_dominance: bool,
     ) -> LookupHit {
-        let idx = self.cluster_idx(key_lo);
+        let slots = &*self.slots;
+        let mut idx = slots.cluster_idx(key_lo);
         let want = cluster_tag(key_lo, key_hi, is_or);
-        let tags = &self.tags[idx];
-        let mut cand = matching_ways(tags, want);
-        if cand == 0 {
-            return LookupHit::Miss { floor: 0 };
-        }
-        let cluster = &self.clusters[idx];
+        let mut cand = slots.tags[idx].matching(want);
         let mut won: Option<(TtEntry, i64)> = None;
         let mut exact_slot: Option<TtEntry> = None;
         let mut floor = 0;
-        while cand != 0 {
+        let mut seen = 1;
+        loop {
+            if cand == 0 {
+                match slots.next_cluster(idx) {
+                    Some(next) if seen < MOST_CLUSTERS => idx = next,
+                    _ => break,
+                }
+                seen += 1;
+                cand = slots.tags[idx].matching(want);
+                continue;
+            }
             let i = cand.trailing_zeros() as usize;
             cand &= cand - 1;
-            let e = cluster[i];
+            let e = slots.clusters[idx][i].get();
             if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
                 continue;
             }
@@ -892,6 +1108,7 @@ impl TtTable {
                 dn: e.dn,
                 best_mv: e.best_mv(),
                 min_dist: e.min_dist(),
+                amount: e.amount_val(),
             };
         }
 
@@ -905,8 +1122,12 @@ impl TtTable {
         (atk, def): HandPair,
         use_dominance: bool,
     ) -> Option<Move> {
-        self.clusters[self.cluster_idx(key_lo)]
-            .iter()
+        let slots = &*self.slots;
+        let home = slots.cluster_idx(key_lo);
+        std::iter::successors(Some(home), |&idx| slots.next_cluster(idx))
+            .take(MOST_CLUSTERS)
+            .flat_map(|idx| &slots.clusters[idx])
+            .map(Way::get)
             .filter(|e| e.valid() && !e.is_or() && e.dn == 0 && e.pn != 0)
             .filter(|e| e.key_lo == key_lo && e.key_hi == key_hi)
             .filter(|e| {
@@ -917,7 +1138,7 @@ impl TtTable {
     }
 
     fn bytes(&self) -> usize {
-        self.clusters.len() * size_of::<Cluster>()
+        self.slots.clusters.len() * size_of::<Cluster>()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -964,21 +1185,37 @@ impl TtTable {
         best_mv: Option<Move>,
         use_dominance: bool,
     ) {
-        if self.use_small_tree_gc && self.stored_entries >= self.gc_next_trigger {
+        // Searches that share the table sweep it together (`Team::gather`).
+        if self.is_crowded() && !self.slots.shared.load(Ordering::Relaxed) {
             self.gc_small_trees();
         }
         self.stores.set(self.stores.get() + 1);
         let gen = self.generation;
-        let idx = self.cluster_idx(key_lo);
+        let slots = &*self.slots;
+        let home = slots.cluster_idx(key_lo);
+        let _region = slots.region(home);
         let tag = cluster_tag(key_lo, key_hi, is_or);
-        let tags = &self.tags[idx];
-        let cluster = &mut self.clusters[idx];
-
+        let mut idx = home;
+        let mut seen = 1;
+        let mut room = None;
         // An entry for the same position always carries the same tag, so
         // only the matching ways can absorb the new value.
-        let mut same = matching_ways(tags, tag);
-        while same != 0 {
-            let e = &mut cluster[same.trailing_zeros() as usize];
+        let mut same = slots.tags[idx].matching(tag);
+        loop {
+            if same == 0 {
+                if room.is_none() && slots.tags[idx].matching(0) != 0 {
+                    room = Some(idx);
+                }
+                match slots.next_cluster(idx) {
+                    Some(next) if seen < MOST_CLUSTERS => idx = next,
+                    _ => break,
+                }
+                seen += 1;
+                same = slots.tags[idx].matching(tag);
+                continue;
+            }
+            let way = &slots.clusters[idx][same.trailing_zeros() as usize];
+            let e = way.get();
             same &= same - 1;
             if e.key_lo == key_lo && e.key_hi == key_hi && e.is_or() == is_or {
                 if e.hand_atk == hand_atk && e.hand_def == hand_def {
@@ -998,10 +1235,13 @@ impl TtTable {
                     } else {
                         amount
                     };
-                    e.pn = pn;
-                    e.dn = dn;
-                    e.amount = TtEntry::pack_amount_dist(new_amt, kept_dist);
-                    e.meta = TtEntry::pack_meta(is_or, gen, kept_mv);
+                    way.set(TtEntry {
+                        pn,
+                        dn,
+                        amount: TtEntry::pack_amount_dist(new_amt, kept_dist),
+                        meta: TtEntry::pack_meta(is_or, gen, kept_mv),
+                        ..e
+                    });
                     return;
                 }
                 if use_dominance {
@@ -1020,7 +1260,7 @@ impl TtTable {
                             && hand_geq(hand_def, e.hand_def)
                             && new.within(hand_atk, old, e.hand_atk, e.hand_atk)
                         {
-                            *e = TtEntry {
+                            way.set(TtEntry {
                                 key_lo,
                                 key_hi,
                                 hand_atk,
@@ -1032,7 +1272,7 @@ impl TtTable {
                                     min_dist,
                                 ),
                                 meta: TtEntry::pack_meta(is_or, gen, best_mv),
-                            };
+                            });
                             return;
                         }
                     }
@@ -1042,7 +1282,7 @@ impl TtTable {
                         }
                         if hand_geq(hand_atk, e.hand_atk) && hand_geq(e.hand_def, hand_def) {
                             let kept_dist = e.min_dist().min(min_dist);
-                            *e = TtEntry {
+                            way.set(TtEntry {
                                 key_lo,
                                 key_hi,
                                 hand_atk,
@@ -1054,7 +1294,7 @@ impl TtTable {
                                     kept_dist,
                                 ),
                                 meta: TtEntry::pack_meta(is_or, gen, best_mv),
-                            };
+                            });
                             return;
                         }
                     }
@@ -1062,18 +1302,52 @@ impl TtTable {
             }
         }
 
-        // Take the first empty way, or evict the entry of least priority.
-        let empty = matching_ways(tags, 0);
-        let target = if empty != 0 {
-            self.stored_entries += 1;
-            empty.trailing_zeros() as usize
+        // Take the first empty way, going on to further clusters if need be.
+        let most = MOST_CLUSTERS.min(slots.clusters.len());
+        while room.is_none() && seen < most {
+            slots.tags[idx].set_goes_on(true);
+            idx = slots.after(idx);
+            seen += 1;
+            if slots.tags[idx].matching(0) != 0 {
+                room = Some(idx);
+            }
+        }
+        let (idx, target) = if let Some(idx) = room {
+            if slots.shared.load(Ordering::Relaxed) {
+                self.fresh += 1;
+            } else {
+                let stored = slots.stored_entries.0.load(Ordering::Relaxed);
+                (slots.stored_entries.0).store(stored + 1, Ordering::Relaxed);
+            }
+            let empty = slots.tags[idx].matching(0);
+            (idx, empty.trailing_zeros() as usize)
         } else {
             self.replacements.set(self.replacements.get() + 1);
-            let mut worst_slot = 0;
-            let mut worst_prio = u64::MAX;
-            for (i, e) in cluster.iter().enumerate() {
+            self.least_of(home, most)
+        };
+        slots.clusters[idx][target].set(TtEntry {
+            key_lo,
+            key_hi,
+            hand_atk,
+            hand_def,
+            pn,
+            dn,
+            amount: TtEntry::pack_amount_dist(amount, min_dist),
+            meta: TtEntry::pack_meta(is_or, gen, best_mv),
+        });
+        slots.tags[idx].put(target, tag);
+    }
+
+    /// The entry of least priority in `most` clusters from `home` on.
+    #[cold]
+    fn least_of(&self, home: usize, most: usize) -> (usize, usize) {
+        let mut worst = (home, 0);
+        let mut worst_prio = u64::MAX;
+        let along = std::iter::successors(Some(home), |&idx| Some(self.slots.after(idx)));
+        for idx in along.take(most) {
+            for (way, e) in self.slots.clusters[idx].iter().map(Way::get).enumerate() {
                 let is_term = u64::from(e.pn == 0 || e.dn == 0);
-                let same_gen = u64::from(e.generation() == gen);
+                let same_gen = u64::from(e.generation() == self.generation);
                 // What it takes to find the entry again: the visits below
                 // it, and at least a visit for each move of a short proof.
                 let least = match e.pn {
@@ -1084,22 +1358,11 @@ impl TtTable {
                 let prio = (is_term << 40) | (same_gen << 39) | u64::from(cost);
                 if prio < worst_prio {
                     worst_prio = prio;
-                    worst_slot = i;
+                    worst = (idx, way);
                 }
             }
-            worst_slot
-        };
-        cluster[target] = TtEntry {
-            key_lo,
-            key_hi,
-            hand_atk,
-            hand_def,
-            pn,
-            dn,
-            amount: TtEntry::pack_amount_dist(amount, min_dist),
-            meta: TtEntry::pack_meta(is_or, gen, best_mv),
-        };
-        self.tags[idx][target] = tag;
+        }
+        worst
     }
 }
 
@@ -1328,6 +1591,128 @@ pub(crate) fn static_eval_or_post(
     }
 }
 
+/// The most threads of one search.
+pub const MAX_THREADS: usize = 256;
+/// The stack of each, enough for [`MAX_SEARCH_DEPTH_CAP`].
+const THREAD_STACK: usize = if cfg!(debug_assertions) { 64 } else { 16 } << 20;
+/// A child whose search takes this many visits is worth keeping to one
+/// thread, and worth a look at what the others did meanwhile.
+const LONG_VISIT: u64 = 256;
+
+/// What the threads of one search share besides the table.
+///
+/// All of them search the first position. What one finds, the others find in
+/// the table. They keep apart by taking a child that another one is at for
+/// harder than it is.
+struct Team {
+    budget: u64,
+    visits: Apart<AtomicU64>,
+    done: AtomicBool,
+    settled: Mutex<Option<SearchNodeOut>>,
+    /// How many threads are at a child, by some bits of its hash.
+    marks: Vec<AtomicU8>,
+    sweep: Mutex<Sweep>,
+    swept: Condvar,
+}
+
+/// The table can only be swept while all threads wait for it.
+struct Sweep {
+    members: usize,
+    waiting: usize,
+    /// How many there have been.
+    count: u64,
+}
+
+impl Team {
+    const MARKS: usize = 1 << 14;
+
+    fn new(members: usize, budget: u64) -> Self {
+        Self {
+            budget,
+            visits: Apart::default(),
+            done: AtomicBool::new(false),
+            settled: Mutex::new(None),
+            marks: (0..Self::MARKS).map(|_| AtomicU8::new(0)).collect(),
+            sweep: Mutex::new(Sweep {
+                members,
+                waiting: 0,
+                count: 0,
+            }),
+            swept: Condvar::new(),
+        }
+    }
+
+    fn settle(&self, out: SearchNodeOut) {
+        let mut settled = self.settled.lock().expect("no thread has panicked");
+        settled.get_or_insert(out);
+        self.done.store(true, Ordering::Relaxed);
+    }
+
+    /// Where the threads at `child` are counted, if it is worth it.
+    #[inline]
+    fn mark(&self, child: &ChildState) -> Option<usize> {
+        (u64::from(child.amount) >= LONG_VISIT).then(|| (child.hash >> 20) as usize % Self::MARKS)
+    }
+
+    /// Wait for all threads to come here. The last one sweeps the table.
+    fn gather(&self, slots: &Slots) {
+        let mut sweep = self.sweep.lock().expect("no thread has panicked");
+        sweep.waiting += 1;
+        let count = sweep.count;
+        self.sweep_if_all_wait(&mut sweep, slots);
+        while sweep.count == count {
+            sweep = self.swept.wait(sweep).expect("no thread has panicked");
+        }
+    }
+
+    /// Stop waiting for one thread.
+    fn leave(&self, slots: &Slots) {
+        if let Ok(mut sweep) = self.sweep.lock() {
+            sweep.members -= 1;
+            if sweep.waiting > 0 {
+                self.sweep_if_all_wait(&mut sweep, slots);
+            }
+        }
+    }
+
+    fn sweep_if_all_wait(&self, sweep: &mut Sweep, slots: &Slots) {
+        if sweep.waiting == sweep.members {
+            slots.gc_small_trees();
+            sweep.waiting = 0;
+            sweep.count += 1;
+            self.swept.notify_all();
+        }
+    }
+}
+
+/// A thread that the others wait for, until this is dropped.
+struct Member<'a> {
+    team: &'a Team,
+    slots: Arc<Slots>,
+}
+
+impl Drop for Member<'_> {
+    fn drop(&mut self) {
+        self.team.leave(&self.slots);
+    }
+}
+
+/// The number `value` of a child as the threads of `team` compare it.
+#[inline]
+fn crowded(team: Option<&Team>, child: &ChildState, value: u32) -> u32 {
+    let Some(team) = team else {
+        return value;
+    };
+    let Some(mark) = team.mark(child) else {
+        return value;
+    };
+    let others = u32::from(team.marks[mark].load(Ordering::Relaxed));
+    if others == 0 || value >= EST_CLAMP {
+        return value;
+    }
+    value + others * UNIT.max(value / 8)
+}
+
 /// What a result rests on: the index of the highest position of the current
 /// line that it goes back to. Below that position the result is as good as
 /// any other. It holds everywhere once that position is settled, too.
@@ -1341,8 +1726,11 @@ const STUCK: Anchor = -1;
 struct Step {
     /// `Board::board_hash`: the board and the side to move.
     board: u64,
+    /// `Board::board_hash2`.
+    board2: u64,
     /// The attacker's hand. The defender holds the rest.
     atk: u32,
+    def: u32,
     /// Hash of the whole line up to this position.
     line: u64,
 }
@@ -1376,6 +1764,8 @@ struct ChildState {
     /// even these if it is `STUCK`.
     win: Win,
     min_dist: u16,
+    /// The most visits one search of it has taken, as far as is known.
+    amount: u32,
     /// Not to be searched (again) in this visit of the parent.
     blocked: bool,
 }
@@ -1715,6 +2105,7 @@ pub struct TtDisproofFact {
 
 pub struct TtSolver {
     tt: TtTable,
+    tt_mb: usize,
     attacker_color: Color,
     use_dominance: bool,
     delayed_interpositions: bool,
@@ -1770,6 +2161,12 @@ pub struct TtSolver {
     turn_ends: u64,
     /// [`FEE_AFTER`], unless a test asks for something else.
     fee_after: u64,
+    threads: usize,
+    /// The searches on other threads, while there are any.
+    team: Option<Arc<Team>>,
+    /// The first position of the current line that another thread has
+    /// settled, or [`FREE`].
+    overtaken: Anchor,
     /// Emptied move lists of finished nodes, kept for their allocations.
     move_buffers: Vec<Vec<Move>>,
     /// Scratch for generating a defender node's interpositions.
@@ -1786,8 +2183,14 @@ pub struct TtSolver {
 
 impl TtSolver {
     pub fn new(tt_mb: usize) -> Self {
+        Self::on(TtTable::with_mb(tt_mb), tt_mb)
+    }
+
+    /// A search on the table `tt` with what else goes with `tt_mb` megabytes.
+    fn on(tt: TtTable, tt_mb: usize) -> Self {
         Self {
-            tt: TtTable::with_mb(tt_mb),
+            tt,
+            tt_mb,
             attacker_color: Color::Black,
             use_dominance: true,
             delayed_interpositions: true,
@@ -1820,6 +2223,9 @@ impl TtSolver {
             efforts: Vec::new(),
             turn_ends: u64::MAX,
             fee_after: FEE_AFTER,
+            threads: 1,
+            team: None,
+            overtaken: FREE,
             move_buffers: Vec::new(),
             interpositions: Vec::new(),
             depth_visits: vec![0; 256],
@@ -1904,7 +2310,11 @@ impl TtSolver {
         self.begin(board);
         let mut work = board.clone();
         let t0 = Instant::now();
-        let SearchNodeOut { pn, dn, anchor } = self.search_node(&mut work, true, INF, INF, None);
+        let SearchNodeOut { pn, dn, anchor } = if self.threads > 1 {
+            self.search_together(board)
+        } else {
+            self.search_node(&mut work, true, INF, INF, None)
+        };
         let elapsed = t0.elapsed();
 
         let verdict = if self.aborted {
@@ -1940,6 +2350,117 @@ impl TtSolver {
         }
     }
 
+    /// Search with this many threads at once. More than one make the result
+    /// depend on how they happen to run.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, MAX_THREADS);
+    }
+
+    /// Search `board` on all threads, which share the table, until one of them
+    /// settles it. Counts the work of all of them as this search's own.
+    fn search_together(&mut self, board: &Board) -> SearchNodeOut {
+        let team = Arc::new(Team::new(self.threads, self.visit_budget));
+        self.tt.slots.shared.store(true, Ordering::Relaxed);
+        let fee_after = self.fee_after;
+        self.fee_after /= self.threads as u64;
+        let mut others: Vec<Self> = (1..self.threads).map(|_| self.companion()).collect();
+        let run = |solver: &mut Self| {
+            let _member = Member {
+                team: &team,
+                slots: Arc::clone(&solver.tt.slots),
+            };
+            solver.team = Some(Arc::clone(&team));
+            let out = solver.search_node(&mut board.clone(), true, INF, INF, None);
+            solver.team = None;
+            // A thread that gives up leaves the rest to the others.
+            if !solver.aborted && (out.pn == 0 || out.dn == 0) {
+                team.settle(out);
+            }
+        };
+        std::thread::scope(|scope| {
+            for solver in &mut others {
+                // One thread fewer does no harm.
+                let _ = std::thread::Builder::new()
+                    .stack_size(THREAD_STACK)
+                    .spawn_scoped(scope, || run(solver))
+                    .inspect_err(|_| team.leave(&self.tt.slots));
+            }
+            run(self);
+        });
+        self.tt.slots.shared.store(false, Ordering::Relaxed);
+        self.fee_after = fee_after;
+        for other in &mut others {
+            other.tt.count_fresh();
+            self.visits += other.visits;
+            self.max_depth = self.max_depth.max(other.max_depth);
+            self.dom_proof_hits += other.dom_proof_hits;
+            self.dom_disproof_hits += other.dom_disproof_hits;
+            self.depth_limited |= other.depth_limited;
+            self.tt.hits.set(self.tt.hits() + other.tt.hits());
+            self.tt.misses.set(self.tt.misses() + other.tt.misses());
+            self.tt.stores.set(self.tt.stores() + other.tt.stores());
+            (self.tt.replacements).set(self.tt.replacements() + other.tt.replacements());
+        }
+        self.tt.count_fresh();
+        self.tt.gc_count += team.sweep.lock().expect("no thread has panicked").count;
+        let settled = *team.settled.lock().expect("no thread has panicked");
+        self.aborted = settled.is_none();
+        settled.unwrap_or(SearchNodeOut::open(1, 1))
+    }
+
+    /// Another search on the same table with the same settings.
+    fn companion(&self) -> Self {
+        let mut tt = TtTable::on(Arc::clone(&self.tt.slots));
+        tt.generation = self.tt.generation;
+        let mut other = Self::on(tt, self.tt_mb);
+        other.configure(
+            self.use_dominance,
+            self.delayed_interpositions,
+            self.visit_budget,
+            self.stop.clone(),
+            self.deadline,
+        );
+        other.attacker_color = self.attacker_color;
+        other.wide_retry = self.wide_retry;
+        other.max_search_depth = self.max_search_depth;
+        other.fee_after = self.fee_after;
+        other
+    }
+
+    /// See to what the threads have in common, every 64 visits. Returns
+    /// whether to go on.
+    #[cold]
+    fn check_in(&mut self, team: &Team, ext_stop: Option<&AtomicBool>) -> bool {
+        let all = team.visits.0.fetch_add(64, Ordering::Relaxed) + 64;
+        if all > team.budget || team.done.load(Ordering::Relaxed) || self.cancelled_with(ext_stop) {
+            self.aborted = true;
+            return false;
+        }
+        self.tt.count_fresh();
+        if self.tt.is_crowded() {
+            team.gather(&self.tt.slots);
+        }
+        if self.visits.is_multiple_of(1024) {
+            self.overtaken = (self.path.iter().enumerate())
+                .find(|(i, step)| {
+                    let known = self.tt.lookup_keys(
+                        step.board,
+                        step.board2,
+                        step.atk,
+                        step.def,
+                        i.is_multiple_of(2),
+                        self.use_dominance,
+                    );
+                    matches!(
+                        known,
+                        LookupHit::Proven { .. } | LookupHit::Disproven { .. }
+                    )
+                })
+                .map_or(FREE, |(i, _)| i as Anchor);
+        }
+        true
+    }
+
     /// Forget all earlier searches.
     fn begin(&mut self, board: &Board) {
         self.tt.clear();
@@ -1966,6 +2487,7 @@ impl TtSolver {
         self.recent.iter_mut().for_each(|r| r.len = 0);
         self.line_start = 1;
         self.barred.clear();
+        self.overtaken = FREE;
         self.memory.clear();
         self.child_arena.clear();
     }
@@ -1994,19 +2516,17 @@ impl TtSolver {
     /// rest on a line of play never enter the table.
     pub fn export_disproof_facts(&self) -> Vec<TtDisproofFact> {
         let mut out = Vec::new();
-        for cluster in &self.tt.clusters {
-            for e in cluster {
-                if e.valid() && e.dn == 0 && e.pn != 0 {
-                    out.push(TtDisproofFact {
-                        key_lo: e.key_lo,
-                        key_hi: e.key_hi,
-                        is_or: e.is_or(),
-                        hand_atk: e.hand_atk,
-                        hand_def: e.hand_def,
-                        amount: e.amount_val(),
-                        best_mv: e.best_mv(),
-                    });
-                }
+        for e in self.tt.slots.entries() {
+            if e.valid() && e.dn == 0 && e.pn != 0 {
+                out.push(TtDisproofFact {
+                    key_lo: e.key_lo,
+                    key_hi: e.key_hi,
+                    is_or: e.is_or(),
+                    hand_atk: e.hand_atk,
+                    hand_def: e.hand_def,
+                    amount: e.amount_val(),
+                    best_mv: e.best_mv(),
+                });
             }
         }
         out
@@ -2480,7 +3000,9 @@ impl TtSolver {
         z = (z ^ (z >> 29)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         self.path.push(Step {
             board: board.board_hash,
+            board2: board.board_hash2,
             atk: pack_hand(board.hand(self.attacker_color)),
+            def: pack_hand(board.hand(self.attacker_color.opp())),
             line: z ^ (z >> 32),
         });
         self.path_counts[(board.board_hash & 255) as usize] += 1;
@@ -2678,6 +3200,13 @@ impl TtSolver {
     #[inline]
     fn count_visit(&mut self, ext_stop: Option<&AtomicBool>) -> bool {
         self.visits += 1;
+        if self.team.is_some() {
+            if self.visits.is_multiple_of(64) {
+                let team = self.team.clone().expect("there is one");
+                return self.check_in(&team, ext_stop);
+            }
+            return !self.aborted;
+        }
         if self.visits > self.visit_budget
             || ((self.visits == 1 || self.visits.is_multiple_of(64))
                 && self.cancelled_with(ext_stop))
@@ -2731,6 +3260,7 @@ impl TtSolver {
                 anchor: FREE,
                 win: Win::default(),
                 min_dist: MIN_DIST_MAX,
+                amount: 0,
                 blocked: false,
             });
         }
@@ -2841,13 +3371,18 @@ impl TtSolver {
             return None;
         }
         if let LookupHit::Exact {
-            pn, dn, min_dist, ..
+            pn,
+            dn,
+            min_dist,
+            amount,
+            ..
         } = known
         {
             let child = &mut self.child_arena[slot];
             child.pn = pn.min(EST_CLAMP);
             child.dn = dn.min(EST_CLAMP);
             child.min_dist = min_dist;
+            child.amount = amount;
             return None;
         }
 
@@ -3447,6 +3982,7 @@ impl TtSolver {
             let mut settled: Option<(usize, Anchor)> = None;
             let mut shortest = i64::MAX;
 
+            let team = self.team.as_deref();
             let (pn_n, dn_n) = if is_or {
                 let mut pn_min = INF;
                 let mut dn_sum = 0u32;
@@ -3480,12 +4016,13 @@ impl TtSolver {
                     } else {
                         dn_sum = sat_add(dn_sum, cdn);
                     }
-                    if cpn < min1_val {
+                    let key = crowded(team, c, cpn);
+                    if key < min1_val {
                         min2_val = min1_val;
-                        min1_val = cpn;
+                        min1_val = key;
                         min1_idx = Some(i);
-                    } else if cpn < min2_val {
-                        min2_val = cpn;
+                    } else if key < min2_val {
+                        min2_val = key;
                     }
                     if cpn != 0
                         && cdn != 0
@@ -3495,8 +4032,8 @@ impl TtSolver {
                     {
                         has_old_child = true;
                     }
-                    if cpn != 0 && cdn != 0 && !c.blocked && cpn < best_key {
-                        best_key = cpn;
+                    if cpn != 0 && cdn != 0 && !c.blocked && key < best_key {
+                        best_key = key;
                         best_i = Some(i);
                     }
                 }
@@ -3533,12 +4070,13 @@ impl TtSolver {
                     } else {
                         pn_sum = sat_add(pn_sum, cpn);
                     }
-                    if cdn < min1_val {
+                    let key = crowded(team, c, cdn);
+                    if key < min1_val {
                         min2_val = min1_val;
-                        min1_val = cdn;
+                        min1_val = key;
                         min1_idx = Some(i);
-                    } else if cdn < min2_val {
-                        min2_val = cdn;
+                    } else if key < min2_val {
+                        min2_val = key;
                     }
                     if cpn != 0
                         && cdn != 0
@@ -3548,8 +4086,8 @@ impl TtSolver {
                     {
                         has_old_child = true;
                     }
-                    if cpn != 0 && cdn != 0 && !c.blocked && cdn < best_key {
-                        best_key = cdn;
+                    if cpn != 0 && cdn != 0 && !c.blocked && key < best_key {
+                        best_key = key;
                         best_i = Some(i);
                     }
                 }
@@ -3712,7 +4250,8 @@ impl TtSolver {
                 return self.lost(hands, FREE);
             }
 
-            let turn_is_over = expanded_any && self.visits >= self.turn_ends;
+            let turn_is_over =
+                expanded_any && (self.visits >= self.turn_ends || self.overtaken < here);
             if pn_n >= thpn || dn_n >= thdn || turn_is_over {
                 let mut tca_raised = false;
                 if self.use_tca
@@ -3783,7 +4322,7 @@ impl TtSolver {
                 } else {
                     step(second_val)
                 };
-                let (thpn_c, thdn_c) = if is_or {
+                let (mut thpn_c, mut thdn_c) = if is_or {
                     let left = if thpn >= INF { INF } else { thpn - fee };
                     (
                         left.min(sat_add(second_val, margin)),
@@ -3795,6 +4334,11 @@ impl TtSolver {
                         thdn.min(sat_add(second_val, margin)),
                     )
                 };
+                // Next to another thread, the child may not be the best one.
+                if self.team.is_some() {
+                    thpn_c = thpn_c.max(b.pn + 1);
+                    thdn_c = thdn_c.max(b.dn + 1);
+                }
                 if self.agg_maxcount {
                     debug_assert!(if is_or { b.dn < thdn_c } else { b.pn < thpn_c });
                 }
@@ -3833,6 +4377,11 @@ impl TtSolver {
             expanded_any = true;
             last_best_mv = Some(mv);
             let visits_before = self.visits;
+            let mark = self.team.as_ref().and_then(|team| {
+                let mark = team.mark(&self.child_arena[best_slot])?;
+                team.marks[mark].fetch_add(1, Ordering::Relaxed);
+                Some(mark)
+            });
             let undo = board.make_move_hashed(mv, hashes);
             let SearchNodeOut {
                 pn: cpn,
@@ -3840,6 +4389,9 @@ impl TtSolver {
                 anchor,
             } = self.search_node(board, !is_or, thpn_c, thdn_c, ext_stop);
             board.unmake_move(mv, undo);
+            if let (Some(team), Some(mark)) = (&self.team, mark) {
+                team.marks[mark].fetch_sub(1, Ordering::Relaxed);
+            }
 
             if self.aborted {
                 return SearchNodeOut::open(1, 1);
@@ -3853,7 +4405,28 @@ impl TtSolver {
                 if cpn == 0 || cdn == 0 {
                     b.win = self.win;
                 }
-                b.blocked = cpn == bpn && cdn == bdn && self.visits < self.turn_ends;
+                b.blocked = cpn == bpn
+                    && cdn == bdn
+                    && self.visits < self.turn_ends
+                    && self.overtaken == FREE;
+                b.amount = b.amount.max((self.visits - visits_before) as u32);
+            }
+            if self.team.is_some()
+                && (self.overtaken == here || self.visits - visits_before >= LONG_VISIT)
+            {
+                // Another thread may have settled this node meanwhile.
+                if self.overtaken == here {
+                    self.overtaken = FREE;
+                }
+                let keys = (board.board_hash, board.board_hash2);
+                let (atk, def) = (cur_atk_bits, cur_def_bits);
+                match (self.tt).lookup_keys(keys.0, keys.1, atk, def, is_or, self.use_dominance) {
+                    LookupHit::Proven { win, .. } => return self.won(win, FREE),
+                    LookupHit::Disproven {
+                        atk_cap, def_need, ..
+                    } => return self.lost((atk_cap, def_need), FREE),
+                    LookupHit::Exact { .. } | LookupHit::Miss { .. } => {}
+                }
             }
             if first {
                 self.efforts[best_i] += self.visits - visits_before;
@@ -3960,7 +4533,7 @@ impl TtSolver {
             if c.pn == 0 || c.dn == 0 || c.blocked {
                 continue;
             }
-            let key = c.pn + handicap(self.efforts[i]);
+            let key = crowded(self.team.as_deref(), c, c.pn) + handicap(self.efforts[i]);
             if key < least {
                 (second, least, best) = (least, key, Some(i));
             } else {
@@ -3974,11 +4547,12 @@ impl TtSolver {
         let (pn, effort) = (self.child_arena[child_start + best].pn, self.efforts[best]);
         let limit = second + step(second);
         // The effort that alone puts it behind the second one.
-        let left = u64::from(limit - pn);
+        let left = u64::from(limit.saturating_sub(pn));
         let whole = FIRST_TURN << (left / unit).min(40);
         let end = whole + (whole * (left % unit)).div_ceil(unit) - FIRST_TURN;
         self.turn_ends = self.visits + end.saturating_sub(effort).max(MIN_TURN);
-        Some((best, (limit - handicap(effort)).max(pn + 1), INF))
+        let limit = limit.saturating_sub(handicap(effort));
+        Some((best, limit.max(pn + 1), INF))
     }
 
     /// Extract a strictly acyclic `ProofDag` rooted at `root` from the table,
@@ -4689,7 +5263,10 @@ mod tests {
         c.and_nodes.remove(&victim);
         c.and_nodes.insert(other);
         c.choices.insert(other, choice);
-        assert!(!verify(&root, &c), "accepted a position that covers nothing");
+        assert!(
+            !verify(&root, &c),
+            "accepted a position that covers nothing"
+        );
     }
 
     #[test]
@@ -5224,7 +5801,7 @@ mod tests {
         for sfen in CIRCLES {
             let (root, mut solver, raw) = solve_circle(sfen);
             assert!(
-                (solver.tt.clusters.iter().flatten())
+                (solver.tt.slots.entries())
                     .any(|e| e.valid() && e.pn == 0 && e.win().plies.fewer > 0),
                 "no circle in {sfen}"
             );
@@ -5239,20 +5816,68 @@ mod tests {
             for nth in 2..5 {
                 let (root, mut solver, raw) = solve_circle(sfen);
                 let mut lost = 0;
-                for (c, cluster) in solver.tt.clusters.iter_mut().enumerate() {
-                    for (way, e) in cluster.iter_mut().enumerate() {
-                        if e.valid() && (c + way + i) % nth == 0 {
-                            *e = TtEntry::default();
-                            solver.tt.tags[c][way] = 0;
-                            solver.tt.stored_entries -= 1;
+                let slots = &solver.tt.slots;
+                for (c, cluster) in slots.clusters.iter().enumerate() {
+                    for (way, place) in cluster.iter().enumerate() {
+                        if place.get().valid() && (c + way + i) % nth == 0 {
+                            place.set(TtEntry::default());
+                            slots.tags[c].put(way, 0);
                             lost += 1;
                         }
                     }
                 }
                 assert!(lost > 0);
+                slots.stored_entries.0.fetch_sub(lost, Ordering::Relaxed);
                 assert_certified(&root, &mut solver, raw);
                 assert!(solver.barred.is_empty() && solver.path.is_empty());
             }
+        }
+    }
+
+    #[test]
+    fn threads_agree_with_one_and_certify_what_they_find() {
+        let lost = "9/9/9/9/4k4/9/9/9/4R4 b - 1";
+        let mut sweeps = 0;
+        for (sfen, clusters, mate) in (CIRCLES.into_iter().map(|sfen| (sfen, 1 << 12, true)))
+            // So small a table does not hold everything.
+            .chain(CIRCLES.into_iter().map(|sfen| (sfen, 1 << 8, true)))
+            .chain([(lost, 1 << 12, false), (lost, 1 << 8, false)])
+        {
+            let root = Board::from_sfen(sfen).unwrap();
+            for threads in [2, 5] {
+                let mut solver = TtSolver::with_clusters_for_test(clusters);
+                solver.configure(true, true, 5_000_000, None, None);
+                solver.set_threads(threads);
+                let stats = solver
+                    .solve_verified(&root, &mut Control::unlimited())
+                    .unwrap();
+                let found = match stats.verdict {
+                    TtVerifiedVerdict::Mate(_) => Some(true),
+                    TtVerifiedVerdict::NoMate(_) => Some(false),
+                    TtVerifiedVerdict::Unknown => None,
+                };
+                assert_eq!(found, Some(mate), "{sfen} {clusters} {threads}");
+                assert!(solver.team.is_none());
+                assert!(!solver.tt.slots.shared.load(Ordering::Relaxed));
+                sweeps += solver.tt.gc_count;
+            }
+        }
+        assert!(sweeps > 0);
+    }
+
+    #[test]
+    fn threads_stop_together() {
+        // 25 plies, out of reach for so few visits.
+        let sfen = "2l2S2s/7l+P/5B3/3+Snp1p+p/3n1kl2/7R1/1PPP4+l/3S2N1G/3B1N2+R b P3g10p 1";
+        let root = Board::from_sfen(sfen).unwrap();
+        let stopped = Arc::new(AtomicBool::new(true));
+        for (budget, stop) in [(2_000, None), (u64::MAX, Some(stopped))] {
+            let mut solver = TtSolver::with_clusters_for_test(1 << 12);
+            solver.configure(true, true, budget, stop, None);
+            solver.set_threads(3);
+            let raw = solver.solve(&root);
+            assert_eq!(raw.verdict, TtRawVerdict::Unknown);
+            assert!(raw.visits <= 2_000 + 3 * 64, "{}", raw.visits);
         }
     }
 
@@ -5334,7 +5959,7 @@ mod tests {
         let _ = solver.solve_verified(&board, &mut Control::unlimited());
 
         let mut terminal: Vec<(u64, u64, bool, u32, u32, u32)> = Vec::new();
-        for e in solver.tt.clusters.iter().flatten() {
+        for e in solver.tt.slots.entries() {
             if e.valid() && e.dn == 0 && e.pn != 0 {
                 terminal.push((
                     e.key_lo,
@@ -5492,7 +6117,19 @@ mod tests {
         // Store 4 terminal entries (2 proven, 2 disproven) with tiny amount=1.
         for k in 0..2u64 {
             tt.store_with_dist(key(k), 100 + k, true, atk, def, 0, INF, 1, 7, None, true);
-            tt.store_with_dist(key(10 + k), 200 + k, false, atk, def, INF, 0, 1, 9, None, true);
+            tt.store_with_dist(
+                key(10 + k),
+                200 + k,
+                false,
+                atk,
+                def,
+                INF,
+                0,
+                1,
+                9,
+                None,
+                true,
+            );
         }
         // Store 24 small non-terminal entries (amount=1) to exceed 75% of 32 slots.
         for k in 100..124u64 {
@@ -5511,7 +6148,7 @@ mod tests {
             ));
         }
         // Verify stored_entries matches exact live slot count and min_dist round-trips.
-        let actual_valid = tt.clusters.iter().flatten().filter(|e| e.valid()).count();
+        let actual_valid = tt.slots.entries().filter(|e| e.valid()).count();
         assert_eq!(tt.stored_entries(), actual_valid);
         let packed = TtEntry::pack_amount_dist(123_456, 1525);
         let e = TtEntry {
@@ -5765,10 +6402,8 @@ mod tests {
         let find_exact_entry = |tt: &TtTable, board: &Board, attacker: Color, is_or: bool| {
             let ha = pack_hand(board.hand(attacker));
             let hd = pack_hand(board.hand(attacker.opp()));
-            let cluster = &tt.clusters[tt.cluster_idx(board.board_hash)];
-            cluster
-                .iter()
-                .copied()
+            tt.slots
+                .entries()
                 .find(|e| {
                     e.valid()
                         && e.key_lo == board.board_hash
@@ -5849,6 +6484,7 @@ mod tests {
                     dn: 11,
                     best_mv,
                     min_dist,
+                    ..
                 } if best_mv == root_best_mv && min_dist == root_min_dist
             ),
             "precondition: seeded root entry metadata must match before depth-limited search"
@@ -5862,6 +6498,7 @@ mod tests {
                         dn,
                         best_mv,
                         min_dist,
+                        ..
                     } if pn == c.pn
                         && dn == c.dn
                         && best_mv == c.best_mv
@@ -5895,6 +6532,7 @@ mod tests {
                     dn: 11,
                     best_mv,
                     min_dist,
+                    ..
                 } if best_mv == root_best_mv && min_dist == root_min_dist
             ),
             "pre-seeded root TT entry (pn/dn/best_mv/min_dist) was modified during depth-limited unwind"
@@ -5913,6 +6551,7 @@ mod tests {
                         dn,
                         best_mv,
                         min_dist,
+                        ..
                     } if pn == c.pn
                         && dn == c.dn
                         && best_mv == c.best_mv
@@ -5961,8 +6600,7 @@ mod tests {
 
     #[test]
     fn certification_has_time_of_its_own() {
-        let board =
-            Board::from_sfen("9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1").unwrap();
+        let board = Board::from_sfen("9/9/6l2/5p3/3+pp4/4k4/3R5/9/4B4 b RBG3g4s4n3l15p 1").unwrap();
         let mut solver = TtSolver::with_clusters_for_test(1 << 12);
         solver.configure(true, true, 1_000_000, None, None);
         let raw = solver.solve(&board);
@@ -5983,7 +6621,7 @@ mod tests {
             Board::from_sfen("9/9/9/1lll5/2S1+rSL2/4pk1S1/4N1N2/2gB2G2/1N1+R+B4 b 2gsn17p 1")
                 .unwrap();
         // Tiny TT forces evictions during solve so extract_proof_dag invokes on-demand re-prove.
-        let mut solver = TtSolver::with_clusters_for_test(16);
+        let mut solver = TtSolver::with_clusters_for_test(8);
         solver.configure(true, true, 1_000_000, None, None);
         let raw = solver.solve(&z010);
         assert_eq!(raw.verdict, TtRawVerdict::Mate);
@@ -6191,6 +6829,7 @@ mod tag_tests {
                 dn,
                 best_mv,
                 min_dist,
+                ..
             } => HitView::Exact {
                 pn: *pn,
                 dn: *dn,
@@ -6210,12 +6849,11 @@ mod tag_tests {
         is_or: bool,
         use_dominance: bool,
     ) -> LookupHit {
-        let cluster = &tt.clusters[tt.cluster_idx(key_lo)];
         let mut won: Option<TtEntry> = None;
         let plies = |e: TtEntry| e.win().plies_with(cur_atk);
         let mut exact_slot: Option<TtEntry> = None;
         let mut floor = 0;
-        for &e in cluster {
+        for e in tt.slots.entries() {
             if !e.valid() || e.key_lo != key_lo || e.key_hi != key_hi || e.is_or() != is_or {
                 continue;
             }
@@ -6260,28 +6898,28 @@ mod tag_tests {
                 dn: e.dn,
                 best_mv: e.best_mv(),
                 min_dist: e.min_dist(),
+                amount: e.amount_val(),
             };
         }
         LookupHit::Miss { floor }
     }
 
     fn verify_tags(tt: &TtTable) {
-        assert_eq!(tt.tags.len(), tt.clusters.len());
-        for (ci, cluster) in tt.clusters.iter().enumerate() {
-            for (wi, e) in cluster.iter().enumerate() {
+        assert_eq!(tt.slots.tags.len(), tt.slots.clusters.len());
+        for (ci, cluster) in tt.slots.clusters.iter().enumerate() {
+            for (wi, e) in cluster.iter().map(Way::get).enumerate() {
                 let want = if e.valid() {
                     cluster_tag(e.key_lo, e.key_hi, e.is_or())
                 } else {
                     0
                 };
                 assert_eq!(
-                    tt.tags[ci][wi], want,
+                    tt.slots.tags[ci].get(wi) & !TAG_ON,
+                    want,
                     "tag mismatch at cluster {ci} way {wi}"
                 );
                 if e.valid() {
-                    assert_ne!(tt.tags[ci][wi], 0, "valid entry must never have tag 0");
-                } else {
-                    assert_eq!(tt.tags[ci][wi], 0, "empty way must have tag 0");
+                    assert_ne!(want, 0, "valid entry must never have tag 0");
                 }
             }
         }
@@ -6318,7 +6956,7 @@ mod tag_tests {
 
         // Empty table: empty-way tags are 0 and never match a real key.
         let zero_key = 0u64;
-        assert_eq!(tt.tags[0], [0u16; CLUSTER_WAYS]);
+        assert_eq!(tt.slots.tags[0].matching(0), 0xFF);
         check_lookup_matches_scan(&tt, zero_key, 0, 0, 0, false);
         assert!(matches!(
             tt.lookup_keys_inner(zero_key, 0, 0, 0, false, true),
@@ -6390,9 +7028,8 @@ mod tag_tests {
         check_lookup_matches_scan(&tt, dom_key, 8, h0, h0, false);
         assert_eq!(tt.stored_entries(), 1);
         let replaced = tt
-            .clusters
-            .iter()
-            .flatten()
+            .slots
+            .entries()
             .find(|e| e.valid())
             .expect("replaced disproven entry must exist");
         assert_eq!(replaced.hand_atk, h1);
@@ -6450,10 +7087,116 @@ mod tag_tests {
         tt.clear();
         verify_tags(&tt);
         assert_eq!(tt.stored_entries(), 0);
-        assert!(tt.tags.iter().all(|t| *t == [0u16; CLUSTER_WAYS]));
-        assert!(tt.clusters.iter().flatten().all(|e| !e.valid()));
+        assert!((tt.slots.tags.iter()).all(|t| t.matching(0) == 0xFF && !t.goes_on()));
+        assert!(tt.slots.entries().all(|e| !e.valid()));
         for i in 0..8u64 {
             check_lookup_matches_scan(&tt, 2000 + i, 3000 + i, h0, h0, false);
         }
+    }
+
+    #[test]
+    fn tags_are_matched_way_by_way() {
+        let tags = Tags::default();
+        let tag = |i: usize| TAG_VALID | (i as u16 + 1) * 0x0421;
+        for way in 0..CLUSTER_WAYS {
+            tags.put(way, tag(way % 5));
+        }
+        for goes_on in [true, false] {
+            tags.set_goes_on(goes_on);
+            assert_eq!(tags.goes_on(), goes_on);
+            for i in 0..6 {
+                let ways = (0..CLUSTER_WAYS).filter(|way| way % 5 == i);
+                assert_eq!(tags.matching(tag(i)), ways.map(|way| 1 << way).sum());
+            }
+        }
+        // Neighbours that differ in one bit only.
+        for bit in [0, 14, 15] {
+            tags.put(2, 1 << bit);
+            assert_eq!(tags.matching(1 << bit), 1 << 2);
+            assert_eq!(tags.matching(0), 0);
+            tags.put(2, 0);
+            assert_eq!(tags.matching(0), 1 << 2);
+        }
+    }
+
+    #[test]
+    fn a_half_written_entry_belongs_to_no_position() {
+        let entry = |key: u64, n: u32| TtEntry {
+            key_lo: key,
+            key_hi: key * 3,
+            hand_atk: n,
+            hand_def: 2 * n,
+            pn: 5 + n,
+            dn: 9 * n,
+            amount: 70 * n,
+            meta: TtEntry::pack_meta(true, n as u8, None),
+        };
+        let words = |e: TtEntry| {
+            let way = Way::default();
+            way.set(e);
+            way.0.map(|word| word.into_inner())
+        };
+        // The same position again, and another one.
+        for (old, new) in [(entry(7, 1), entry(7, 2)), (entry(7, 1), entry(8, 3))] {
+            let (from, to) = (words(old), words(new));
+            for done in 0u32..1 << 5 {
+                let mix = std::array::from_fn(|i| if done >> i & 1 == 1 { to[i] } else { from[i] });
+                let e = Way(mix.map(AtomicU64::new)).get();
+                let key = (e.key_lo, e.key_hi);
+                let whole = mix == from || mix == to;
+                assert_eq!(
+                    key == (old.key_lo, old.key_hi) || key == (new.key_lo, new.key_hi),
+                    whole,
+                    "{done:05b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_board_keeps_its_hands_beyond_one_cluster() {
+        let mut tt = TtTable::with_clusters(REGION);
+        tt.use_small_tree_gc = false;
+        let most = (CLUSTER_WAYS * MOST_CLUSTERS) as u8;
+        let hand_of = |i: u8| hand([i % 16, i / 16, 0, 0, 0, 0, 0]);
+        // The last cluster of the region goes on to its first one.
+        let key = u64::from(u32::MAX);
+        for n in 0..most {
+            tt.store(key, 1, true, hand_of(n), 0, 5, 6, 100, None, false);
+            verify_tags(&tt);
+            for i in 0..=n {
+                check_lookup_matches_scan(&tt, key, 1, hand_of(i), 0, true);
+            }
+        }
+        assert_eq!(tt.stored_entries(), usize::from(most));
+        assert_eq!(tt.replacements(), 0);
+        let kept = |tt: &TtTable| {
+            (0..=most)
+                .filter(|&i| {
+                    let hit = tt.lookup_keys(key, 1, hand_of(i), 0, true, false);
+                    matches!(hit, LookupHit::Exact { .. })
+                })
+                .count()
+        };
+        assert_eq!(kept(&tt), usize::from(most));
+        // One more takes the place of another.
+        tt.store(key, 1, true, hand_of(most), 0, 5, 6, 200, None, false);
+        assert_eq!((kept(&tt), tt.replacements()), (usize::from(most), 1));
+
+        // A sweep leaves the rest within reach, and no run longer than it
+        // has to be.
+        for i in (0..most).step_by(2) {
+            tt.store(key + 1, 9, true, hand_of(i), 0, 5, 6, 1, None, false);
+        }
+        tt.gc_small_trees();
+        verify_tags(&tt);
+        assert_eq!(kept(&tt), usize::from(most));
+        let runs = |tt: &TtTable| tt.slots.tags.iter().filter(|t| t.goes_on()).count();
+        assert_eq!(runs(&tt), MOST_CLUSTERS - 1);
+        for cluster in &tt.slots.clusters {
+            cluster.iter().for_each(|way| way.set(TtEntry::default()));
+        }
+        tt.slots.shorten_runs();
+        assert_eq!(runs(&tt), 0);
     }
 }
