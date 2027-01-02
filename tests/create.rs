@@ -575,6 +575,17 @@ fn motifs_of_the_samples() {
     assert!(last.iter().any(|m| m.0 == Kind::Clean));
 }
 
+/// A lance that would not give check as a gold does not decline anything.
+#[test]
+fn a_lance_that_has_to_stay_one_declines_nothing() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let d = Diagram::parse("8k/9/7Gg/8L/9/9/9/9/9 b - 1").unwrap();
+    let w = judge.judge(&d, 3, 3, 3).unwrap();
+    assert_eq!(w.usi(), "1d1c 1a2a G*2b");
+    let c = charm(&mut judge, &w);
+    assert!(c.motifs.iter().all(|m| m.kind != Kind::Unpromoted));
+}
+
 fn sample(judge: &mut Judge, i: usize) -> Work {
     let d = Diagram::parse(SAMPLES[i].0).unwrap();
     judge.judge(&d, 1, 41, 9).unwrap()
