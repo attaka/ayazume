@@ -7,6 +7,7 @@ use super::{
     level::{self, gauge, level, played, raw},
     mend::mend,
     motif::Kind,
+    role::Role,
     sheet::Sheet,
     shelf::{appraise, ending, evolve, settle, Aim, Entry, Limit, Plan, Way},
 };
@@ -144,7 +145,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
     match o.plan.aim {
         // Deep works take more visits than others to judge.
         Aim::Prize => o.plan.visits = 12_000,
-        Aim::Only => o.plan.visits = 5_000,
+        Aim::Only => o.plan.visits = 20_000,
         _ => {}
     }
     o.plan.visits = visits.unwrap_or(o.plan.visits);
@@ -193,13 +194,18 @@ fn work_json(x: &Entry, flaws: &Flaws) -> String {
             m.points
         )
     });
+    let roles = Role::ALL.map(|role| {
+        let all = flaws.roles.iter().filter(|x| x.1 == role);
+        let all = listed(all.map(|x| piece_at(&w.diagram, x.0)));
+        format!(r#""{}":{all}"#, role.name())
+    });
     format!(
         concat!(
             r#"{{"plies":{},"sfen":{},"line":{},"rating":{:.2},"charm":{:.2},"score":{:.2},"#,
             r#""motifs":{},"#,
             r#""features":{{"solve":{:.1},"refute":{:.1},"defences":{:.1},"checks":{:.1},"#,
             r#""rank":{:.1},"sacrifices":{},"pieces":{},"hand":{}}},"#,
-            r#""flaws":{{"last_move":{},"equal_lines":{},"spare":{}}},"refuted":{}"#,
+            r#""flaws":{{"last_move":{},"equal_lines":{},"spare":{}}},"roles":{{{}}},"refuted":{}"#,
         ),
         w.plies(),
         quoted(&w.diagram.sfen()),
@@ -219,6 +225,7 @@ fn work_json(x: &Entry, flaws: &Flaws) -> String {
         flaws.last,
         flaws.equal,
         listed(flaws.spare.iter().map(|&s| piece_at(&w.diagram, s))),
+        roles.join(","),
         w.tries.len(),
     )
 }

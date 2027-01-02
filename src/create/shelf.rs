@@ -5,9 +5,10 @@ use super::{
     dice::Dice,
     draft::{Draft, Drafts},
     judge::{Fault, Judge, Work},
-    level::{gauge, level, raw, shallow, Level, LEAST, SCORED},
+    level::{gauge, level, raw, shallow, Level, DEPTHS, LEAST, SCORED},
     motif::{charm, Charm, Kind},
     norm::WEIGHTS,
+    role::loose,
     score::{features, measure, score, Features},
     trap::{before, trap},
     undo::earlier,
@@ -27,8 +28,8 @@ pub enum Aim {
     Hard,
     /// A high level among prize works, without a weak side.
     Prize,
-    /// The same, and again and again a drop that could be no other: of a piece
-    /// that blocks, or of one that checks from afar.
+    /// The same, deeper still, and again and again a drop that could be no
+    /// other: of a piece that blocks, or of one that checks from afar.
     Only,
 }
 
@@ -109,6 +110,8 @@ pub struct Entry {
     /// What the shelf orders by.
     pub rating: f32,
     pub equal: usize,
+    /// Pieces the line hardly needs. Measured with the level.
+    pub loose: usize,
     pub way: Way,
     pub from: Option<Diagram>,
     pub seed: u64,
@@ -152,6 +155,9 @@ const EARLY: f64 = 0.15;
 /// two rounds the islands draw from all that was found.
 const ROUND: (f64, f64) = (60.0, 20_000.0);
 const ROUNDS: usize = 3;
+/// Visits that find the mate of an easy diagram. One that takes less is not
+/// kept, unless it takes this share of what the one it comes from does.
+const EASY: (u64, u64) = (500, 2);
 /// What a work without the wanted motif loses, more than it can make up for.
 const LACKING: f32 = 20.0;
 
@@ -518,16 +524,23 @@ impl Island {
     fn draft(&mut self, c: &Candidate, from: Option<&Diagram>) {
         let most = self.plan.most as u16;
         let guess = most.min(c.guess as u16);
-        // What takes far longer to solve than what it comes from seldom has a mate.
-        let before = from.and_then(|d| self.judge.wins(&d.board()?));
-        if let Some(x) = before {
-            let visits = 4 * x.1.max(250);
-            self.judge.allow(visits.min(self.plan.visits));
+        // What takes far longer to solve than what it comes from seldom has a
+        // mate, and what takes far less is not worth a closer look.
+        if let Some(x) = from.and_then(|d| self.judge.wins(&d.board()?)) {
+            let Some(b) = c.diagram.board() else {
+                return;
+            };
+            self.judge
+                .allow(self.plan.visits.min(4 * x.1.max(EASY.0 / 2)));
+            let found = self.judge.wins(&b);
+            self.judge.allow(self.plan.visits);
+            match found {
+                Some((true, visits)) if visits >= EASY.0.min(x.1 / EASY.1) => {}
+                Some(_) => return,
+                None => return self.tally.open += 1,
+            }
         }
         let solved = self.judge.solve(&c.diagram, c.least as u16, most, guess);
-        if before.is_some() {
-            self.judge.allow(self.plan.visits);
-        }
         let (line, at) = match solved {
             Ok(x) => x,
             Err(Fault::Surplus) => return self.tally.surplus += 1,
@@ -573,15 +586,20 @@ impl Island {
         let (blocks, drops) = charm.only();
         let worth = match self.plan.aim {
             Aim::Prize => true,
-            Aim::Only => blocks + drops > 2,
+            Aim::Only => blocks + drops > 0,
             _ => false,
         };
         let level = worth.then(|| level(&raw(&mut self.gauge, &work)));
+        let loose = match worth {
+            true => loose(&mut self.judge, &work.at[0], &work.line),
+            false => 0,
+        };
         let rating = rate(
             &self.plan,
             hard,
             &charm,
             level.as_ref(),
+            loose,
             equal,
             work.last.len(),
         );
@@ -593,6 +611,7 @@ impl Island {
             level,
             rating,
             equal,
+            loose,
             way,
             from: from.cloned(),
             seed: self.plan.seed,
@@ -672,9 +691,10 @@ impl Island {
 /// for a weak side.
 const ENOUGH: f32 = 1.0;
 
-/// What a work counts for whose level was not measured, and the least that any
-/// counts for.
+/// What a work counts for whose level was not measured.
 const UNKNOWN: f32 = -2.0;
+/// What a piece takes off that the line hardly needs.
+const LOOSE: f32 = 1.2;
 
 fn all_round(level: &Level) -> f32 {
     let apart = |i: usize| level.measures[i].apart.clamp(LEAST, ENOUGH);
@@ -687,6 +707,7 @@ fn rate(
     hard: f32,
     charm: &Charm,
     level: Option<&Level>,
+    loose: usize,
     equal: usize,
     last: usize,
 ) -> f32 {
@@ -699,12 +720,14 @@ fn rate(
         }
         Aim::Prize | Aim::Only => {
             let good = 0.1 * charm.total().min(8.0) - 0.15 * equal.min(8) as f32;
-            let level = level.map_or(UNKNOWN, all_round);
+            let points = level.map_or(UNKNOWN, all_round) + good - LOOSE * loose as f32;
             if plan.aim == Aim::Prize {
-                level + good
+                points
             } else {
                 let (blocks, drops) = charm.only();
-                level.max(UNKNOWN) + good + 0.5 * (blocks + drops) as f32
+                let deep = |l: &Level| DEPTHS.map(|i| l.measures[i].apart.clamp(LEAST, 2.0));
+                let deep: f32 = level.map_or(0.0, |l| deep(l).iter().sum());
+                points + 0.4 * deep + 0.5 * (blocks + drops) as f32
             }
         }
     };
@@ -836,6 +859,7 @@ pub fn appraise(judge: &mut Judge, plan: &Plan, work: Work, equal: usize, way: W
         level: None,
         rating: 0.0,
         equal,
+        loose: 0,
         way,
         from: None,
         seed: 0,
@@ -855,5 +879,16 @@ pub fn settle(judge: &mut Judge, plan: &Plan, x: &mut Entry) {
         .aim
         .levels()
         .then(|| level(&raw(&mut gauge(), &x.work)));
-    x.rating = rate(plan, x.hard, &x.charm, x.level.as_ref(), x.equal, last);
+    if x.level.is_some() {
+        x.loose = loose(judge, &x.work.at[0], &x.work.line);
+    }
+    x.rating = rate(
+        plan,
+        x.hard,
+        &x.charm,
+        x.level.as_ref(),
+        x.loose,
+        x.equal,
+        last,
+    );
 }

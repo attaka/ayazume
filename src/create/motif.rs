@@ -231,7 +231,7 @@ pub(super) fn worth(k: PieceKind, dropped: bool) -> f32 {
 }
 
 /// The position with a square emptied. Nothing else changes.
-fn cleared(b: &Board, square: usize) -> Option<Board> {
+pub(super) fn cleared(b: &Board, square: usize) -> Option<Board> {
     let mut d = Diagram::of(b);
     d.squares[square] = 0;
     let pieces = d.sfen();

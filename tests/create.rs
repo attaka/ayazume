@@ -11,6 +11,7 @@ use ayazume::create::{
     motif::{charm, Kind},
     norm::{BIAS, HABITS, NORMS, ORDINARY, PRIZE},
     notation::japanese,
+    role::{loose, roles, Role},
     score::{features, measure, score},
     sheet::Sheet,
     trap::{before, trap},
@@ -23,7 +24,7 @@ use rust_tsume::{
     piece::Color,
 };
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     process::Command,
 };
 
@@ -234,6 +235,108 @@ fn a_block_is_the_only_one_if_no_other_piece_lasts() {
             }
         }
     }
+}
+
+/// What a piece is there for shows when it is out of the game altogether.
+#[test]
+fn a_piece_has_the_role_that_shows_without_it() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let mut force = Force::default();
+    let mut dice = Dice::new(3);
+    let starts = [
+        "6nk1/9/6+sS1/9/9/9/9/9/9 b R 1",
+        "6b1k/7n1/7G1/9/9/9/9/9/9 b R 1",
+        "6rlk/6+P2/7+s+B/6R2/9/9/9/9/9 b - 1",
+    ];
+    let starts = starts.map(|s| Diagram::parse(s).unwrap());
+    let mut count: HashMap<Role, usize> = HashMap::new();
+    while Role::ALL
+        .iter()
+        .any(|r| count.get(r).is_none_or(|&n| n < 5))
+    {
+        let d = near(&starts[dice.below(3)], &mut dice);
+        let Ok(w) = judge.judge(&d, 3, 3, 3) else {
+            continue;
+        };
+        let (n, start) = (w.plies(), &w.at[0]);
+        let free = loose(&mut judge, start, &w.line);
+        let all = roles(&mut judge, &w);
+        assert_eq!(all.len() + 1, w.diagram.pieces());
+        let still = |r: Role| all.iter().filter(|x| x.1 == r).count();
+        let few = still(Role::Once) + still(Role::Guards) + still(Role::Idle);
+        assert_eq!(free, few, "{}", w.diagram.sfen());
+        for (s, role) in all {
+            *count.entry(role).or_default() += 1;
+            // Followed from its square until it moves or is taken.
+            let touched = |m: &Move| m.from == Some(s as u8) || m.to as usize == s;
+            assert_eq!(role == Role::Acts, w.line.iter().any(touched));
+            if role == Role::Acts {
+                continue;
+            }
+            let mut d = w.diagram.clone();
+            d.squares[s] = 0;
+            let (pieces, rest) = (d.sfen(), start.to_sfen());
+            let (pieces, rest) = (
+                pieces.split(' ').next().unwrap(),
+                rest.split_once(' ').unwrap().1,
+            );
+            let b = Board::from_sfen_unchecked(&format!("{pieces} {rest}")).unwrap();
+            assert_eq!(b.hand_white, start.hand_white);
+            let at = Some(&b).filter(|b| !in_check(b, Color::White));
+            let at = at.and_then(|b| follow(b, &w.line));
+            let Some(at) = at.filter(|at| force.mates(&at[n], 0)) else {
+                assert_eq!(role, Role::Holds, "{} {s}", w.diagram.sfen());
+                continue;
+            };
+            let mut missed = HashSet::new();
+            for ply in (1..n).step_by(2) {
+                let mut others = legal_moves(&at[ply]);
+                others.retain(|m| *m != w.line[ply]);
+                others.retain(|m| !force.mates(&at[ply].apply(*m), n - ply - 1));
+                // Blocks that are taken at once to no avail are none.
+                others.retain(|m| {
+                    let after = at[ply].apply(*m);
+                    let mut takes = checking_moves(&after).into_iter();
+                    let mut vain = |t: Move| t.to == m.to && force.mates(&after.apply(t), n - ply);
+                    m.drop_kind.is_none() || !takes.any(&mut vain)
+                });
+                missed.extend(others.iter().map(|m| (ply, m.from, m.to)));
+            }
+            assert_eq!(
+                missed.len() > 1,
+                role == Role::Holds,
+                "{} {s}",
+                w.diagram.sfen()
+            );
+            assert_eq!(
+                missed.len() == 1,
+                role == Role::Once,
+                "{} {s}",
+                w.diagram.sfen()
+            );
+            if !missed.is_empty() {
+                continue;
+            }
+            let mut cooked = false;
+            for ply in (0..n - 1).step_by(2) {
+                let mut others = checking_moves(&at[ply]);
+                others.retain(|m| *m != w.line[ply]);
+                cooked |= others.iter().any(|m| force.mates(&at[ply].apply(*m), 2));
+            }
+            assert!(!cooked || role == Role::Guards, "{} {s}", w.diagram.sfen());
+        }
+    }
+}
+
+/// A gold that stands idle is found by what it keeps from the defender.
+#[test]
+fn a_piece_out_of_play_is_idle() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    let d = Diagram::parse("6g2/7k1/6Nn1/5R1p1/8+R/9/9/1+B7/G8 b - 1").unwrap();
+    let w = judge.judge(&d, 13, 13, 13).unwrap();
+    let all = roles(&mut judge, &w);
+    let idle: Vec<_> = all.iter().filter(|x| x.1 == Role::Idle).collect();
+    assert_eq!(idle, [&(72, Role::Idle)]);
 }
 
 /// The best drafts of each kind are kept, and few that end alike.
