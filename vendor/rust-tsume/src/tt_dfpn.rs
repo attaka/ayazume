@@ -1697,7 +1697,10 @@ impl Drop for Member<'_> {
     }
 }
 
-/// The number `value` of a child as the threads of `team` compare it.
+/// The number `value` of a child as the threads of `team` compare it. Each of
+/// the others that is at it adds little, so that it decides between children
+/// about as hard. More would send the threads off a long line with no other
+/// way, and have them search everything next to it.
 #[inline]
 fn crowded(team: Option<&Team>, child: &ChildState, value: u32) -> u32 {
     let Some(team) = team else {
@@ -1710,7 +1713,7 @@ fn crowded(team: Option<&Team>, child: &ChildState, value: u32) -> u32 {
     if others == 0 || value >= EST_CLAMP {
         return value;
     }
-    value + others * UNIT.max(value / 8)
+    value + others * (UNIT / 4)
 }
 
 /// What a result rests on: the index of the highest position of the current
