@@ -10,6 +10,7 @@ use super::{
     role::Role,
     sheet::Sheet,
     shelf::{appraise, ending, evolve, settle, Aim, Entry, Limit, Plan, Way},
+    weave::{weave, Strand},
 };
 use rust_tsume::board::{sq_to_usi, Move};
 use std::{
@@ -21,7 +22,7 @@ use std::{
 
 pub const USAGE: &str = "\
 ayazume create [--plies 7-15] [--ms 60000 | --steps N] [--threads 4] [--top 5] [--seed N] \
-[--aim charm|hard|prize|only] [--motif NAME] [--visits N] [--flaws] [--from FILE] [--known FILE]
+[--aim charm|hard|prize|only|tesuji] [--motif NAME] [--visits N] [--flaws] [--from FILE] [--known FILE]
 ayazume create --inspect SFEN [--kif]
 ayazume create --level SFEN [--line \"USI MOVES\"]
 ayazume create --mend SFEN --line \"USI MOVES\" [--ms 10000] [--top 5]
@@ -113,6 +114,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
                     "hard" => Aim::Hard,
                     "prize" => Aim::Prize,
                     "only" => Aim::Only,
+                    "tesuji" => Aim::Tesuji,
                     _ => return Err(USAGE.into()),
                 }
             }
@@ -146,6 +148,7 @@ fn options(args: &mut dyn Iterator<Item = String>) -> Result<Options> {
         // Deep works take more visits than others to judge.
         Aim::Prize => o.plan.visits = 12_000,
         Aim::Only => o.plan.visits = 20_000,
+        Aim::Tesuji => o.plan.visits = 3_000,
         _ => {}
     }
     o.plan.visits = visits.unwrap_or(o.plan.visits);
@@ -240,8 +243,16 @@ fn json(x: &Entry, flaws: &Flaws) -> String {
             listed(points)
         )
     });
+    let tesuji = x.tesuji.iter().map(|t| {
+        let (name, ply) = (t.tesuji.name(), t.ply + 1);
+        format!(r#"{{"name":"{name}","ply":{ply}}}"#)
+    });
+    let tesuji = match x.tesuji.len() {
+        0 => String::new(),
+        _ => format!(r#","tesuji":{}"#, listed(tesuji)),
+    };
     format!(
-        r#"{}{level},"made":{{"seed":{},"by":{},"from":{}}}}}"#,
+        r#"{}{level}{tesuji},"made":{{"seed":{},"by":{},"from":{}}}}}"#,
         work_json(x, flaws),
         x.seed,
         quoted(x.way.name()),
@@ -288,8 +299,47 @@ fn create(out: &mut impl Write, o: &Options, mut given: Vec<Diagram>) -> Result<
     let load = |file: &Option<String>| file.as_deref().map_or(Ok(vec![]), diagrams);
     let known: HashSet<Diagram> = load(&o.known)?.iter().map(Diagram::shape).collect();
     given.extend(load(&o.from)?);
-    let (all, tally) = evolve(&o.plan, &given);
     let mut judge = Judge::new(SURE.0, SURE.1, 16);
+    let (all, tally) = match o.plan.aim {
+        Aim::Tesuji => {
+            let mut plan = o.plan;
+            if !plan.given_only {
+                // Chance seldom brings a start, so the first part of the time
+                // goes to small works of any kind.
+                let share = |part: u32| match plan.limit {
+                    Limit::Time(t) => Limit::Time(t * part / 4),
+                    Limit::Steps(n) => Limit::Steps(n * u64::from(part) / 4),
+                };
+                let (first, rest) = (share(1), share(3));
+                let small = Plan {
+                    most: plan.most.min(11),
+                    limit: first,
+                    aim: Aim::Charm,
+                    ..plan
+                };
+                let (found, _) = evolve(&small, &given);
+                given.extend(found.into_iter().map(|x| x.work.diagram));
+                plan.limit = rest;
+            }
+            let (mut all, tally) = weave(&plan, &given, vec![]);
+            all.sort_by(|a, b| b.rating.total_cmp(&a.rating));
+            // To measure a work in full takes long.
+            let mut chosen: BTreeMap<usize, usize> = BTreeMap::new();
+            all.retain(|x: &Strand| {
+                let n = chosen.entry(x.work.plies()).or_default();
+                let fits = x.work.plies() >= o.plan.least && !x.takes_first();
+                *n += fits as usize;
+                fits && *n <= 4 * o.top
+            });
+            let works = all.into_iter().map(|x| {
+                let mut y = appraise(&mut judge, &o.plan, x.work, x.equal, Way::Undo);
+                y.seed = o.plan.seed;
+                y
+            });
+            (works.collect(), tally)
+        }
+        _ => evolve(&o.plan, &given),
+    };
     let mut by_length: BTreeMap<usize, Vec<(Entry, Flaws)>> = BTreeMap::new();
     for mut x in all {
         let n = x.work.plies();

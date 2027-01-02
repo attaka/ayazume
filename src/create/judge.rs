@@ -103,6 +103,27 @@ pub struct Judge {
     known: HashMap<(u64, u64), (bool, u64)>,
     visits: u64,
     nodes: u64,
+    /// How many pieces of each kind the positions in these tables lack.
+    lack: [i8; 7],
+    /// Judges of positions that lack others, the last asked first.
+    asides: Vec<Judge>,
+}
+
+/// How many pieces of each kind are missing from a position, or too many.
+fn lack(b: &Board) -> [i8; 7] {
+    let mut left = [18, 4, 4, 4, 4, 2, 2];
+    for k in b
+        .squares
+        .iter()
+        .flatten()
+        .filter_map(|p| p.kind.as_hand_kind())
+    {
+        left[k as usize] -= 1;
+    }
+    for (n, (ours, theirs)) in left.iter_mut().zip(b.hand_black.iter().zip(b.hand_white)) {
+        *n -= (ours + theirs) as i8;
+    }
+    left
 }
 
 /// How much certificates may cost beside the search itself.
@@ -120,7 +141,35 @@ impl Judge {
             known: HashMap::new(),
             visits,
             nodes,
+            lack: [0; 7],
+            asides: vec![],
         }
+    }
+
+    /// The judge for a position that lacks other pieces than those in these
+    /// tables do. The tables tell positions by the board and what the attacker
+    /// holds, as the defender holds the rest. So positions in which the rest
+    /// differs must not meet there.
+    fn aside(&mut self, b: &Board) -> Option<&mut Judge> {
+        /// More kinds of them are seldom asked about at a time.
+        const MANY: usize = 12;
+        let lack = lack(b);
+        if lack == self.lack {
+            return None;
+        }
+        let mut judge = match self.asides.iter().position(|j| j.lack == lack) {
+            Some(i) => self.asides.remove(i),
+            None => {
+                self.asides.truncate(MANY - 1);
+                Self {
+                    lack,
+                    ..Self::new(0, 0, 1)
+                }
+            }
+        };
+        (judge.visits, judge.nodes) = (self.visits, self.nodes);
+        self.asides.insert(0, judge);
+        self.asides.first_mut()
     }
 
     /// Change the budget for the question whether a position has a mate.
@@ -131,6 +180,9 @@ impl Judge {
     /// Does the attacker, to move, mate at any length? None if the budget
     /// runs out. Both answers rest on a checked certificate.
     pub fn wins(&mut self, b: &Board) -> Option<(bool, u64)> {
+        if let Some(j) = self.aside(b) {
+            return j.wins(b);
+        }
         let key = (b.hash, b.board_hash2);
         if let Some(&known) = self.known.get(&key) {
             return Some(known);
@@ -153,6 +205,9 @@ impl Judge {
     /// Positions a fresh search for a mate looks at, up to `cap`, and whether
     /// it finds one. Only for scores: what is open counts as no mate.
     pub fn look(&mut self, b: &Board, cap: u64) -> (u64, bool) {
+        if let Some(j) = self.aside(b) {
+            return j.look(b, cap);
+        }
         self.mates.configure(true, true, cap, None, None);
         let mut limit = Control::new(None, None, Some(cap * CERTIFY));
         match self.mates.solve_verified(b, &mut limit) {
@@ -273,6 +328,9 @@ impl Judge {
     /// from blocking the same square with another piece is left out, as nobody
     /// minds that there is a choice. None if the budget runs out.
     pub fn equals(&mut self, w: &Work) -> Option<usize> {
+        if let Some(j) = self.aside(&w.at[0]) {
+            return j.equals(w);
+        }
         self.exact.allow(self.nodes, None);
         let all = self.exact.all(&w.at[0], w.plies() as u16)?;
         let line: Vec<String> = w.line.iter().map(|m| m.to_usi()).collect();
@@ -337,6 +395,9 @@ impl Judge {
     /// Does the check that led to `b` mate without coming back to one of these
     /// positions? None if the budget runs out.
     pub fn mates_without(&mut self, b: &Board, positions: &[Board]) -> Option<bool> {
+        if let Some(j) = self.aside(b) {
+            return j.mates_without(b, positions);
+        }
         let hashes: Vec<u64> = positions.iter().map(|b| b.hash).collect();
         self.mates.configure(true, true, self.visits, None, None);
         let mut open = false;
@@ -356,6 +417,9 @@ impl Judge {
 
     /// Is there a mate within so many plies, whichever side is to move?
     pub fn within(&mut self, b: &Board, plies: u16) -> Option<bool> {
+        if let Some(j) = self.aside(b) {
+            return j.within(b, plies);
+        }
         self.exact.allow(self.nodes, None);
         self.exact.within(b, plies).ok()
     }
@@ -365,6 +429,9 @@ impl Judge {
     /// them hold out as well as it does, leaving the attacker nothing. None if
     /// the budget runs out.
     pub fn other_drops(&mut self, b: &Board, drop: &Move, left: u16) -> Option<(usize, usize)> {
+        if let Some(j) = self.aside(b) {
+            return j.other_drops(b, drop, left);
+        }
         let others = legal_moves(b)
             .into_iter()
             .filter(|m| m.to == drop.to && m.drop_kind.is_some() && m.drop_kind != drop.drop_kind);
@@ -381,6 +448,34 @@ impl Judge {
         Some((all, equal))
     }
 
+    /// Other replies to the check that led to `b` that hold out for `left`
+    /// plies after them and leave the attacker nothing, counted by what moves
+    /// and where. None if one of them holds out longer, or the budget runs out.
+    pub fn rivals(&mut self, b: &Board, own: &Move, left: u16) -> Option<usize> {
+        if let Some(j) = self.aside(b) {
+            return j.rivals(b, own, left);
+        }
+        let way = |m: &Move| (m.from, m.to);
+        let mut ways = BTreeSet::new();
+        for m in legal_moves(b) {
+            if m == *own {
+                continue;
+            }
+            let after = b.apply(m);
+            if !self.within(&after, left)? {
+                return None;
+            }
+            if way(&m) == way(own) || ways.contains(&way(&m)) {
+                continue;
+            }
+            self.exact.allow(self.nodes, None);
+            if !self.exact.outdone(&after, left)? {
+                ways.insert(way(&m));
+            }
+        }
+        Some(ways.len())
+    }
+
     /// Is the game over, but perhaps for blocks that are taken at once?
     pub fn is_mate(&mut self, b: &Board) -> bool {
         self.within(b, 0) == Some(true)
@@ -390,6 +485,9 @@ impl Judge {
     /// hand. None if there is none within so many plies, or the budget runs
     /// out.
     pub fn shortest(&mut self, b: &Board, most: u16) -> Option<Vec<Move>> {
+        if let Some(j) = self.aside(b) {
+            return j.shortest(b, most);
+        }
         self.exact.allow(self.nodes, None);
         let (Some(plies), true) = self.exact.minimize(b, most, most) else {
             return None;

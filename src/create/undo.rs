@@ -133,6 +133,20 @@ fn replies(d: &Diagram) -> Vec<(Diagram, Move, Option<usize>)> {
 /// itself, as a sacrifice: other captures are left out. So are checks that
 /// took a piece, as they spoil a work more often than they help it.
 pub fn earlier(d: &Diagram) -> Vec<Step> {
+    steps(d, false)
+}
+
+/// The same with a check that took a piece, which the attacker has in hand
+/// now.
+pub fn taking(d: &Diagram) -> Vec<Step> {
+    if d.hand == [0; 7] {
+        return vec![];
+    }
+    steps(d, true)
+}
+
+fn steps(d: &Diagram, taking: bool) -> Vec<Step> {
+    let held: Vec<usize> = (0..7).filter(|&k| d.hand[k] > 0).collect();
     let mut out = vec![];
     for (after, reply, taken) in replies(d) {
         let Some(king) = after.king() else { continue };
@@ -160,7 +174,7 @@ pub fn earlier(d: &Diagram) -> Vec<Step> {
                     reply,
                 });
             };
-            if kind(c) < 7 && !opened {
+            if kind(c) < 7 && !opened && !taking {
                 let mut back = lifted.clone();
                 back.hand[kind(c)] += 1;
                 keep(back, drop(kind(c), to), c);
@@ -172,11 +186,26 @@ pub fn earlier(d: &Diagram) -> Vec<Step> {
                     }
                     let mut back = lifted.clone();
                     back.squares[from] = was;
-                    if back
-                        .raw()
-                        .is_some_and(|b| !is_attacked(&b, king, Color::Black))
-                    {
-                        keep(back, step(from, to, promote), was);
+                    let mut quiet = |back: Diagram| {
+                        let b = back.raw();
+                        if b.is_some_and(|b| !is_attacked(&b, king, Color::Black)) {
+                            keep(back, step(from, to, promote), was);
+                        }
+                    };
+                    if !taking {
+                        quiet(back);
+                        continue;
+                    }
+                    for &k in &held {
+                        for prey in [Some(k), promoted(k)].into_iter().flatten() {
+                            let prey = code(prey, true);
+                            if !stuck(prey, to) {
+                                let mut back = back.clone();
+                                back.squares[to] = prey;
+                                back.hand[k] -= 1;
+                                quiet(back);
+                            }
+                        }
                     }
                 }
             }

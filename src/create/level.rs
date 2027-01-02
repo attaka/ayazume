@@ -1,5 +1,5 @@
-//! How near a work comes to prize works: seven measures, each set against
-//! prize works of the same length, and one score from six of them. The
+//! How near a work comes to prize works: eight measures, each set against
+//! prize works of the same length, and one score from seven of them. The
 //! constants in `norm.rs` come from `examples/fit_level.rs`.
 use super::{
     diagram::Diagram,
@@ -22,9 +22,12 @@ pub const MIDDLE: f32 = 15.0;
 pub const CHECK_SIGNS: usize = 19;
 pub const REPLY_SIGNS: usize = 13;
 /// Measures that count for the score, and the one that is only shown.
-pub const SCORED: usize = 6;
+pub const SCORED: usize = 7;
 pub const MEASURES: usize = SCORED + 1;
 const LAST_MOVE: usize = 5;
+/// Wrong checks that tempt. A lack of them is a flaw that no depth makes up
+/// for, but more of them than usual is no merit.
+pub const TEMPTING: usize = 6;
 /// The two that tell how deep a work is.
 pub const DEPTHS: [usize; 2] = [0, 1];
 
@@ -35,6 +38,7 @@ pub const NAMES: [&str; MEASURES] = [
     "捨駒の大きさ",
     "緩い王手の少なさ",
     "最終手の限定",
+    "紛れの多さ",
     "攻めの意外さ",
 ];
 
@@ -59,6 +63,8 @@ pub struct Raw {
     pub dull: f32,
     /// Other checks that mate in place of the last move, at once or later.
     pub last: usize,
+    /// Wrong checks that do not fail at a glance, for each turn.
+    pub tempting: Vec<usize>,
     pub checks: Vec<Turn<CHECK_SIGNS>>,
     pub answers: Vec<Turn<REPLY_SIGNS>>,
 }
@@ -66,6 +72,9 @@ pub struct Raw {
 /// Budgets that the constants depend on.
 const SOLVE: u64 = 30_000;
 const VARY: u64 = 8_000;
+/// A wrong check fails at a glance if a reply saves the king within so many
+/// positions.
+const GLANCE: u64 = 30;
 
 fn worth(k: PieceKind) -> f32 {
     match k {
@@ -179,14 +188,32 @@ pub fn gauge() -> Judge {
     Judge::new(5_000, 60_000, 4)
 }
 
+/// How many wrong checks a solver has to look into at this turn. None of them
+/// has a reply that is seen to save the king at once.
+pub fn tempting(judge: &mut Judge, b: &Board, own: &Move) -> usize {
+    let mut tempts = |c: &Move| {
+        let after = b.apply(*c);
+        let replies = legal_moves(&after);
+        let saves = |r: &Move| {
+            let (seen, mated) = judge.look(&after.apply(*r), GLANCE);
+            !mated && seen < GLANCE
+        };
+        // A mate at once is no temptation but a flaw.
+        !replies.is_empty() && !replies.iter().any(saves)
+    };
+    let checks = checking_moves(b);
+    checks.iter().filter(|c| *c != own && tempts(c)).count()
+}
+
 /// Measure a work with a `gauge`. What it has seen before changes nothing.
 pub fn raw(judge: &mut Judge, w: &Work) -> Raw {
     let bits = |n: u64| (n as f32 + 1.0).log2();
     let n = w.plies();
     let mut vary = 0f32;
-    let (mut checks, mut answers) = (vec![], vec![]);
+    let (mut checks, mut answers, mut tempt) = (vec![], vec![], vec![]);
     for (b, m) in w.at.iter().zip(&w.line) {
         if checks.len() == answers.len() {
+            tempt.push(tempting(judge, b, m));
             checks.push(turn(&checking_moves(b), m, |c| check_signs(b, c)));
             continue;
         }
@@ -210,6 +237,7 @@ pub fn raw(judge: &mut Judge, w: &Work) -> Raw {
         given: features(w).given,
         dull: charm(judge, w).shape.dull,
         last,
+        tempting: tempt,
         checks,
         answers,
     }
@@ -237,6 +265,11 @@ pub struct Norm {
 /// No single measure counts for more than this, in units of its spread.
 pub const LEAST: f32 = -4.0;
 pub const MOST: f32 = 2.5;
+
+/// What counts of a measure that is so far from the usual.
+pub fn counted(i: usize, apart: f32) -> f32 {
+    apart.clamp(LEAST, if i == TEMPTING { 0.0 } else { MOST })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Measure {
@@ -302,6 +335,8 @@ pub fn values(r: &Raw, h: &Habits) -> ([f32; MEASURES], Vec<f32>) {
     let mut most = checks.clone();
     most.sort_by(|a, b| b.total_cmp(a));
     most.truncate(3);
+    // By the last move the work is done.
+    let turns = &r.tempting[..(r.tempting.len() - 1).max(1)];
     let values = [
         r.solve,
         r.vary,
@@ -309,6 +344,7 @@ pub fn values(r: &Raw, h: &Habits) -> ([f32; MEASURES], Vec<f32>) {
         r.given,
         r.dull,
         -(r.last.min(1) as f32),
+        turns.iter().map(|&n| (n as f32 + 1.0).log2()).sum::<f32>() / turns.len() as f32,
         most.iter().sum::<f32>() / most.len() as f32,
     ];
     let line = 0..r.plies;
@@ -335,7 +371,7 @@ pub fn level(r: &Raw) -> Level {
     let mut score = norm::BIAS;
     let measures = std::array::from_fn(|i| {
         let (usual, apart) = compared(i, values[i], r.plies);
-        let points = norm::WEIGHTS.get(i).map(|w| w * apart.clamp(LEAST, MOST));
+        let points = norm::WEIGHTS.get(i).map(|w| w * counted(i, apart));
         score += points.unwrap_or(0.0);
         Measure {
             name: NAMES[i],
