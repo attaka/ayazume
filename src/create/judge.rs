@@ -1,7 +1,10 @@
 //! Is a diagram a complete work? It has a mate of known least length, no
 //! other check mates at any length before the last move, and the attacker
 //! keeps nothing. What the budget leaves open never counts as complete.
-use super::diagram::{Diagram, KING};
+use super::{
+    diagram::{Diagram, KING},
+    role::{roles, Role},
+};
 use crate::{exact::Exact, Board, Move, Profile};
 use rust_tsume::{
     control::Control,
@@ -74,11 +77,14 @@ pub struct Flaws {
     pub equal: usize,
     /// Squares of pieces that could be taken off without changing the line.
     pub spare: Vec<usize>,
+    /// What every piece is there for. An idle one is a flaw.
+    pub roles: Vec<(usize, Role)>,
 }
 
 impl Flaws {
     pub fn none(&self) -> bool {
-        *self == Self::default()
+        let idle = self.roles.iter().any(|x| x.1 == Role::Idle);
+        self.last == 0 && self.equal == 0 && self.spare.is_empty() && !idle
     }
 }
 
@@ -324,6 +330,7 @@ impl Judge {
             last: w.last.len(),
             equal: self.equals(w)?,
             spare: self.spare(w),
+            roles: roles(self, w),
         })
     }
 
@@ -411,7 +418,15 @@ impl Judge {
 
     /// Is the given line the only solution?
     pub fn keeps(&mut self, d: &Diagram, line: &[Move], guess: &[(usize, Move)]) -> Keeps {
-        let Some(at) = d.board().and_then(|b| follow(&b, line)) else {
+        match d.board() {
+            Some(b) => self.keeps_from(&b, line, guess),
+            None => Keeps::Broken,
+        }
+    }
+
+    /// The same for a position in which pieces may be missing altogether.
+    pub fn keeps_from(&mut self, b: &Board, line: &[Move], guess: &[(usize, Move)]) -> Keeps {
+        let Some(at) = follow(b, line) else {
             return Keeps::Broken;
         };
         let n = line.len();
@@ -438,7 +453,7 @@ impl Judge {
                 None => return Keeps::Open,
             }
         }
-        match self.beside(d, line.to_vec(), at) {
+        match self.beside(&Diagram::of(b), line.to_vec(), at) {
             Ok(w) => Keeps::Yes(Box::new(w)),
             Err(Fault::Cook { ply, check, .. }) => Keeps::Cook(ply, check),
             Err(_) => Keeps::Open,

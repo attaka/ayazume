@@ -9,6 +9,7 @@ use super::{
     dice::Dice,
     judge::{Answer, Judge},
     motif::{course, slider, worth},
+    role::loose,
     score::{apart, mover},
 };
 use rust_tsume::{
@@ -80,6 +81,10 @@ impl Draft {
             at,
         };
         x.merit = x.look(judge);
+        if !shelf.may_take(&x, left) {
+            return None;
+        }
+        x.merit -= LOOSE * loose(judge, &x.at[0], &x.line) as f32;
         let mut saviours = vec![];
         // The last checks take the least time.
         for ply in (0..n - 1).step_by(2).rev() {
@@ -127,7 +132,7 @@ impl Draft {
         let deep = judge.wins(&at[0]).map_or(0, |x| x.1);
         let hand: u8 = self.diagram.hand.iter().sum();
         let takes = at[0].squares[line[0].to as usize].is_some();
-        0.02 * line.len() as f32 + 0.08 * (deep as f32 + 1.0).log2() + 0.15 * given
+        0.02 * line.len() as f32 + DEEP * (deep as f32 + 1.0).log2() + 0.15 * given
             - 0.06 * self.diagram.pieces() as f32
             - 0.05 * f32::from(hand)
             - if takes { 0.3 } else { 0.0 }
@@ -166,6 +171,10 @@ type Cell = (u8, usize, usize, usize);
 #[derive(Clone, Default)]
 pub struct Drafts(BTreeMap<Cell, Vec<Draft>>);
 
+/// What a draft loses for a piece that its line hardly needs, and gains
+/// each time twice as many positions have to be looked at to find the mate.
+const LOOSE: f32 = 0.6;
+const DEEP: f32 = 0.3;
 const FLAWS: usize = 5;
 const PER_CELL: usize = 16;
 const PER_END: usize = 3;

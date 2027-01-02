@@ -231,7 +231,7 @@ pub(super) fn worth(k: PieceKind, dropped: bool) -> f32 {
 }
 
 /// The position with a square emptied. Nothing else changes.
-fn cleared(b: &Board, square: usize) -> Option<Board> {
+pub(super) fn cleared(b: &Board, square: usize) -> Option<Board> {
     let mut d = Diagram::of(b);
     d.squares[square] = 0;
     let pieces = d.sfen();
@@ -399,7 +399,12 @@ pub fn charm(judge: &mut Judge, w: &Work) -> Charm {
                 _ => 0.7,
             };
         }
-        if ply + 1 < n && held_back(b, m) {
+        // To decline is nothing if the promoted piece would not give check.
+        let promoted = Move {
+            promote: true,
+            ..*m
+        };
+        if ply + 1 < n && held_back(b, m) && checking_moves(b).contains(&promoted) {
             add(
                 Kind::Unpromoted,
                 ply,

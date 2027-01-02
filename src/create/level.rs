@@ -25,6 +25,8 @@ pub const REPLY_SIGNS: usize = 13;
 pub const SCORED: usize = 6;
 pub const MEASURES: usize = SCORED + 1;
 const LAST_MOVE: usize = 5;
+/// The two that tell how deep a work is.
+pub const DEPTHS: [usize; 2] = [0, 1];
 
 pub const NAMES: [&str; MEASURES] = [
     "詰みの深さ",

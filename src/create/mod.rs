@@ -10,6 +10,7 @@ pub mod mend;
 pub mod motif;
 pub mod norm;
 pub mod notation;
+pub mod role;
 pub mod score;
 pub mod sheet;
 pub mod shelf;
