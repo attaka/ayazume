@@ -3,6 +3,7 @@ use ayazume::{
     strict::{self, Strict},
     Generator, Outcome, Profile, Search,
 };
+use rust_tsume::tt_dfpn::MAX_THREADS;
 
 fn print_pvs(out: &mut impl std::io::Write, set: ayazume::pvs::Pvs) -> std::io::Result<()> {
     let variations = set.variations();
@@ -140,6 +141,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut cache = false;
     let mut refine_ms = None;
     let mut auto_nodes = false;
+    let mut threads = 1usize;
     let mut load_proof = None;
     let mut proof_first = false;
     let mut shorten_ms = None;
@@ -164,7 +166,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "ayazume usi\n{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--exact-ms N | --exact] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "ayazume usi\n{usage} [--ms 12000] [--auto-nodes] [--proof-first [--threads N]] [--shorten-ms N] [--exact-ms N | --exact] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
@@ -188,6 +190,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--exact" => exact = true,
             "--proof-first" => proof_first = true,
             "--auto-nodes" => auto_nodes = true,
+            "--threads" => threads = args.next().ok_or(usage)?.parse().map_err(|_| usage)?,
             "--check" => check = args.next().ok_or(usage)?.parse()?,
             "--proof" => save = Some(args.next().ok_or(usage)?),
             "--verify" => verify = Some(args.next().ok_or(usage)?),
@@ -226,6 +229,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if !(1..=127).contains(&max) {
         return Err("max must be in 1..=127".into());
+    }
+    if !(1..=MAX_THREADS).contains(&threads) {
+        return Err(format!("threads must be in 1..={MAX_THREADS}").into());
+    }
+    if threads > 1 && !proof_first {
+        return Err("--threads requires --proof-first".into());
     }
     if load_proof.is_some()
         && (!(pvs || proposal_only)
@@ -649,7 +658,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // use that time as well, and what it leaves is for the length.
             let time = (limit, exact_ms.unwrap_or(0));
             let (mate, d) =
-                compose::derive_proof_first(&b, budget, !eager, time, check, auto_nodes);
+                compose::derive_proof_first(&b, budget, !eager, time, check, auto_nodes, threads);
             let over = d.search_ms.saturating_sub(limit.into()) as u32;
             exact_left = exact_ms.map(|ms| ms.saturating_sub(over));
             (mate, d)
@@ -674,7 +683,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let (extra, retry_d) = if wide {
                 compose::retry_wide(&b, nodes, !eager, limit, check, proof_first)
             } else if proof_first {
-                compose::derive_proof_first(&b, nodes, !eager, (limit, 0), check, false)
+                compose::derive_proof_first(&b, nodes, !eager, (limit, 0), check, false, threads)
             } else {
                 compose::derive_diagnosed(&b, nodes, !eager, limit, check)
             };

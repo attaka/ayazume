@@ -399,6 +399,7 @@ pub struct DfpnSolver {
     use_tt_engine: bool,
     /// Transposition table size in MiB when `use_tt_engine` is enabled.
     tt_mb: usize,
+    threads: usize,
     /// Method A (default on): transfer certified disproof facts from
     /// the proof TT into Phase S `SharedBounds` at the proof/refine
     /// boundary. When explicitly disabled via
@@ -1097,6 +1098,7 @@ impl DfpnSolver {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(DEFAULT_TT_MB)
                 .max(1),
+            threads: 1,
             // Method A is on by default (50-problem benchmark,
             // Issue #25 comment 7391190509); opt out with
             // `set_tt_disproof_transfer(false)`.
@@ -1283,6 +1285,12 @@ impl DfpnSolver {
 
     pub fn tt_mb(&self) -> usize {
         self.tt_mb
+    }
+
+    /// How many threads the TT engine searches with. More than one make the
+    /// result depend on how they happen to run.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads;
     }
 
     pub fn set_proof_only(&mut self, on: bool) {
@@ -1854,6 +1862,7 @@ impl DfpnSolver {
 
         let mut engine = TtSolver::new(self.tt_mb);
         engine.wide_retry = self.wide_retry;
+        engine.set_threads(self.threads);
         engine.configure(
             self.use_dominance,
             self.delayed_interpositions,
@@ -1867,10 +1876,12 @@ impl DfpnSolver {
         // additionally re-verified here before it may become a
         // user-facing `NoMate`. Anything uncertified downgrades to
         // `Unknown`.
-        // What the search finds just before the deadline is still certified.
-        let certified_by = self
-            .deadline
-            .map(|d| d + Duration::from_millis(self.salvage_deadline_ms));
+        // What the search finds just before the deadline is still certified,
+        // which takes the longer the longer the search took.
+        let certified_by = self.deadline.map(|d| {
+            let searched = d.saturating_duration_since(Instant::now());
+            d + Duration::from_millis(self.salvage_deadline_ms).max(searched / 4)
+        });
         let stop_arc0 = self.stop.clone();
         let mut solve_ctl = Control::new(stop_arc0.as_deref(), certified_by, None);
         let Ok(vstats) = engine.solve_verified(board, &mut solve_ctl) else {

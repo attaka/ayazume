@@ -176,8 +176,11 @@ fn auto_nodes_spends_time_budget_instead_of_tiny_node_cap() {
     );
     let auto = run(&["--nodes", "1", "--ms", "10000", "--auto-nodes"]);
     assert!(auto.contains("proposal=Unknown"), "{auto}");
+    // Time alone limits the search and the check of its proof; the line has
+    // only the one node.
     assert!(
-        auto.contains("proposal_stage=ProofVerify proposal_reason=NodeBudget"),
+        auto.contains("proposal_stage=Proposal proposal_reason=NodeBudget")
+            && auto.contains("proposal_verify=Ok"),
         "{auto}"
     );
     assert!(auto.contains("proposal_search=Mate"), "{auto}");
@@ -370,6 +373,29 @@ fn proof_first_respects_limits() {
         assert!(output.status.success(), "{output:?}");
         let log = String::from_utf8(output.stdout).unwrap();
         assert!(log.contains(expected), "{log}");
+    }
+}
+
+#[test]
+fn threads_are_for_the_proof() {
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_ayazume"))
+            .args([FIVE, "--proposal-only"])
+            .args(args)
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8(out.stdout).unwrap())
+    };
+    for threads in ["1", "3"] {
+        let (ok, log) = run(&["--proof-first", "--threads", threads]);
+        assert!(ok && log.contains("proposal=Replayed plies=5 "), "{log}");
+    }
+    for bad in [
+        &["--threads", "2"][..],
+        &["--proof-first", "--threads", "0"],
+        &["--proof-first", "--threads", "many"],
+    ] {
+        assert!(!run(bad).0, "{bad:?}");
     }
 }
 
