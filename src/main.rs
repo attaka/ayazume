@@ -113,7 +113,7 @@ fn write_diag(
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use std::io::Write;
+    use std::io::{IsTerminal, Write};
     let mut out = std::io::stdout().lock();
     let mut args = std::env::args().skip(1);
     let usage =
@@ -145,7 +145,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut shorten_ms = None;
     let mut exact_ms = None;
     let mut exact = false;
-    let sfen = args.next().ok_or(usage)?;
+    let first = args.next();
+    // A GUI starts an engine without arguments and talks to it over a pipe.
+    let piped = first.is_none() && !std::io::stdin().is_terminal();
+    if piped || first.as_deref() == Some("usi") {
+        drop(out);
+        return if ayazume::usi::run() || !piped {
+            Ok(())
+        } else {
+            Err(usage.into())
+        };
+    }
+    let sfen = first.ok_or(usage)?;
     if sfen == "create" {
         drop(out);
         return ayazume::create::cli::run(args);
@@ -153,7 +164,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if sfen == "--help" {
         writeln!(
             out,
-            "{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--exact-ms N | --exact] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
+            "ayazume usi\n{usage} [--ms 12000] [--auto-nodes] [--proof-first] [--shorten-ms N] [--exact-ms N | --exact] [--retry NODES MS] [--level 0..50] [--check N] [--after USI] [--explain-tail | --explain-blocks | --why-defense USI] [--price] [--proof FILE | --verify FILE | --from-proof FILE] [--proposal-only [--refine-ms N] | --pvs | --pvs-from USI] [--promotion-lines] [--spectrum NODES]"
         )?;
         return Ok(());
     }
