@@ -14,5 +14,7 @@ pub mod role;
 pub mod score;
 pub mod sheet;
 pub mod shelf;
+pub mod tesuji;
 pub mod trap;
 pub mod undo;
+pub mod weave;

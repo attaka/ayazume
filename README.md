@@ -53,6 +53,7 @@ target/release/ayazume create --plies 7-17 --ms 600000 --from works.json # 続�
 target/release/ayazume create --motif 打歩詰回避の不成 --ms 600000      # 手筋を指定して作る
 target/release/ayazume create --aim prize --plies 9-27 --ms 600000       # 看寿賞級を狙って作る
 target/release/ayazume create --aim only --plies 9-27 --ms 600000        # 限定合・限定打の多い作品を狙って作る
+target/release/ayazume create --aim tesuji --plies 9-35 --ms 600000      # 手筋を何種類も重ねた作品を狙って作る
 target/release/ayazume create --inspect "$sfen"                          # 余詰・迂回・非限定・傷を調べる
 target/release/ayazume create --inspect "$sfen" --kif > work.kifu        # 変化と紛れを付けた棋譜
 target/release/ayazume create --level "$sfen"                            # 看寿賞級かどうかを評価する（3〜29手）

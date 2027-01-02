@@ -5,8 +5,11 @@ use ayazume::create::{
     dice::Dice,
     draft::{Draft, Drafts},
     inspect::{inspect, Rival},
-    judge::{follow, Fault, Judge, Keeps, Work},
-    level::{gauge, level, played, raw, values, Turn, LONGEST, MEASURES, SCORED, SHORTEST},
+    judge::{follow, Answer, Fault, Judge, Keeps, Work},
+    level::{
+        counted, gauge, level, played, raw, tempting, values, Turn, LONGEST, MEASURES, SCORED,
+        SHORTEST, TEMPTING,
+    },
     mend::mend,
     motif::{charm, Kind},
     norm::{BIAS, HABITS, NORMS, ORDINARY, PRIZE},
@@ -14,8 +17,10 @@ use ayazume::create::{
     role::{loose, roles, Role},
     score::{features, measure, score},
     sheet::Sheet,
+    tesuji::{mask, tesuji, Tesuji},
     trap::{before, trap},
-    undo::earlier,
+    undo::{earlier, taking, Step},
+    weave::{attach, Attached, Spoilers},
 };
 use rust_tsume::{
     board::{Board, Move},
@@ -449,7 +454,7 @@ fn a_shape_ignores_shifts_and_reflection() {
 
 /// All diagrams from which a check and a reply lead to `d`, found by putting
 /// two pieces back anywhere and playing on.
-fn earlier_by_force(d: &Diagram) -> BTreeSet<Diagram> {
+fn earlier_by_force(d: &Diagram, capture: bool) -> BTreeSet<Diagram> {
     let mut out = BTreeSet::new();
     let forms = |c: u8| {
         let plain = (0..7).find(|&k| promoted(k) == Some(kind(c)));
@@ -503,11 +508,27 @@ fn earlier_by_force(d: &Diagram) -> BTreeSet<Diagram> {
                     tries.push(back);
                 }
             }
+            if capture {
+                // What the check took is in hand now.
+                let held = (0..7).filter(|&k| d.hand[k] > 0);
+                let prey: Vec<(usize, u8)> = held
+                    .flat_map(|k| [Some(k), promoted(k)].map(|q| (k, q)))
+                    .filter_map(|(k, q)| Some((k, code(q?, true))))
+                    .collect();
+                let on = |x: &Diagram, &(k, c): &(usize, u8)| {
+                    let mut x = x.clone();
+                    x.squares[u] = c;
+                    x.hand[k] = x.hand[k].checked_sub(1)?;
+                    Some(x)
+                };
+                let with = |x: &Diagram| prey.iter().filter_map(|p| on(x, p)).collect::<Vec<_>>();
+                tries = tries.iter().flat_map(with).collect();
+            }
             for x in tries {
                 let Some(b) = x.board() else { continue };
                 let leads = checking_moves(&b).into_iter().any(|check| {
                     let after = b.apply(check);
-                    b.squares[check.to as usize].is_none()
+                    b.squares[check.to as usize].is_some() == capture
                         && legal_moves(&after).into_iter().any(|reply| {
                             let took = after.squares[reply.to as usize].is_some();
                             (!took || reply.to == check.to)
@@ -523,10 +544,11 @@ fn earlier_by_force(d: &Diagram) -> BTreeSet<Diagram> {
     out
 }
 
-fn undoing_agrees(sfen: &str) {
+fn undoing_agrees(sfen: &str, capture: bool) {
     let d = Diagram::parse(sfen).unwrap();
     let mut got = BTreeSet::new();
-    for s in earlier(&d) {
+    let steps = if capture { taking(&d) } else { earlier(&d) };
+    for s in steps {
         let Some(b) = s.diagram.board() else { continue };
         // The plies lead back, where the rules allow them.
         let allowed = checking_moves(&b).contains(&s.check)
@@ -537,19 +559,181 @@ fn undoing_agrees(sfen: &str) {
             got.insert(s.diagram);
         }
     }
-    let want = earlier_by_force(&d);
+    let want = earlier_by_force(&d, capture);
     assert!(!want.is_empty());
     assert_eq!(got, want);
 }
 
 #[test]
 fn undoing_finds_every_position_two_plies_back() {
-    undoing_agrees("8k/9/7G1/9/9/9/9/9/9 b - 1");
+    undoing_agrees("8k/9/7G1/9/9/9/9/9/9 b - 1", false);
 }
 
 #[test]
 fn undoing_finds_promotions() {
-    undoing_agrees("6k2/9/5+P3/9/9/9/9/9/9 b - 1");
+    undoing_agrees("6k2/9/5+P3/9/9/9/9/9/9 b - 1", false);
+}
+
+#[test]
+fn undoing_finds_captures() {
+    undoing_agrees("8k/9/7G1/9/9/9/9/9/9 b P 1", true);
+    assert!(taking(&Diagram::parse("8k/9/7G1/9/9/9/9/9/9 b - 1").unwrap()).is_empty());
+}
+
+/// Small complete works, the tesuji they have to show, and where.
+const TESUJI: [(&str, &[(Tesuji, usize)]); 8] = [
+    ("7+nk/4R4/6G2/6R2/9/9/9/9/9 b - 1", &[(Tesuji::Spared, 2)]),
+    ("7nk/9/9/6P2/5B3/9/9/9/9 b RL 1", &[(Tesuji::Dearer, 0)]),
+    (
+        "8k/5b+RLs/9/9/9/9/9/9/9 b SP 1",
+        &[
+            (Tesuji::Cleared, 0),
+            (Tesuji::Hold, 2),
+            (Tesuji::Stopped, 2),
+        ],
+    ),
+    (
+        "7p1/7k1/6R1R/9/9/9/9/9/9 b P 1",
+        &[(Tesuji::Declined, 0), (Tesuji::Back, 4)],
+    ),
+    (
+        "5pk2/6nL1/6S2/7S1/9/9/9/9/9 b L 1",
+        &[(Tesuji::Replaced, 2), (Tesuji::Afar, 2)],
+    ),
+    (
+        "7k1/5n3/6S2/+R8/3g5/9/9/9/9 b - 1",
+        &[(Tesuji::Generous, 1), (Tesuji::Bare, 1)],
+    ),
+    (
+        "4rk1s1/4p2s1/4Br1S1/9/9/9/9/9/9 b GN 1",
+        &[(Tesuji::Crossing, 0)],
+    ),
+    (
+        "4k4/4nP1P1/6+B2/3L5/9/9/9/9/9 b L 1",
+        &[(Tesuji::Double, 0)],
+    ),
+];
+
+#[test]
+fn tesuji_are_told_from_what_would_change() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    for (sfen, want) in TESUJI {
+        let d = Diagram::parse(sfen).unwrap();
+        let w = judge.judge(&d, 1, 9, 5).unwrap();
+        let got = tesuji(&mut judge, &w.line, &w.at);
+        for (t, ply) in want {
+            let here = got.iter().any(|x| x.tesuji == *t && x.ply == *ply);
+            assert!(here, "{} at {ply}: {got:?}", t.name());
+        }
+    }
+    // A knight that steps in the way next to its king is nothing special.
+    let d = Diagram::parse("7nn/7pk/9/9/7+R1/9/9/9/9 b GN 1").unwrap();
+    let w = judge.judge(&d, 1, 9, 5).unwrap();
+    assert_eq!(mask(&tesuji(&mut judge, &w.line, &w.at)), 0, "{}", w.usi());
+}
+
+/// What holds if the defender had nothing in hand must not be taken for what
+/// holds.
+#[test]
+fn imagined_positions_leave_no_trace() {
+    let bare = |b: &Board| {
+        let mut b = b.clone();
+        b.hand_white = [0; 7];
+        Board::from_sfen_unchecked(&b.to_sfen()).unwrap()
+    };
+    let mut plain = Judge::new(5_000, 100_000, 1);
+    let mut mixed = Judge::new(5_000, 100_000, 1);
+    let mut differ = [0; 2];
+    for (sfen, _) in TESUJI {
+        let b = Diagram::parse(sfen).unwrap().board().unwrap();
+        for check in checking_moves(&b) {
+            let b = b.apply(check);
+            let (without, with) = (mixed.within(&bare(&b), 4), mixed.within(&b, 4));
+            assert_eq!(with, plain.within(&b, 4), "{} {sfen}", check.to_usi());
+            differ[0] += (without != with) as usize;
+            for reply in legal_moves(&b) {
+                let b = b.apply(reply);
+                let won = |j: &mut Judge, b: &Board| j.wins(b).map(|x| x.0);
+                let (without, with) = (won(&mut mixed, &bare(&b)), won(&mut mixed, &b));
+                assert_eq!(with, won(&mut plain, &b), "{}", b.to_sfen());
+                differ[1] += (without != with) as usize;
+            }
+        }
+    }
+    assert!(differ.iter().all(|&n| n > 0), "{differ:?}");
+}
+
+/// A step put before a work against all of it judged anew.
+#[test]
+fn a_step_holds_if_the_whole_does() {
+    let mut judge = Judge::new(20_000, 400_000, 4);
+    let (mut whole, mut cooked, mut broken) = (0, 0, 0);
+    for (sfen, _) in &TESUJI[2..7] {
+        let w = judge
+            .judge(&Diagram::parse(sfen).unwrap(), 1, 9, 5)
+            .unwrap();
+        let mut spoilers = Spoilers::new();
+        let steps: Vec<Step> = earlier(&w.diagram);
+        for s in steps.iter().chain(&taking(&w.diagram)) {
+            let mut line = vec![s.check, s.reply];
+            line.extend(&w.line);
+            let got = attach(&mut judge, &mut spoilers, 20_000, s, &w);
+            let want = judge.keeps(&s.diagram, &line, &[]);
+            match (got, want) {
+                (Attached::Whole(x, more), Keeps::Yes(y)) => {
+                    whole += 1;
+                    assert_eq!((&x.line, &x.diagram), (&line, &s.diagram));
+                    assert_eq!(x.at.len(), y.at.len());
+                    // One other defence may go on in more ways than one.
+                    let old = judge.equals(&w).unwrap();
+                    let all = judge.equals(&y).unwrap();
+                    assert!(all >= old + more && (more > 0 || all == old), "{all} {old}");
+                }
+                (Attached::Cooked(check), Keeps::Cook(0, _)) => {
+                    cooked += 1;
+                    let b = s.diagram.board().unwrap();
+                    let answer = judge.answer(&b.apply(check), &mut vec![]);
+                    assert!(matches!(answer, Answer::Mates), "{}", s.diagram.sfen());
+                }
+                (Attached::Broken, Keeps::Broken) => broken += 1,
+                // A reply that lasts longer is looked for last, and what one
+                // way leaves open the other need not.
+                (Attached::Cooked(_), Keeps::Broken) | (_, Keeps::Open) => {}
+                (got, want) => {
+                    let got = match got {
+                        Attached::Whole(..) => "whole",
+                        Attached::Cooked(_) => "cooked",
+                        Attached::Broken => "broken",
+                    };
+                    let want = match want {
+                        Keeps::Yes(_) => "whole",
+                        Keeps::Cook(..) => "cooked",
+                        _ => "broken",
+                    };
+                    panic!("{} {got} {want}", s.diagram.sfen());
+                }
+            }
+        }
+    }
+    assert!(
+        whole > 3 && cooked > 3 && broken > 3,
+        "{whole} {cooked} {broken}"
+    );
+}
+
+#[test]
+fn a_check_tempts_if_it_is_not_seen_through_at_once() {
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    // Two gold drops, and both mate.
+    let b = Diagram::parse("8k/9/7P1/9/9/9/9/9/9 b G 1").unwrap();
+    let b = b.board().unwrap();
+    for m in checking_moves(&b) {
+        assert_eq!(tempting(&mut judge, &b, &m), 0);
+    }
+    // To have many of them makes up for nothing, to have none costs.
+    assert_eq!(counted(TEMPTING, 3.0), 0.0);
+    assert!(counted(TEMPTING, -1.0) < 0.0);
+    assert!(counted(0, 1.0) > 0.0);
 }
 
 #[test]
@@ -984,5 +1168,29 @@ fn a_search_for_prize_works_rates_the_level() {
             .output()
             .unwrap();
         assert!(!long.status.success());
+    }
+}
+
+#[test]
+fn a_search_for_tesuji_names_them() {
+    let file = concat!(env!("CARGO_TARGET_TMPDIR"), "/tesuji.txt");
+    std::fs::write(file, "7+nk/4R4/6G2/6R2/9/9/9/9/9 b - 1\n").unwrap();
+    let args = "create --aim tesuji --steps 2000 --threads 2 --plies 5-13 --seed 1 --flaws --from";
+    let run = || ayazume(&args.split(' ').chain([file]).collect::<Vec<_>>());
+    let out = run();
+    assert_eq!(out, run());
+    assert!(out.contains(Tesuji::Spared.name()), "{out}");
+    let mut judge = Judge::new(50_000, 1_000_000, 8);
+    for l in out.lines() {
+        let sfen = l.split('"').nth(5).unwrap();
+        let w = judge
+            .judge(&Diagram::parse(sfen).unwrap(), 5, 13, 9)
+            .unwrap();
+        let all = tesuji(&mut judge, &w.line, &w.at);
+        for t in all {
+            let (name, ply) = (t.tesuji.name(), t.ply + 1);
+            let shown = format!(r#"{{"name":"{name}","ply":{ply}}}"#);
+            assert!(l.contains(&shown), "{shown} {l}");
+        }
     }
 }

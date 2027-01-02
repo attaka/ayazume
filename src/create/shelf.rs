@@ -5,13 +5,15 @@ use super::{
     dice::Dice,
     draft::{Draft, Drafts},
     judge::{Fault, Judge, Work},
-    level::{gauge, level, raw, shallow, Level, DEPTHS, LEAST, SCORED},
+    level::{gauge, level, raw, shallow, Level, DEPTHS, LEAST, LONGEST, SCORED, SHORTEST},
     motif::{charm, Charm, Kind},
     norm::WEIGHTS,
     role::loose,
     score::{features, measure, score, Features},
+    tesuji::{mask, tesuji, Shown},
     trap::{before, trap},
     undo::earlier,
+    weave::weight,
 };
 use rust_tsume::board::Move;
 use std::{
@@ -31,6 +33,9 @@ pub enum Aim {
     /// The same, deeper still, and again and again a drop that could be no
     /// other: of a piece that blocks, or of one that checks from afar.
     Only,
+    /// As many tesuji as they can hold, and something to choose at every
+    /// turn. Found by `weave`.
+    Tesuji,
 }
 
 impl Aim {
@@ -69,7 +74,12 @@ impl Plan {
     /// Of the 46 prize works that could be checked, 43 have no more than 3, and
     /// 22 have some.
     pub fn spares(&self, equal: usize) -> bool {
-        equal == 0 || self.aim.levels() && equal <= 3
+        let most = match self.aim {
+            Aim::Prize | Aim::Only => 3,
+            Aim::Tesuji => 1,
+            _ => 0,
+        };
+        equal <= most
     }
 }
 
@@ -112,6 +122,8 @@ pub struct Entry {
     pub equal: usize,
     /// Pieces the line hardly needs. Measured with the level.
     pub loose: usize,
+    /// Measured only if the works are to hold many of them.
+    pub tesuji: Vec<Shown>,
     pub way: Way,
     pub from: Option<Diagram>,
     pub seed: u64,
@@ -130,7 +142,7 @@ pub struct Tally {
 }
 
 impl Tally {
-    fn add(&mut self, other: &Self) {
+    pub(super) fn add(&mut self, other: &Self) {
         self.judged += other.judged;
         self.complete += other.complete;
         self.cooked += other.cooked;
@@ -612,6 +624,7 @@ impl Island {
             rating,
             equal,
             loose,
+            tesuji: vec![],
             way,
             from: from.cloned(),
             seed: self.plan.seed,
@@ -730,6 +743,7 @@ fn rate(
                 points + 0.4 * deep + 0.5 * (blocks + drops) as f32
             }
         }
+        Aim::Tesuji => unreachable!("weighed by `weave`"),
     };
     points - if lacks { LACKING } else { 0.0 }
 }
@@ -860,6 +874,7 @@ pub fn appraise(judge: &mut Judge, plan: &Plan, work: Work, equal: usize, way: W
         rating: 0.0,
         equal,
         loose: 0,
+        tesuji: vec![],
         way,
         from: None,
         seed: 0,
@@ -875,12 +890,17 @@ pub fn settle(judge: &mut Judge, plan: &Plan, x: &mut Entry) {
     measure(judge, &x.work, &mut x.features);
     let (plies, last) = (x.work.plies(), x.work.last.len());
     x.hard = score(&x.features, plies, x.equal, last);
-    x.level = plan
-        .aim
-        .levels()
-        .then(|| level(&raw(&mut gauge(), &x.work)));
-    if x.level.is_some() {
+    let many = plan.aim == Aim::Tesuji;
+    if plan.aim.levels() || many && (SHORTEST..=LONGEST).contains(&plies) {
+        x.level = Some(level(&raw(&mut gauge(), &x.work)));
+    }
+    if x.level.is_some() || many {
         x.loose = loose(judge, &x.work.at[0], &x.work.line);
+    }
+    if many {
+        x.tesuji = tesuji(judge, &x.work.line, &x.work.at);
+        x.rating = weight(judge, &x.work, mask(&x.tesuji), x.equal, x.loose);
+        return;
     }
     x.rating = rate(
         plan,

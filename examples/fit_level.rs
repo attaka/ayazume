@@ -13,8 +13,8 @@ use ayazume::create::{
     dice::Dice,
     judge::Judge,
     level::{
-        gauge, played, raw, values, Habits, Raw, Turn, CHECK_SIGNS, LEAST, LONGEST, MEASURES,
-        MIDDLE, MOST, NAMES, REPLY_SIGNS, SCORED,
+        counted, gauge, played, raw, values, Habits, Raw, Turn, CHECK_SIGNS, LONGEST, MEASURES,
+        MIDDLE, NAMES, REPLY_SIGNS, SCORED, TEMPTING,
     },
 };
 use rust_tsume::board::Move;
@@ -203,6 +203,11 @@ fn matched(set: &[f64], to: &[f64]) -> Vec<f64> {
     w.iter().map(|w| w / sum).collect()
 }
 
+/// What a lack of tempting checks weighs. It is set by hand: works that are
+/// deep and yet leave nothing to choose come from a search for depth, and none
+/// of the sets has enough of them for a fit to see.
+const LACK: f64 = 0.7;
+
 /// Prize works weigh as much as all the others.
 const SHARES: [f64; 4] = [1.0, 0.5, 0.25, 0.25];
 
@@ -223,8 +228,8 @@ impl Model {
     /// What counts for the score, and a one for the bias.
     fn parts(&self, plies: f64, row: &Row) -> [f64; SCORED + 1] {
         let apart = self.apart(plies, row);
-        let clamped = |x: f64| x.clamp(LEAST as f64, MOST as f64);
-        std::array::from_fn(|i| if i < SCORED { clamped(apart[i]) } else { 1.0 })
+        let part = |i: usize| f64::from(counted(i, apart[i] as f32));
+        std::array::from_fn(|i| if i < SCORED { part(i) } else { 1.0 })
     }
 
     fn score(&self, set: &Set) -> Vec<f64> {
@@ -261,9 +266,10 @@ impl Model {
         }
         let mut penalty = [3.0; SCORED + 1];
         penalty[SCORED] = 1e-6;
+        penalty[TEMPTING] = 1e9;
         m.weights = climb(&penalty, |w, g, h| {
             for (x, y, share) in &rows {
-                let p = 1.0 / (1.0 + (-dot(x, w)).exp());
+                let p = 1.0 / (1.0 + (-dot(x, w) - LACK * x[TEMPTING]).exp());
                 for i in 0..x.len() {
                     g[i] += share * (y - p) * x[i];
                     for j in 0..x.len() {
@@ -272,6 +278,7 @@ impl Model {
                 }
             }
         });
+        m.weights[TEMPTING] = LACK;
         m
     }
 }
