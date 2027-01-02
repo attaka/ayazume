@@ -1,5 +1,6 @@
 //! Exact bounded search under versioned tsume composition profiles.
 pub mod strict;
+pub mod usi;
 use rust_tsume::{
     board::{Board, DefenderHandMode, Move},
     movegen::{

@@ -16,6 +16,10 @@ use rust_tsume::{
     proof::{ProofDag, ProofDagNode, ProofId},
     tt_dfpn::{hand_geq, pack_hand},
 };
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Instant;
 
 const INF: u32 = 1 << 30;
@@ -287,6 +291,7 @@ pub struct Exact {
     mask: usize,
     budget: u64,
     deadline: Option<Instant>,
+    stop: Option<Arc<AtomicBool>>,
     pub nodes: u64,
     path: Vec<(Key, u16)>,
     tails: FastMap<u64, bool>,
@@ -322,6 +327,7 @@ impl Exact {
             mask: sets - 1,
             budget: u64::MAX,
             deadline: None,
+            stop: None,
             nodes: 0,
             path: vec![],
             tails: FastMap::default(),
@@ -345,6 +351,19 @@ impl Exact {
     pub fn allow(&mut self, nodes: u64, deadline: Option<Instant>) {
         self.budget = self.nodes.saturating_add(nodes);
         self.deadline = deadline;
+    }
+
+    /// End the following calls as a deadline does once `stop` is raised.
+    pub fn stop_on(&mut self, stop: Option<Arc<AtomicBool>>) {
+        self.stop = stop;
+    }
+
+    pub fn stopped(&self) -> bool {
+        (self.stop.as_ref()).is_some_and(|s| s.load(Ordering::Relaxed))
+    }
+
+    fn late(&self) -> bool {
+        self.stopped() || self.deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     /// Is there a mate within h plies from b, whichever side is to move?
@@ -395,7 +414,7 @@ impl Exact {
     // A search that is out of time spends no more nodes, so a loop must not
     // go by these alone.
     fn past(&self, end: u64) -> bool {
-        self.nodes >= end || self.deadline.is_some_and(|d| Instant::now() >= d)
+        self.nodes >= end || self.late()
     }
 
     fn known(&self, b: &Board, m: Move, h: u16) -> Option<bool> {
@@ -2172,9 +2191,7 @@ impl Exact {
     }
 
     fn tick(&mut self) -> Step<()> {
-        if self.nodes >= self.budget
-            || self.nodes.is_multiple_of(1024) && self.deadline.is_some_and(|d| Instant::now() >= d)
-        {
+        if self.nodes >= self.budget || self.nodes.is_multiple_of(1024) && self.late() {
             return Err(Stop);
         }
         self.nodes += 1;

@@ -8,7 +8,10 @@ use rust_tsume::{
     sakui::{verify_sakui_with_budget, SakuiReport},
 };
 use std::{
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -229,7 +232,7 @@ pub fn derive_diagnosed(
         root,
         budget,
         staged,
-        (ms, 0),
+        Limits::within(ms),
         alternatives,
         Run::Fixed,
         SolveMode::Full,
@@ -250,7 +253,7 @@ pub fn derive_diagnosed_auto(
         root,
         budget,
         staged,
-        (ms, 0),
+        Limits::within(ms),
         alternatives,
         Run::Timed,
         SolveMode::Full,
@@ -272,11 +275,59 @@ pub fn derive_proof_first(
         root,
         budget,
         staged,
-        (ms, more_ms),
+        Limits {
+            more_ms,
+            ..Limits::within(ms)
+        },
         alternatives,
         if auto_nodes { Run::Timed } else { Run::Fixed },
         SolveMode::ProofDagOnly,
     )
+}
+
+/// [`derive_proof_first`] bounded by time alone, which `stop` can cut short
+/// from another thread. The mate that was found is checked without a bound on
+/// the nodes, and `budget` is for its line alone. `table_mb` is the size of
+/// the search's table.
+pub fn derive_until(
+    root: &Board,
+    budget: u64,
+    ms: u32,
+    stop: Arc<AtomicBool>,
+    table_mb: usize,
+) -> (Option<Mate>, Diagnosis) {
+    derive_diagnosed_inner(
+        root,
+        budget,
+        true,
+        Limits {
+            stop: Some(stop),
+            table_mb: Some(table_mb),
+            ..Limits::within(ms)
+        },
+        0,
+        Run::Timed,
+        SolveMode::ProofDagOnly,
+    )
+}
+
+#[derive(Default)]
+struct Limits {
+    ms: u32,
+    /// Further time for a search that has found nothing.
+    more_ms: u32,
+    stop: Option<Arc<AtomicBool>>,
+    /// The default of the solver when absent.
+    table_mb: Option<usize>,
+}
+
+impl Limits {
+    fn within(ms: u32) -> Self {
+        Limits {
+            ms,
+            ..Limits::default()
+        }
+    }
 }
 
 enum Run {
@@ -303,7 +354,7 @@ pub fn retry_wide(
         root,
         budget,
         staged,
-        (ms, 0),
+        Limits::within(ms),
         alternatives,
         Run::WideRetry,
         mode,
@@ -314,11 +365,17 @@ fn derive_diagnosed_inner(
     root: &Board,
     budget: u64,
     staged: bool,
-    (ms, more_ms): (u32, u32),
+    limits: Limits,
     alternatives: u64,
     run: Run,
     mode: SolveMode,
 ) -> (Option<Mate>, Diagnosis) {
+    let Limits {
+        ms,
+        more_ms,
+        stop,
+        table_mb,
+    } = limits;
     let started = Instant::now();
     if budget == 0 || ms == 0 {
         let reason = if budget == 0 { "ZeroNodes" } else { "ZeroTime" };
@@ -337,7 +394,10 @@ fn derive_diagnosed_inner(
     solver.set_wide_retry(matches!(run, Run::WideRetry));
     solver.set_solve_mode(mode);
     solver.set_delayed_interpositions(staged);
-    solver.set_cancellation(None, Some(deadline));
+    solver.set_cancellation(stop.clone(), Some(deadline));
+    if let Some(mb) = table_mb {
+        solver.set_tt_mb(mb);
+    }
     let search_started = Instant::now();
     let result = solver.solve(root);
     let search_ms = search_started.elapsed().as_millis();
@@ -391,29 +451,32 @@ fn derive_diagnosed_inner(
     // proven mate. Each gets its own deadline and node allowance instead of
     // sharing the search deadline that may have just expired.
     let mut verify_ctl = Control::new(
-        None,
+        stop.as_deref(),
         Some(Instant::now() + Duration::from_millis(ms.into())),
-        Some(budget),
+        stop.is_none().then_some(budget),
     );
     match verify_proof_dag_covering(root, &strategy, root.turn, &mut verify_ctl) {
         Ok(Some(proof)) => {
             diag.verify = "Ok";
             diag.stage = "Proposal";
             let mut proposal_ctl = Control::new(
-                None,
+                stop.as_deref(),
                 Some(Instant::now() + Duration::from_millis(ms.into())),
                 Some(budget),
             );
             match propose_inner(root, &pv, &mut proposal_ctl, alternatives) {
                 Ok(mut proposal) => {
-                    shorten_clean(
-                        root,
-                        strategy.as_ref(),
-                        &mut proposal,
-                        budget,
-                        ms,
-                        alternatives,
-                    );
+                    let stopped = |s: &Arc<AtomicBool>| s.load(Ordering::Relaxed);
+                    if !stop.as_ref().is_some_and(stopped) {
+                        shorten_clean(
+                            root,
+                            strategy.as_ref(),
+                            &mut proposal,
+                            budget,
+                            ms,
+                            alternatives,
+                        );
+                    }
                     diag.replay = if proposal.surplus == 0 {
                         "Replayed"
                     } else {
@@ -672,7 +735,7 @@ pub fn settle(
                 }
             }
         }
-        if done || left.is_zero() {
+        if done || left.is_zero() || exact.stopped() {
             reached[2] = ms_now().filter(|_| done && length.is_some());
             break (length, done);
         }
